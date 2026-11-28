@@ -28,16 +28,6 @@
 
 netwatch shows what your machine is doing on the network: every connection and the process behind it where the OS exposes that, the latency of each hop on the way out, and, with capture permissions, the packets decoded up to the application layer. It is one binary and needs no configuration.
 
-The Diagnose tab is the part most network tools leave to you. It learns what normal looks like on your network, opens an issue when that breaks, ranks the likely causes by the checks each one passed, and closes the issue itself once the fix has held.
-
-<p align="center">
-  <img src="docs/media/demo-diagnose-light.gif" alt="netwatch's Diagnose tab replaying a recorded incident: a slow DNS resolver is flagged at many times its baseline, three causes are ranked with the checks each one passed, a fix is staged and confirmed, and the issue closes once its verify condition has held" width="900">
-</p>
-
-<p align="center">
-  <em><code>netwatch --demo</code> replays this recorded incident through the real engine at 6×. The resolver switch is simulated and touches nothing on your machine; live, netwatch gives you the step to run and closes the issue once its verify condition holds. The rules shown are <a href="docs/DIAGNOSE.md#rule-maturity">beta</a>.</em>
-</p>
-
 ## Install
 
 ```bash
