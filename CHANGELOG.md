@@ -2,6 +2,22 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`sudo netwatch` on macOS no longer exits when you ran `netwatch` first** (#223). macOS's
+  `sudo` keeps your `HOME`, so root found your config and cache folders and the sandbox
+  refused to write to them. Under `sudo`, netwatch now takes root's home from the account
+  database, as `sudo -H` does, and drops XDG variables that point inside your home. A
+  root-owned `netwatch` folder an earlier `sudo netwatch` left in your home is no longer
+  read: move it to `/var/root` to keep it.
+- A folder owned by another user now stops netwatch with an error naming the folder, its
+  owner and what to do, where it used to say only "sandbox directory is owned by a different user".
+
+### Added
+- **`netwatch doctor` reports `capture_access` on macOS and the BSDs**: whether this user may
+  read a `/dev/bpf*` device, so whether capture needs `sudo`, with ChmodBPF as the fix on macOS.
+
 ## [1.0.0] - 2026-11-19
 
 The 1.0 release. It is 1.0.0-rc.4 with these changes; see the rc entries below for everything new since 0.40.

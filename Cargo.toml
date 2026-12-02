@@ -179,7 +179,7 @@ harness = false
 embed-manifest = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["net", "ioctl", "hostname", "uio", "poll", "user"] }
+nix = { version = "0.32", features = ["net", "ioctl", "hostname", "uio", "poll", "user", "fs"] }
 # The TUI's shutdown deadline waits for signals on a thread of its own.
 # crossterm already depends on it, so nothing new is compiled.
 signal-hook = "0.4"

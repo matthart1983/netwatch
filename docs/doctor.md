@@ -29,6 +29,18 @@ On Windows the `capture_library` entry's reason says which of these it found:
 Before 0.38, every Windows host with a `wpcap.dll` reported `not_checked`
 with `npcap_present_unloaded`, including the two `unavailable` cases above.
 
+On macOS and the BSDs, `capture_access` says whether capture needs `sudo`. libpcap
+captures through a `/dev/bpf*` device, and doctor asks the kernel whether this user
+may read one, without opening it:
+
+| Reason | State | Meaning |
+| --- | --- | --- |
+| `bpf_root` | `ready` | Running as root, which may open the devices. |
+| `bpf_readable` | `ready` | This user may read a BPF device, so `netwatch` captures without `sudo`. `--check-capture` tests a real open. |
+| `bpf_denied` | `unavailable` | This user may read none of them, so capture needs `sudo`. On macOS, `next_check` suggests Wireshark's ChmodBPF, which gives a group read access. |
+
+The entry is left out when `/dev` has no BPF device.
+
 A key `config.toml` or `egress-policy.toml` sets that netwatch does not read makes
 `config` `degraded`, with reason `config_unknown_keys`. Its detail names each key and
 its file, never a value, and live sessions start as usual. A key under a name it used
