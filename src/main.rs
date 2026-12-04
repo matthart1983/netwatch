@@ -17,6 +17,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> Result<()> {
     // Before the collectors allocate: see the function for the RSS it saves.
     netwatch::platform::disable_transparent_huge_pages();
+    // Before anything asks `dirs` where config, cache or state live, and while
+    // there is one thread: it can change `HOME`.
+    #[cfg(unix)]
+    netwatch::platform::sudo_home::use_own_home();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match netwatch::cli::parse(&args)? {
         netwatch::cli::Command::Help => {

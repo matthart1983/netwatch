@@ -1152,6 +1152,13 @@ exist until you write one.
 | macOS | `~/Library/Application Support/netwatch/config.toml` |
 | Windows | `%APPDATA%\netwatch\config.toml` |
 
+`~` is the home of the user netwatch runs as. Under `sudo` that is root's, as with
+`sudo -H`, even where `sudo` keeps your `HOME` as macOS's does: root's config on macOS is
+`/var/root/Library/Application Support/netwatch/config.toml`. Up to 1.0.0, plain `sudo`
+on macOS used your home, and refused to start when you had run netwatch without `sudo`
+first. A root-owned `netwatch` folder that left in your home is no longer read; move it
+to root's home to keep its settings and history.
+
 Two ways to write it. From the shell:
 
 ```bash

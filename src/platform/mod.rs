@@ -25,6 +25,10 @@ pub mod procname;
 /// Decoding of the Windows TCP and UDP socket tables. Platform-neutral so it
 /// is tested everywhere; only the calls that read the tables are gated.
 pub mod socket_table;
+/// Root's own home under a `sudo` that kept the caller's `HOME`. Called first
+/// in `main`.
+#[cfg(unix)]
+pub mod sudo_home;
 #[cfg(target_os = "windows")]
 pub mod windows;
 

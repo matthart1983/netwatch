@@ -1399,6 +1399,14 @@ pub fn inspect_static(interface: Option<String>) -> CapabilitySnapshot {
         "libpcap linked and loaded; no capture opened",
         None,
     );
+    // libpcap opens a BPF device here, so whether this user may read one
+    // says whether capture needs sudo, without opening anything (#223).
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    if let Some((state, reason, detail, next)) =
+        bpf_access(nix::unistd::geteuid().is_root(), &bpf_devices())
+    {
+        snapshot.put("capture_access", state, reason, &detail, next);
+    }
     #[cfg(target_os = "windows")]
     {
         use crate::platform::npcap;
@@ -1458,6 +1466,67 @@ pub fn inspect_static(interface: Option<String>) -> CapabilitySnapshot {
         );
     }
     snapshot
+}
+
+/// The BPF devices in `/dev`, sorted, and whether this user may read each.
+/// `access(2)` asks the question without opening the device.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn bpf_devices() -> Vec<(String, bool)> {
+    use nix::unistd::{access, AccessFlags};
+    let Ok(entries) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut devices: Vec<(String, bool)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        // `bpf0`, `bpf1`, …, and FreeBSD's cloning `bpf`.
+        .filter(|name| {
+            name.strip_prefix("bpf")
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|name| {
+            let path = format!("/dev/{name}");
+            let readable = access(path.as_str(), AccessFlags::R_OK).is_ok();
+            (path, readable)
+        })
+        .collect();
+    devices.sort();
+    devices
+}
+
+/// The `capture_access` entry on a system that captures through `/dev/bpf*`:
+/// root may open one, and otherwise one this user may read is enough, since
+/// libpcap falls back to opening it read-only. `None` with no device to judge.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "windows"))))]
+fn bpf_access(
+    root: bool,
+    devices: &[(String, bool)],
+) -> Option<(State, &'static str, String, Option<&'static str>)> {
+    if root {
+        return Some((
+            State::Ready,
+            "bpf_root",
+            "Running as root, which may open /dev/bpf*; no capture opened".into(),
+            None,
+        ));
+    }
+    if devices.is_empty() {
+        return None;
+    }
+    Some(match devices.iter().find(|(_, readable)| *readable) {
+        Some((path, _)) => (
+            State::Ready,
+            "bpf_readable",
+            format!("This user may read {path}, so capture needs no sudo; no capture opened"),
+            Some("netwatch doctor --check-capture"),
+        ),
+        None => (
+            State::Unavailable,
+            "bpf_denied",
+            "This user may not read /dev/bpf*, so capture needs sudo".into(),
+            Some(crate::platform::capture_fix()),
+        ),
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1754,6 +1823,26 @@ mod tests {
                 std::thread::park();
             }
         }
+    }
+    /// #223: doctor says whether capture needs sudo on a `/dev/bpf*` system.
+    #[test]
+    fn bpf_access_says_whether_capture_needs_sudo() {
+        let dev = |readable: &[bool]| -> Vec<(String, bool)> {
+            readable
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (format!("/dev/bpf{i}"), *r))
+                .collect()
+        };
+        let (state, reason, _, next) = bpf_access(true, &dev(&[false])).unwrap();
+        assert_eq!((state, reason, next), (State::Ready, "bpf_root", None));
+        let (state, reason, detail, _) = bpf_access(false, &dev(&[false, true])).unwrap();
+        assert_eq!((state, reason), (State::Ready, "bpf_readable"));
+        assert!(detail.contains("/dev/bpf1"), "{detail}");
+        let (state, reason, _, next) = bpf_access(false, &dev(&[false, false])).unwrap();
+        assert_eq!((state, reason), (State::Unavailable, "bpf_denied"));
+        assert_eq!(next, Some(crate::platform::capture_fix()));
+        assert!(bpf_access(false, &[]).is_none());
     }
     #[test]
     fn static_configuration_never_implies_observation_success() {
