@@ -18,6 +18,11 @@ All notable changes to NetWatch will be documented in this file.
 - **`netwatch doctor` reports `capture_access` on macOS and the BSDs**: whether this user may
   read a `/dev/bpf*` device, so whether capture needs `sudo`, with ChmodBPF as the fix on macOS.
 
+### Changed
+- Dependency updates: nix 0.32 and cookie 0.18.3 (#224), maxminddb 0.33.0 (#216), the cargo minor group (#220) and the GitHub Actions group (#221).
+- The release workflow generates an SBOM for every target and checks it against each binary (#219).
+- The README no longer opens with the Diagnose intro and its demo GIF (#222).
+
 ## [1.0.0] - 2026-11-19
 
 The 1.0 release. It is 1.0.0-rc.4 with these changes; see the rc entries below for everything new since 0.40.
