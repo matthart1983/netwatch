@@ -54,6 +54,7 @@ pub mod metrics;
 pub mod owner_only;
 pub mod platform;
 pub mod remote;
+pub mod root_home;
 pub mod runtime;
 pub mod sandbox;
 pub mod schemas;

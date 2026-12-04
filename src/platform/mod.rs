@@ -105,6 +105,17 @@ pub const fn capture_fix() -> &'static str {
     }
 }
 
+/// Whether this user is refused the BPF device a capture opens, on macOS.
+/// Only a permission refusal counts: a busy device or one that is missing
+/// says nothing about access. False everywhere else.
+pub fn bpf_device_denied() -> bool {
+    cfg!(target_os = "macos")
+        && matches!(
+            std::fs::File::open("/dev/bpf0"),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        )
+}
+
 use crate::ui::sanitize::display_owned;
 use anyhow::Result;
 use std::collections::HashMap;

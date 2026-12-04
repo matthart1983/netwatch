@@ -145,19 +145,66 @@ fn prepare_directory(path: &std::path::Path) -> std::io::Result<()> {
             .read(true)
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
             .open(path)?;
-        if directory.metadata()?.uid() != nix::unistd::geteuid().as_raw() {
-            return Err(std::io::Error::other(
-                "sandbox directory is owned by a different user",
-            ));
+        let owner = directory.metadata()?.uid();
+        let me = nix::unistd::geteuid().as_raw();
+        if owner != me {
+            return Err(std::io::Error::other(wrong_owner(
+                path,
+                owner,
+                me,
+                std::env::var_os("SUDO_USER").is_some(),
+            )));
         }
         directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
 
+/// What to print when a netwatch directory belongs to someone else: whose it
+/// is and what to do about it. The check is right to refuse, so the message
+/// has to carry the way out.
+#[cfg(unix)]
+fn wrong_owner(path: &std::path::Path, owner: u32, me: u32, under_sudo: bool) -> String {
+    let what = format!(
+        "{} is owned by uid {owner}, and netwatch is running as uid {me}, so it will not use it.",
+        path.display()
+    );
+    let fix = if me == 0 && under_sudo {
+        "Run `sudo -H netwatch` so root keeps its files in its own home, or run without sudo."
+            .to_string()
+    } else if owner == 0 {
+        format!(
+            "An earlier run as root created it. Keep running with sudo, or take it over with `sudo chown -R \"$USER\" '{}'`.",
+            path.display()
+        )
+    } else {
+        "Run netwatch as the user who owns it, or remove the directory.".to_string()
+    };
+    format!("{what} {fix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrong_owner_error_names_the_directory_and_the_way_out() {
+        let path = std::path::Path::new("/Users/sam/Library/Caches/netwatch");
+        let sudo = wrong_owner(path, 501, 0, true);
+        assert!(
+            sudo.contains("/Users/sam/Library/Caches/netwatch"),
+            "{sudo}"
+        );
+        assert!(
+            sudo.contains("uid 501") && sudo.contains("sudo -H netwatch"),
+            "{sudo}"
+        );
+        let after_root = wrong_owner(path, 0, 501, false);
+        assert!(after_root.contains("sudo chown -R"), "{after_root}");
+        let other = wrong_owner(path, 502, 501, false);
+        assert!(other.contains("as the user who owns it"), "{other}");
+    }
 
     #[cfg(unix)]
     #[test]

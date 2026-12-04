@@ -2,6 +2,15 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`sudo netwatch` no longer exits on macOS after a run as a normal user** (#223). Plain `sudo` keeps the user's `HOME`, so root found the directories the earlier run had created and the sandbox's ownership check refused them. Under sudo, netwatch now keeps its files in root's own home (`/var/root` on macOS) unless netwatch directories in the inherited home already belong to root, which earlier sudo runs made and which stay in use. A first run under sudo therefore no longer leaves root-owned directories in your home. Config and baselines from your unprivileged runs are not read by a root session, as with `sudo -H`. Root with a `HOME` set on purpose, as in a container or a service unit, is unaffected.
+- A directory owned by another user is refused with a message that names it, says who owns it and gives the command that fixes it.
+
+### Added
+- `netwatch doctor` on macOS reports `capture: unavailable [bpf_device_denied]` when your user cannot read `/dev/bpf0`, with the ChmodBPF hint. `bpf_device_denied` is a new reason code in `schemas/doctor.v1.schema.json`.
+
 ## [1.0.0] - 2026-11-19
 
 The 1.0 release. It is 1.0.0-rc.4 with these changes; see the rc entries below for everything new since 0.40.

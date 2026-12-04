@@ -226,13 +226,9 @@ impl CapabilitySnapshot {
             "Capture dependency has not been checked",
             Some("Install libpcap or Npcap for your platform"),
         );
-        snapshot.put(
-            "capture",
-            State::NotChecked,
-            "open_not_attempted",
-            "No capture opened; traffic visibility is unknown",
-            Some("netwatch doctor --check-capture --interface NAME"),
-        );
+        let (state, reason, detail, next) =
+            static_capture_row(crate::platform::bpf_device_denied());
+        snapshot.put("capture", state, reason, detail, Some(next));
         let ebpf = cfg!(all(target_os = "linux", feature = "ebpf"));
         let attribution = if ebpf && !matches!(Mode::from_config(&config.sandbox), Mode::Disabled) {
             "eBPF loads under sandbox policy and its reader keeps load capabilities; initialization and socket fallback not checked"
@@ -1543,6 +1539,26 @@ pub fn capture_child(interface: &str, mode: Mode) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
+/// The static report's capture row. No capture is opened, but on macOS the
+/// BPF device's permissions already say whether one would be refused.
+fn static_capture_row(bpf_denied: bool) -> (State, &'static str, &'static str, &'static str) {
+    if bpf_denied {
+        (
+            State::Unavailable,
+            "bpf_device_denied",
+            "This user cannot read /dev/bpf0, so a capture would be refused",
+            crate::platform::capture_fix(),
+        )
+    } else {
+        (
+            State::NotChecked,
+            "open_not_attempted",
+            "No capture opened; traffic visibility is unknown",
+            "netwatch doctor --check-capture --interface NAME",
+        )
+    }
+}
+
 pub fn doctor(json: bool, check_capture: bool, interface: Option<String>) -> anyhow::Result<()> {
     let mut snapshot = inspect_static(interface);
     if check_capture {
@@ -1754,6 +1770,15 @@ mod tests {
                 std::thread::park();
             }
         }
+    }
+    #[test]
+    fn a_refused_bpf_device_is_reported_with_the_fix() {
+        let (state, reason, detail, next) = static_capture_row(true);
+        assert_eq!(state, State::Unavailable);
+        assert_eq!(reason, "bpf_device_denied");
+        assert!(detail.contains("/dev/bpf0"));
+        assert_eq!(next, crate::platform::capture_fix());
+        assert_eq!(static_capture_row(false).1, "open_not_attempted");
     }
     #[test]
     fn static_configuration_never_implies_observation_success() {

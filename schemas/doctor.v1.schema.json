@@ -91,7 +91,7 @@
             "not_loaded", "config_valid", "config_invalid", "config_unreadable", "defaults", "runtime_config",
             "selection_pending", "interface_present", "interface_missing", "configured_interface", "capture_selection", "selection_failed", "selected",
             "driver_unchecked", "linked_library", "runtime_loaded", "npcap_missing", "npcap_present_unloaded", "npcap_driver_stopped", "npcap_driver_missing",
-            "open_not_attempted", "open_close_checked", "capture_open_failed", "capture_check_failed", "config_not_loaded", "capture_running", "capture_failed", "capture_starting", "capture_stopped",
+            "open_not_attempted", "bpf_device_denied", "open_close_checked", "capture_open_failed", "capture_check_failed", "config_not_loaded", "capture_running", "capture_failed", "capture_starting", "capture_stopped",
             "backend_unchecked", "kernel_backend", "polling_fallback", "polling_only",
             "observed_payload_interval",
             "table_unchecked", "ss_found", "proc_net_fallback", "no_connection_table", "first_poll_pending", "ss", "collection_failed",
