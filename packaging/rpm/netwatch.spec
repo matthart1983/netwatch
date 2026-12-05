@@ -12,9 +12,9 @@
 # below 1.0.0 and allows, where it allows no hyphen). scripts/release.sh writes
 # both. `spec_version_matches_the_crate` in tests/packaging.rs fails the build
 # if they drift.
-%global upstream 1.0.1
+%global upstream 1.0.2
 Name:           netwatch
-Version:        1.0.1
+Version:        1.0.2
 Release:        1%{?dist}
 Summary:        Real-time network diagnostics in your terminal
 
@@ -100,6 +100,9 @@ MSG
 %{_unitdir}/%{name}.service
 
 %changelog
+* Sun Dec 06 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.0.2-1
+- 1.0.1 republished: yanked pin-project-lite replaced, chrono to jiff, dependency updates
+
 * Sun Dec 06 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.0.1-1
 - sudo on macOS keeps to root's home, doctor capture_access, dependency updates
 

@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.0.2] - 2026-12-06
 
 1.0.1 was tagged but never published: the release stopped at its SBOM check, because
 `pin-project-lite 0.2.17` had been yanked from crates.io. This release is 1.0.1 with that
