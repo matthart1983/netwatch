@@ -124,7 +124,7 @@ impl DemoDriver {
                 self.resolver_fixed = true;
                 self.fixed_at = Some(self.t);
                 Applied::Yes {
-                    at: super::engine::format_ts(self.clock.now()),
+                    at: super::engine::format_ts(&self.clock.now()),
                     before: fixture::RESOLVER.to_string(),
                     after: addr.clone(),
                 }
@@ -163,7 +163,7 @@ impl DemoDriver {
 struct ClockRef(Arc<FixedClock>);
 
 impl Clock for ClockRef {
-    fn now(&self) -> chrono::DateTime<chrono::Local> {
+    fn now(&self) -> jiff::ZonedDateTime {
         self.0.now()
     }
 }

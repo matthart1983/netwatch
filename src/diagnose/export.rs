@@ -491,13 +491,11 @@ pub struct Preview {
 
 /// Build a redacted bundle of the episodes under `dir` started within
 /// `since_days`.
-pub fn build(
-    dir: &Path,
-    key: &[u8],
-    since_days: u64,
-    now: chrono::DateTime<chrono::Local>,
-) -> Preview {
-    let cutoff = super::engine::format_ts(now - chrono::Duration::days(since_days as i64));
+pub fn build(dir: &Path, key: &[u8], since_days: u64, now: &jiff::ZonedDateTime) -> Preview {
+    // Whole 24-hour days back, not calendar days, as it has always been.
+    let cutoff = super::engine::format_ts(&now.saturating_sub(jiff::SignedDuration::from_hours(
+        (since_days as i64).saturating_mul(24),
+    )));
     let mut redactor = Redactor::new(key);
     let mut episodes = Vec::new();
     let mut skipped = Vec::new();
@@ -615,8 +613,8 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no state directory"))?;
     let dir = dir.unwrap_or_else(|| state.join("episodes"));
     let key = install_key(&state)?;
-    let now = chrono::Local::now();
-    let preview = build(&dir, &key, since, now);
+    let now = jiff::ZonedDateTime::now();
+    let preview = build(&dir, &key, since, &now);
 
     println!(
         "episodes from the last {since} days under {}:",
@@ -655,7 +653,7 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
             .join("exports")
             .join(format!(
                 "netwatch-episodes-{}.json.gz",
-                now.format("%Y%m%d-%H%M%S")
+                now.strftime("%Y%m%d-%H%M%S")
             ))
     });
     write(&preview.bundle, &path)?;
@@ -762,7 +760,7 @@ mod tests {
             }
             if let Some(target) = &target {
                 let mut target = target.clone();
-                target.probed_at = crate::diagnose::engine::format_ts(clock.now());
+                target.probed_at = crate::diagnose::engine::format_ts(&clock.now());
                 obs.targets.push(target);
             }
             let now = start + std::time::Duration::from_secs(t);
@@ -783,7 +781,7 @@ mod tests {
             engine.observe_live_at(&obs, &base, &times, now);
             let _ = rec.record(episode::Tick {
                 at: 1.789e9 + t as f64,
-                ts: crate::diagnose::engine::format_ts(clock.now()),
+                ts: crate::diagnose::engine::format_ts(&clock.now()),
                 now,
                 obs: &obs,
                 times: &times,
@@ -794,7 +792,7 @@ mod tests {
             });
             clock.advance_secs(1);
         }
-        rec.flush(&engine, &crate::diagnose::engine::format_ts(clock.now()))
+        rec.flush(&engine, &crate::diagnose::engine::format_ts(&clock.now()))
             .unwrap()
     }
 
@@ -1048,10 +1046,10 @@ mod tests {
             assert_eq!(mode & 0o077, 0);
         }
         let now = crate::diagnose::engine::parse_ts("2026-09-05 12:00:00").unwrap();
-        assert_eq!(build(&dir, &key, 7, now).bundle.episodes.len(), 1);
-        assert_eq!(build(&dir, &key, 1, now).bundle.episodes.len(), 0);
+        assert_eq!(build(&dir, &key, 7, &now).bundle.episodes.len(), 1);
+        assert_eq!(build(&dir, &key, 1, &now).bundle.episodes.len(), 0);
 
-        let preview = build(&dir, &key, 7, now);
+        let preview = build(&dir, &key, 7, &now);
         assert!(preview.counts.get("process").copied().unwrap_or(0) > 0);
         let out = root.join("bundle.json.gz");
         write(&preview.bundle, &out).unwrap();

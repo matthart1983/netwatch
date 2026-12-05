@@ -103,11 +103,10 @@ impl DbStatus {
     }
 }
 
-/// Seconds since the epoch as a date, or `None` where chrono cannot represent
-/// them. A `build_epoch` is a u64 from a file we did not write, and chrono's
-/// `From<SystemTime>` panics on one that `SystemTime` holds and it does not.
-pub(crate) fn epoch_date(secs: u64) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)
+/// Seconds since the epoch as a date, or `None` where they are out of range.
+/// A `build_epoch` is a u64 from a file we did not write, so it can be any value.
+pub(crate) fn epoch_date(secs: u64) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_second(i64::try_from(secs).ok()?).ok()
 }
 
 /// The size limit for a database at `path`, given where downloads are saved.
@@ -729,7 +728,8 @@ mod tests {
         status.city
     }
 
-    /// The date fits `SystemTime` but not chrono, whose conversion panics. That
+    /// The date fits `SystemTime` but no calendar date, and an unchecked
+    /// conversion panics. That
     /// took doctor and every session down with exit 101 on one hand-made file.
     #[test]
     fn an_out_of_range_build_epoch_is_unreadable() {
@@ -743,7 +743,7 @@ mod tests {
             assert!(error.contains("build_epoch"), "{epoch}: {error}");
         }
         // Far off but representable is only a strange date. Windows' SystemTime
-        // stops at about 9e11 seconds, well short of chrono's limit.
+        // stops at about 9e11 seconds, well short of the limit here.
         let far = status_of(|path| {
             std::fs::write(path, test_db::city("DBIP-Country-Lite", 100_000_000_000)).unwrap()
         });

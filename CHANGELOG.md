@@ -2,6 +2,23 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+1.0.1 was tagged but never published: the release stopped at its SBOM check, because
+`pin-project-lite 0.2.17` had been yanked from crates.io. This release is 1.0.1 with that
+fixed, and everything listed under 1.0.1 below is in it.
+
+### Fixed
+- `pin-project-lite` 0.2.17 → 0.2.19, replacing the yanked version.
+
+### Changed
+- **Dates and times now come from `jiff`; `chrono` is gone** (#213, RUSTSEC-2026-0543). The
+  text netwatch writes is unchanged: report stamps, flow-log `ts`, uptime JSON and file names
+  keep their formats. A date past the year 9999 in a GeoIP database or a file's mtime now
+  reads as out of range, where chrono accepted dates up to about the year 262,000.
+- Dependency updates: rustls 0.23.47 (#229), netwatch-sdk 0.5.0, jsonschema 0.64.1 (#231),
+  windows-sys 0.101.0 (#230) and the GitHub Actions group (#232).
+
 ## [1.0.1] - 2026-12-06
 
 ### Fixed

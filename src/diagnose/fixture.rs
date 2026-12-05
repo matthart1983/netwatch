@@ -263,7 +263,7 @@ pub fn observations_with(secs_from_start: u64, resolver_fixed: bool) -> Observat
 struct ClockRef(std::sync::Arc<FixedClock>);
 
 impl Clock for ClockRef {
-    fn now(&self) -> chrono::DateTime<chrono::Local> {
+    fn now(&self) -> jiff::ZonedDateTime {
         self.0.now()
     }
 }
@@ -617,10 +617,12 @@ fn zero_window_socket_closes(t: u64) -> Observations {
 /// The local stamp `secs` after [`WINDOW_START`], for the times a collector
 /// writes into its own results.
 fn wall_clock(secs: u64) -> String {
-    let start = chrono::NaiveDateTime::parse_from_str(WINDOW_START, "%Y-%m-%d %H:%M:%S")
+    let start = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", WINDOW_START)
         .expect("WINDOW_START is a stamp");
-    (start + chrono::Duration::seconds(secs as i64))
-        .format("%Y-%m-%d %H:%M:%S")
+    start
+        .checked_add(jiff::SignedDuration::from_secs(secs as i64))
+        .expect("a fixture's seconds are small")
+        .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
 
@@ -1233,7 +1235,7 @@ pub fn record(scenario: &Scenario) -> Episode {
         engine.observe_live_at(&obs, &base, &times, now);
         let ended = rec.record(Tick {
             at: SCENARIO_UNIX_START + t as f64,
-            ts: format_ts(clock.now()),
+            ts: format_ts(&clock.now()),
             now,
             obs: &obs,
             times: &times,
@@ -1253,7 +1255,7 @@ pub fn record(scenario: &Scenario) -> Episode {
         clock.advance_secs(1);
     }
     let mut ep = rec
-        .flush(&engine, &format_ts(clock.now()))
+        .flush(&engine, &format_ts(&clock.now()))
         .expect("a quiet sample starts on the first frame");
     ep.id = scenario.id.into();
     ep

@@ -270,7 +270,7 @@ impl Store {
             return Err(io::Error::other("resource already has unresolved recovery"));
         }
         let id = Uuid::new_v4();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::timefmt::utc(jiff::Timestamp::now());
         let operation = Operation {
             id,
             issue_id,
@@ -343,7 +343,7 @@ impl Store {
             return Err(io::Error::other("invalid recovery state transition"));
         }
         operation.state = state;
-        operation.updated_at = chrono::Utc::now().to_rfc3339();
+        operation.updated_at = crate::timefmt::utc(jiff::Timestamp::now());
         operation.detail = detail;
         snapshot.revision = snapshot
             .revision

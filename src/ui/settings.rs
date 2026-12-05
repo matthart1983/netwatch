@@ -1060,8 +1060,8 @@ mod tests {
         assert!(text.contains("+3 more: netwatch doctor"), "{text}");
     }
 
-    /// Settings redraws the live capability snapshot, which is how a date chrono
-    /// cannot represent took the TUI down. The session reports the file instead.
+    /// Settings redraws the live capability snapshot, which is how a date out of
+    /// range took the TUI down. The session reports the file instead.
     #[test]
     fn an_out_of_range_build_epoch_draws_as_unreadable() {
         use crate::collectors::geo::test_db;
