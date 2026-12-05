@@ -18,7 +18,8 @@
 use super::connections::{AttributionSource, Connection};
 use super::geo::{GeoCache, GeoInfo};
 use super::packets::DnsCache;
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use jiff::civil::Date;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -824,7 +825,7 @@ fn event(
 }
 
 fn timestamp(wall: SystemTime) -> String {
-    DateTime::<Utc>::from(wall).to_rfc3339_opts(SecondsFormat::Millis, true)
+    crate::timefmt::utc_millis(Timestamp::try_from(wall).unwrap_or(Timestamp::UNIX_EPOCH))
 }
 
 // ── DNS ────────────────────────────────────────────────────────────────────
@@ -1391,7 +1392,7 @@ impl FlowWriter {
         }
         let counter = Arc::clone(&dropped);
         let worker = crate::sandbox::worker::spawn("flow-log", move || {
-            run_writer(rx, sink, &counter, Utc::now);
+            run_writer(rx, sink, &counter, Timestamp::now);
         });
         Self {
             tx: Some(tx),
@@ -1450,7 +1451,7 @@ struct Sink {
 }
 
 impl Sink {
-    fn write(&mut self, line: &str, now: DateTime<Utc>) {
+    fn write(&mut self, line: &str, now: Timestamp) {
         if let Some(files) = &mut self.files {
             files.write(line, now);
         }
@@ -1475,7 +1476,7 @@ fn run_writer(
     rx: Receiver<String>,
     mut sink: Sink,
     dropped: &AtomicU32,
-    clock: impl Fn() -> DateTime<Utc>,
+    clock: impl Fn() -> Timestamp,
 ) {
     if sink.stdout {
         crate::logging::stdout_text(&format!("{}\n", sink.header));
@@ -1485,7 +1486,7 @@ fn run_writer(
         if count > 0 {
             let now = clock();
             let line = serde_json::json!({
-                "ts": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "ts": crate::timefmt::utc_millis(now),
                 "event": "dropped",
                 "count": count,
             });
@@ -1521,7 +1522,7 @@ struct DailyFiles {
     dir: PathBuf,
     keep: usize,
     header: String,
-    current: Option<(NaiveDate, std::io::BufWriter<std::fs::File>)>,
+    current: Option<(Date, std::io::BufWriter<std::fs::File>)>,
     /// One warning per failure streak, not one per line.
     failing: bool,
 }
@@ -1542,13 +1543,13 @@ impl DailyFiles {
         self
     }
 
-    fn path_for(&self, day: NaiveDate) -> PathBuf {
+    fn path_for(&self, day: Date) -> PathBuf {
         self.dir
-            .join(format!("flows.{}.ndjson", day.format("%Y-%m-%d")))
+            .join(format!("flows.{}.ndjson", day.strftime("%Y-%m-%d")))
     }
 
-    fn write(&mut self, line: &str, now: DateTime<Utc>) {
-        let day = now.date_naive();
+    fn write(&mut self, line: &str, now: Timestamp) {
+        let day = jiff::tz::Offset::UTC.to_datetime(now).date();
         if self.current.as_ref().is_none_or(|(d, _)| *d != day) {
             self.flush();
             self.current = None;
@@ -1568,7 +1569,7 @@ impl DailyFiles {
         }
     }
 
-    fn open(&self, day: NaiveDate) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+    fn open(&self, day: Date) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
         crate::owner_only::create_dir_all(&self.dir)?;
         let path = self.path_for(day);
         let file = crate::owner_only::file_options()
@@ -1589,13 +1590,16 @@ impl DailyFiles {
         Ok(file)
     }
 
-    fn prune(&self, today: NaiveDate) {
+    fn prune(&self, today: Date) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
-        // A `flow_log_keep_days` reaching before chrono's first date keeps
-        // everything; plain subtraction would panic the writer.
-        let Some(oldest_kept) = today.checked_sub_days(chrono::Days::new(self.keep as u64 - 1))
+        // A `flow_log_keep_days` reaching before the first date there is keeps
+        // everything.
+        let Some(oldest_kept) = i64::try_from(self.keep.saturating_sub(1))
+            .ok()
+            .and_then(|days| jiff::Span::new().try_days(days).ok())
+            .and_then(|back| today.checked_sub(back).ok())
         else {
             return;
         };
@@ -1628,14 +1632,14 @@ impl DailyFiles {
 }
 
 /// The day in a name [`DailyFiles`] writes, and `None` for any other file.
-fn file_day(name: &str) -> Option<NaiveDate> {
+fn file_day(name: &str) -> Option<Date> {
     let day = name.strip_prefix("flows.")?.strip_suffix(".ndjson")?;
-    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", day).ok()
 }
 
 /// For tests elsewhere that need the path a day's file goes to.
 #[cfg(test)]
-fn file_for(dir: &std::path::Path, day: NaiveDate) -> PathBuf {
+fn file_for(dir: &std::path::Path, day: Date) -> PathBuf {
     DailyFiles::new(dir.to_path_buf(), 1).path_for(day)
 }
 
@@ -1927,8 +1931,8 @@ mod tests {
         dir
     }
 
-    fn day(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn day(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     fn lines(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -1949,9 +1953,9 @@ mod tests {
         files.write("{\"n\":3}", day("2026-11-03T00:00:01Z"));
         files.flush();
 
-        let first = file_for(&dir, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
+        let first = file_for(&dir, jiff::civil::date(2026, 11, 1));
         assert!(!first.exists(), "past keep_days");
-        let third = file_for(&dir, NaiveDate::from_ymd_opt(2026, 11, 3).unwrap());
+        let third = file_for(&dir, jiff::civil::date(2026, 11, 3));
         let body = lines(&third);
         assert_eq!(body[0]["_meta"]["schema"], FLOW_SCHEMA);
         assert_eq!(body[0]["metadata"]["schema"], FLOW_SCHEMA);
@@ -1986,8 +1990,8 @@ mod tests {
         files.write("{\"n\":1}", day("2026-11-01T12:00:00Z"));
         files.write("{\"n\":2}", day("2026-11-02T12:00:00Z"));
         files.flush();
-        assert!(file_for(&dir, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()).exists());
-        assert!(file_for(&dir, NaiveDate::from_ymd_opt(2026, 11, 2).unwrap()).exists());
+        assert!(file_for(&dir, jiff::civil::date(2026, 11, 1)).exists());
+        assert!(file_for(&dir, jiff::civil::date(2026, 11, 2)).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2020,7 +2024,10 @@ mod tests {
         };
         let now = day("2026-11-05T10:00:00Z");
         run_writer(rx, sink, &dropped, || now);
-        let body = lines(&file_for(&dir, now.date_naive()));
+        let body = lines(&file_for(
+            &dir,
+            jiff::tz::Offset::UTC.to_datetime(now).date(),
+        ));
         assert_eq!(body.len(), 4, "{body:?}");
         assert_eq!(body[1]["event"], "dropped");
         assert_eq!(body[1]["count"], 3);

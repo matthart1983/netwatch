@@ -1565,13 +1565,13 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     }
 
     // Event row: where each open issue started, placed on the same axis.
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     let mut marks: Vec<(u16, String, Color)> = Vec::new();
     for issue in app.diagnose.engine.issues() {
         let Some(at) = crate::diagnose::engine::parse_ts(&issue.since) else {
             continue;
         };
-        let age = now.signed_duration_since(at).num_seconds();
+        let age = now.duration_since(&at).as_secs();
         if age < 0 || age > window_secs as i64 {
             continue;
         }

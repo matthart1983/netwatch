@@ -149,7 +149,7 @@ fn record(args: &[String]) -> Result<()> {
             opens += 1;
             eprintln!(
                 "{} · opened {key}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S")
             );
         }
         was_open = now_open;

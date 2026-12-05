@@ -409,7 +409,7 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
         mode,
     )?;
     crate::runtime::bootstrap::prime_collectors(&mut app);
-    let started_at = chrono::Local::now();
+    let started_at = jiff::ZonedDateTime::now();
     let started = Instant::now();
     let mut sampler = LiveSampler::new();
     let mut samples = 0usize;
@@ -467,7 +467,7 @@ pub fn command(args: &[String]) -> anyhow::Result<()> {
     let report = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"), "binary": std::env::current_exe().ok(),
         "mode": "live", "interface": app.capture_interface,
-        "started_at": started_at.to_rfc3339(), "finished_at": chrono::Local::now().to_rfc3339(),
+        "started_at": crate::timefmt::local(&started_at), "finished_at": crate::timefmt::local(&jiff::ZonedDateTime::now()),
         "window_seconds": started.elapsed().as_secs_f64(), "samples": samples,
         "baseline_policy": "existing network baselines read; no learning or writes",
         "completeness": "bounded snapshot; missing results may still be in flight",

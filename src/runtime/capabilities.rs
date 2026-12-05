@@ -1115,7 +1115,7 @@ fn describe_db(what: &str, file: &DbFile, now: SystemTime) -> (String, Option<Du
         } => {
             let built = UNIX_EPOCH.checked_add(Duration::from_secs(*build_epoch));
             let date = crate::collectors::geo::epoch_date(*build_epoch)
-                .map_or_else(|| "?".into(), |at| at.format("%Y-%m-%d").to_string());
+                .map_or_else(|| "?".into(), |at| at.strftime("%Y-%m-%d").to_string());
             (
                 format!("{what}: {database_type} built {date}, {path}"),
                 built.and_then(|built| now.duration_since(built).ok()),
@@ -1961,8 +1961,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         snapshot.get("geoip_db").clone()
     }
-    /// This date fits `SystemTime` but not chrono, and chrono's conversion
-    /// panicked here: doctor and daemon exited 101, and the TUI left the
+    /// This date fits `SystemTime` but no calendar date, and an unchecked
+    /// conversion panicked here: doctor and daemon exited 101, and the TUI left the
     /// alternate screen the same way, on one hand-made file.
     #[test]
     fn geoip_db_with_an_out_of_range_build_epoch_is_unreadable() {

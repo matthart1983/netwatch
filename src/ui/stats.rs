@@ -134,7 +134,7 @@ fn render_range_chips(f: &mut Frame, app: &App, area: Rect) {
     // Right-aligned session info
     let elapsed = app.session_started_at.elapsed().as_secs();
     let dur = format_duration(elapsed);
-    let stamp = chrono::Local::now().format("%H:%M:%S").to_string();
+    let stamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
     let session_label = format!("session start  duration {}    {}", dur, stamp);
 
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();

@@ -624,7 +624,7 @@ fn render_connection_uptime(f: &mut Frame, app: &App, rect: Rect, inner: Rect) {
     let (state, headline, detail) = connection_text(
         app.uptime.connection(),
         app.health_prober.third_party_probes(),
-        chrono::Local::now(),
+        jiff::ZonedDateTime::now(),
     );
     let dot = match state {
         ConnState::Up => t.status_good,
@@ -669,20 +669,21 @@ enum ConnState {
 fn connection_text(
     conn: crate::uptime::Connection,
     third_party_probes: bool,
-    now: chrono::DateTime<chrono::Local>,
+    now: jiff::ZonedDateTime,
 ) -> (ConnState, String, String) {
     use crate::uptime::{duration, Connection};
-    let ago = |since: u64| duration((now.timestamp().max(0) as u64).saturating_sub(since));
+    let ago =
+        |since: u64| duration((now.timestamp().as_second().max(0) as u64).saturating_sub(since));
     let clock = |at: u64| {
-        let at = chrono::DateTime::from_timestamp(at as i64, 0)
-            .unwrap_or_default()
-            .with_timezone(&chrono::Local);
+        let at = jiff::Timestamp::from_second(at as i64)
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+            .to_zoned_datetime(now.time_zone().clone());
         // The box is 34 columns; a date with a time does not fit beside
         // the outage.
-        if at.date_naive() == now.date_naive() {
-            at.format("%H:%M").to_string()
+        if at.date() == now.date() {
+            at.strftime("%H:%M").to_string()
         } else {
-            at.format("%b %-d").to_string()
+            at.strftime("%b %-d").to_string()
         }
     };
     match conn {
@@ -976,19 +977,18 @@ mod tests {
     use crate::app::App;
     use crate::config::NetwatchConfig;
     use crate::uptime::{Connection, Hop, LastOutage, Monitor};
-    use chrono::TimeZone;
     use ratatui::{backend::TestBackend, Terminal};
 
     /// 2026-10-24 15:00:00 local, as the reference `now`.
-    fn now() -> chrono::DateTime<chrono::Local> {
-        chrono::Local
-            .with_ymd_and_hms(2026, 10, 24, 15, 0, 0)
-            .single()
+    fn now() -> jiff::ZonedDateTime {
+        jiff::civil::date(2026, 10, 24)
+            .at(15, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .unwrap()
     }
 
     fn ago(secs: u64) -> u64 {
-        now().timestamp() as u64 - secs
+        now().timestamp().as_second() as u64 - secs
     }
 
     #[test]
@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     fn secs_ago(s: u64) -> u64 {
-        chrono::Local::now().timestamp() as u64 - s
+        jiff::Timestamp::now().as_second() as u64 - s
     }
 
     #[test]

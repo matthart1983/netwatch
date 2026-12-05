@@ -100,7 +100,9 @@ impl TracerouteRunner {
                     r.reached = reached;
                     r.status = TracerouteStatus::Done;
                     r.completed = Some(std::time::Instant::now());
-                    r.completed_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    r.completed_at = jiff::ZonedDateTime::now()
+                        .strftime("%Y-%m-%d %H:%M:%S")
+                        .to_string();
                 }
                 Err(e) => {
                     r.status = TracerouteStatus::Error(e);

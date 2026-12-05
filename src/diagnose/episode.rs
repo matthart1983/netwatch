@@ -1728,13 +1728,13 @@ mod tests {
                 .into_iter()
                 .collect();
             let obs = Observations {
-                now: super::super::engine::format_ts(self.clock.now()),
+                now: super::super::engine::format_ts(&self.clock.now()),
                 gateway: Some(gateway),
                 ..Default::default()
             };
             let events = self.engine.take_events();
             self.engine.observe_live_at(&obs, &self.store, &times, now);
-            let ts = super::super::engine::format_ts(self.clock.now());
+            let ts = super::super::engine::format_ts(&self.clock.now());
             if let Some(ep) = self.recorder.record(Tick {
                 at: self.at,
                 ts,
@@ -2452,7 +2452,7 @@ mod tests {
         s.run(healthy, 900.0, 5.0);
         s.run(|_| 80.0, 120.0, 5.0);
         let id = s.engine.primary()[0].id.clone();
-        let at = super::super::engine::format_ts(s.clock.now());
+        let at = super::super::engine::format_ts(&s.clock.now());
         assert!(s.engine.record_test(
             &id,
             TestRun {

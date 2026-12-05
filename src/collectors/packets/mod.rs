@@ -2881,13 +2881,10 @@ fn apply_capture_metadata(parsed: &mut CapturedPacket, meta: export::CaptureMeta
         );
     }
     parsed.timestamp_ns = meta.timestamp_ns;
-    if let Some(at) = chrono::DateTime::from_timestamp(
-        (meta.timestamp_ns / 1_000_000_000) as i64,
-        (meta.timestamp_ns % 1_000_000_000) as u32,
-    ) {
+    if let Ok(at) = jiff::Timestamp::from_nanosecond(i128::from(meta.timestamp_ns)) {
         parsed.timestamp = at
-            .with_timezone(&chrono::Local)
-            .format("%H:%M:%S%.3f")
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%H:%M:%S%.3f")
             .to_string();
     }
     parsed.capture = Some(meta);
@@ -3718,9 +3715,9 @@ fn build_packet(
     let mut cnt = crate::app::safe_lock(counter, "packets::counter");
     *cnt += 1;
     let id = *cnt;
-    let now = chrono::Local::now();
-    let timestamp = now.format("%H:%M:%S%.3f").to_string();
-    let timestamp_ns = now.timestamp_nanos_opt().unwrap_or(0) as u64;
+    let now = jiff::ZonedDateTime::now();
+    let timestamp = now.strftime("%H:%M:%S%.3f").to_string();
+    let timestamp_ns = u64::try_from(now.timestamp().as_nanosecond()).unwrap_or(0);
 
     // Queue reverse DNS lookups (non-blocking — results appear on next render)
     let src_host = dns.lookup(src_ip);

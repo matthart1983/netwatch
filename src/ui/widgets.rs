@@ -562,7 +562,7 @@ pub fn build_header_line(
     width: u16,
 ) -> Line<'static> {
     let t = &app.theme;
-    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+    let now = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
     let current = app.ui.current_tab;
     let density = tab_density(width, current);
 

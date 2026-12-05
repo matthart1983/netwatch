@@ -825,7 +825,7 @@ trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
 /// Status and `Date` from a response head.
-pub fn parse_head(buf: &[u8]) -> Option<(u16, Option<chrono::DateTime<chrono::Utc>>)> {
+pub fn parse_head(buf: &[u8]) -> Option<(u16, Option<jiff::Timestamp>)> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
     resp.parse(buf).ok()?;
@@ -835,8 +835,8 @@ pub fn parse_head(buf: &[u8]) -> Option<(u16, Option<chrono::DateTime<chrono::Ut
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("date"))
         .and_then(|h| std::str::from_utf8(h.value).ok())
-        .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok())
-        .map(|d| d.with_timezone(&chrono::Utc));
+        .and_then(|v| jiff::fmt::rfc2822::parse(v.trim()).ok())
+        .map(|d| d.timestamp());
     Some((status, date))
 }
 
@@ -1136,7 +1136,7 @@ impl TargetProber {
                 let obs = probe_cancel(
                     &cfg,
                     &env,
-                    || super::engine::format_ts(chrono::Local::now()),
+                    || super::engine::format_ts(&jiff::ZonedDateTime::now()),
                     &cancel,
                 );
                 if cancel.cancelled() {

@@ -14,6 +14,12 @@ All notable changes to NetWatch will be documented in this file.
 - A folder owned by another user now stops netwatch with an error naming the folder, its
   owner and what to do, where it used to say only "sandbox directory is owned by a different user".
 
+### Changed
+- **Dates and times now come from `jiff`; `chrono` is gone** (#213, RUSTSEC-2026-0543). The
+  text netwatch writes is unchanged: report stamps, flow-log `ts`, uptime JSON and file names
+  keep their formats. A date past the year 9999 in a GeoIP database or a file's mtime now
+  reads as out of range, where chrono accepted dates up to about the year 262,000.
+
 ### Added
 - **`netwatch doctor` reports `capture_access` on macOS and the BSDs**: whether this user may
   read a `/dev/bpf*` device, so whether capture needs `sudo`, with ChmodBPF as the fix on macOS.
