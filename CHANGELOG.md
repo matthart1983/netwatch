@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.0.1] - 2026-12-06
 
 ### Fixed
 - **`sudo netwatch` on macOS no longer exits when you ran `netwatch` first** (#223). macOS's

@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "netwatch-tui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "brotli",
