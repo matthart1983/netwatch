@@ -227,7 +227,7 @@ fn run(opts: Options) -> anyhow::Result<Outcome> {
     )?;
     crate::runtime::bootstrap::prime_collectors(&mut app);
 
-    let started_at = chrono::Local::now();
+    let started_at = jiff::ZonedDateTime::now();
     let started = Instant::now();
     let mut sampler = LiveSampler::new();
     let mut samples = 0usize;
@@ -281,7 +281,7 @@ fn run(opts: Options) -> anyhow::Result<Outcome> {
     let outcome = outcome(&findings, saw_evidence, opts.include_beta);
     let sampling = Sampling {
         target: opts.target,
-        started_at: started_at.to_rfc3339(),
+        started_at: crate::timefmt::local(&started_at),
         seconds: started.elapsed().as_secs_f64(),
         samples,
         evidence: saw_evidence,

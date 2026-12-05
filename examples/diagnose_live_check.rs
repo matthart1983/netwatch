@@ -223,7 +223,7 @@ fn main() -> Result<()> {
         replays.push(serde_json::json!({"file": entry.path, "matches": replay.matches(), "divergences": replay.divergences}));
     }
     let key = export::install_key(&dir)?;
-    let preview = export::build(&dir, &key, 1, chrono::Local::now());
+    let preview = export::build(&dir, &key, 1, &jiff::ZonedDateTime::now());
     let exported = serde_json::to_string(&preview.bundle)?;
     let private = ![
         "127.0.0.1",

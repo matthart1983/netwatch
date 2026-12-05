@@ -275,7 +275,7 @@ fn export_packets(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let name = format!(
         "netwatch_capture_{}_{}.{}",
-        chrono::Local::now().format("%Y%m%d_%H%M%S"),
+        jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S"),
         &id[..8],
         format.extension()
     );

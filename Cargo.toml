@@ -48,7 +48,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 anyhow = "1"
-chrono = "0.4"
+jiff = "1.1"
 pcap = "2"
 # Deep packet inspection: TLS ClientHello / SNI extraction (rusticata / Suricata folks)
 # and HTTP request line parsing. Both small, well-maintained, permissive-licensed.
@@ -118,7 +118,7 @@ mimalloc = { version = "0.1", default-features = false }
 # `EbpfError::UnsupportedPlatform` and we fall back to lsof/ss
 # attribution. The Linux runtime path also gracefully falls back when
 # the BPF object is missing or CAP_BPF/CAP_PERFMON aren't granted.
-netwatch-sdk = { version = "0.4.0", features = ["ebpf"], optional = true }
+netwatch-sdk = { version = "0.5.0", features = ["ebpf"], optional = true }
 # File-only structured logging. The TUI owns stdout/stderr in alternate-screen
 # mode, so logs must never go to the terminal — they land in a daily-rotated
 # file under the user's cache dir. Default level is WARN; users can override

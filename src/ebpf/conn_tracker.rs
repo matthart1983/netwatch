@@ -32,7 +32,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Lifetime of a cache entry after the matching kprobe last fired. Matches
 /// the PKTAP TTL — long enough to span a few lsof poll cycles, short
@@ -176,13 +176,13 @@ struct Tap {
 /// v4-mapped connect goes on into `__ip4_datagram_connect`: one syscall, two
 /// or three events, microseconds apart. A second real `connect()` needs a
 /// return to userspace and a new syscall between them.
-const SAME_CONNECT_GAP: chrono::TimeDelta = chrono::TimeDelta::microseconds(20);
+const SAME_CONNECT_GAP: jiff::SignedDuration = jiff::SignedDuration::from_micros(20);
 
 /// The last event from each thread, to tell a second probe's copy of one
 /// `connect()` from a new one.
 #[derive(Default)]
 struct Repeats {
-    last: HashMap<u32, (Protocol, IpAddr, u16, chrono::DateTime<chrono::Utc>)>,
+    last: HashMap<u32, (Protocol, IpAddr, u16, jiff::Timestamp)>,
 }
 
 impl Repeats {
@@ -199,7 +199,7 @@ impl Repeats {
         previous.is_some_and(|(proto, daddr, dport, at)| {
             (proto, daddr, dport) == key
                 && evt.timestamp >= at
-                && evt.timestamp - at < SAME_CONNECT_GAP
+                && evt.timestamp.duration_since(at) < SAME_CONNECT_GAP
         })
     }
 }
@@ -220,7 +220,7 @@ impl Tap {
             comm: evt.comm.clone(),
             remote: std::net::SocketAddr::new(evt.daddr, evt.dport),
             // The kernel's own clock for the probe, converted by the SDK.
-            wall: SystemTime::from(evt.timestamp),
+            wall: crate::timefmt::system_time(evt.timestamp),
         };
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(seen) {
             crate::collectors::flow_log::add_dropped(&self.dropped, 1);
@@ -540,8 +540,7 @@ mod freshness_tests {
             daddr: "104.17.246.112".parse().unwrap(),
             sport: 0,
             dport: port,
-            timestamp: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap()
-                + chrono::TimeDelta::microseconds(at_us),
+            timestamp: jiff::Timestamp::from_microsecond(1_790_000_000_000_000 + at_us).unwrap(),
         }
     }
 
@@ -571,7 +570,7 @@ mod freshness_tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(
             seen[0].wall,
-            SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000)
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000)
         );
     }
 

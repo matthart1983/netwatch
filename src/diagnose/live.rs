@@ -349,7 +349,9 @@ impl LiveSampler {
             active,
             kernel,
             coverage_hints: coverage_hints(app),
-            now: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            now: jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             iface: self.iface(app),
             gateway: gateway(app),
             dns: dns(app),

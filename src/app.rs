@@ -3902,7 +3902,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.scroll.connection_scroll = 0;
         }
         KeyCode::Char('e') if app.ui.current_tab == Tab::Egress => {
-            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let ts = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
             let path = export_dir().join(format!("netwatch_egress_{ts}.ndjson"));
             match app.egress_profiler.export_ndjson(&path) {
                 Ok(n) => {
@@ -3919,7 +3919,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             if app.ui.current_tab == Tab::Connections || app.ui.current_tab == Tab::Processes =>
         {
             let conns = app.connection_collector.connections();
-            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let ts = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
             let dir = export_dir();
             let json_path = dir
                 .join(format!("netwatch_connections_{ts}.json"))

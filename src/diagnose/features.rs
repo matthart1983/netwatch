@@ -505,7 +505,7 @@ fn build(input: &Input<'_>) -> Builder {
         issue.and_then(|i| {
             let since = super::engine::parse_ts(&i.since)?;
             let now = super::engine::parse_ts(input.ts)?;
-            Some((now - since).num_seconds().max(0) as f64)
+            Some(now.duration_since(&since).as_secs().max(0) as f64)
         }),
     );
     b.put(
@@ -986,7 +986,7 @@ mod decision_tests {
             times.health.nat = Some(now);
             engine.observe_live_at(&obs, &base, &times, now);
             use crate::diagnose::engine::Clock;
-            let ts = crate::diagnose::engine::format_ts(clock.now());
+            let ts = crate::diagnose::engine::format_ts(&clock.now());
             let _ = recorder.record(episode::Tick {
                 at: 1_789_000_000.0 + t as f64,
                 ts,
@@ -1002,7 +1002,7 @@ mod decision_tests {
         }
         use crate::diagnose::engine::Clock;
         recorder
-            .flush(&engine, &crate::diagnose::engine::format_ts(clock.now()))
+            .flush(&engine, &crate::diagnose::engine::format_ts(&clock.now()))
             .expect("the fixture opens issues")
     }
 

@@ -36,7 +36,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::collectors::health::{HealthStatus, Loss};
@@ -195,7 +196,7 @@ impl Log {
     }
 
     /// Delete day files older than [`RETAIN_DAYS`]. Returns how many went.
-    pub fn prune(&self, today: NaiveDate) -> usize {
+    pub fn prune(&self, today: Date) -> usize {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return 0;
         };
@@ -203,7 +204,9 @@ impl Log {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(day) = day_of(&path) else { continue };
-            if (today - day).num_days() > RETAIN_DAYS && std::fs::remove_file(&path).is_ok() {
+            if today.duration_since(day).as_secs() / 86_400 > RETAIN_DAYS
+                && std::fs::remove_file(&path).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -219,17 +222,19 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 fn file_name(t: u64) -> String {
-    let day = Utc
-        .timestamp_opt(t as i64, 0)
-        .single()
-        .map(|d| d.date_naive())
-        .unwrap_or_default();
-    format!("{day}.jsonl")
+    format!("{}.jsonl", utc_day(t))
 }
 
-fn day_of(path: &Path) -> Option<NaiveDate> {
+/// The UTC date `t` seconds after the epoch falls on, and the epoch's own
+/// date for a time too far out to represent.
+fn utc_day(t: u64) -> Date {
+    let at = Timestamp::from_second(t as i64).unwrap_or(Timestamp::UNIX_EPOCH);
+    jiff::tz::Offset::UTC.to_datetime(at).date()
+}
+
+fn day_of(path: &Path) -> Option<Date> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
-    NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", stem).ok()
 }
 
 fn now_unix() -> u64 {
@@ -368,7 +373,7 @@ impl Monitor {
         let mut out = Vec::new();
         if self.last_beat.is_none() {
             if let Some(log) = &self.log {
-                log.prune(Utc::now().date_naive());
+                log.prune(utc_day(Timestamp::now().as_second().max(0) as u64));
             }
             out.push(Record::Start {
                 t,
@@ -668,11 +673,7 @@ impl Accumulator {
 /// [`MAX_LINE_BYTES`]. A line that does not parse is skipped too, so a torn
 /// last line from a crash costs that line only.
 pub fn load(dir: &Path, since: u64) -> (Vec<Record>, usize) {
-    let first_day = Utc
-        .timestamp_opt(since as i64, 0)
-        .single()
-        .map(|d| d.date_naive())
-        .unwrap_or_default();
+    let first_day = utc_day(since);
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -680,7 +681,7 @@ pub fn load(dir: &Path, since: u64) -> (Vec<Record>, usize) {
         .map(|e| e.path())
         // A day file holds what was written that day, and a back-dated
         // outage start can be from the day before.
-        .filter(|p| day_of(p).is_some_and(|d| d >= first_day.pred_opt().unwrap_or(d)))
+        .filter(|p| day_of(p).is_some_and(|d| d >= first_day.yesterday().unwrap_or(d)))
         .collect();
     files.sort();
     let mut out = Vec::new();
@@ -793,11 +794,9 @@ pub fn parse_period(v: &str) -> anyhow::Result<u64> {
     Ok(n.saturating_mul(unit))
 }
 
-fn local(t: u64) -> DateTime<Local> {
-    Local
-        .timestamp_opt(t as i64, 0)
-        .single()
-        .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap())
+fn local(t: u64) -> ZonedDateTime {
+    crate::timefmt::local_at(t as i64)
+        .unwrap_or_else(|| Timestamp::UNIX_EPOCH.to_zoned_datetime(jiff::tz::TimeZone::system()))
 }
 
 /// `3h 20m`, `4m 05s`, `12s`: the two largest units.
@@ -820,11 +819,11 @@ fn ended_label(e: Ended) -> &'static str {
 }
 
 fn text(r: &Report, dir: &Path) -> String {
-    let fmt = |t: u64| local(t).format("%Y-%m-%d %H:%M:%S").to_string();
+    let fmt = |t: u64| local(t).strftime("%Y-%m-%d %H:%M:%S").to_string();
     let mut out = format!(
         "Uptime {} → {}\n\n",
-        local(r.since).format("%Y-%m-%d %H:%M"),
-        local(r.until).format("%Y-%m-%d %H:%M"),
+        local(r.since).strftime("%Y-%m-%d %H:%M"),
+        local(r.until).strftime("%Y-%m-%d %H:%M"),
     );
     let s = &r.summary;
     if s.up_secs + s.down_secs + s.unknown_secs == 0 {
@@ -902,15 +901,15 @@ fn note(e: Ended) -> &'static str {
 /// computer saw and how, and claims nothing it could not measure.
 fn markdown(r: &Report, dir: &Path) -> String {
     use crate::collectors::health::{INTERNET_FALLBACK_TARGET, INTERNET_TARGET};
-    let at = |t: u64| local(t).format("%Y-%m-%d %H:%M:%S").to_string();
+    let at = |t: u64| local(t).strftime("%Y-%m-%d %H:%M:%S").to_string();
     let s = &r.summary;
     let monitored = s.up_secs + s.down_secs + s.unknown_secs;
     let mut out = String::from("# Internet outages observed from this host\n\n");
     out.push_str(&format!(
         "{} to {}, in this computer's local time (UTC{}). Recorded by netwatch {}.\n\n",
-        local(r.since).format("%Y-%m-%d %H:%M"),
-        local(r.until).format("%Y-%m-%d %H:%M"),
-        local(r.until).format("%:z"),
+        local(r.since).strftime("%Y-%m-%d %H:%M"),
+        local(r.until).strftime("%Y-%m-%d %H:%M"),
+        local(r.until).strftime("%:z"),
         env!("CARGO_PKG_VERSION"),
     ));
     if monitored == 0 {
@@ -1032,7 +1031,7 @@ fn markdown(r: &Report, dir: &Path) -> String {
 }
 
 fn json(r: &Report) -> serde_json::Value {
-    let ts = |t: u64| local(t).to_rfc3339();
+    let ts = |t: u64| crate::timefmt::local(&local(t));
     serde_json::json!({
         "metadata": crate::schemas::UPTIME.metadata(),
         "schema": SCHEMA,
@@ -1050,7 +1049,7 @@ fn json(r: &Report) -> serde_json::Value {
 }
 
 fn csv(r: &Report) -> String {
-    let ts = |t: u64| local(t).to_rfc3339();
+    let ts = |t: u64| crate::timefmt::local(&local(t));
     let mut out = String::from("start,end,duration_secs,hop,ended\n");
     for o in &r.outages {
         let ended = serde_json::to_value(o.ended)
@@ -1323,7 +1322,7 @@ mod tests {
     fn prune_keeps_ninety_days() {
         let dir = std::env::temp_dir().join(format!("nw-uptime-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let today = NaiveDate::from_ymd_opt(2026, 10, 24).unwrap();
+        let today = jiff::civil::date(2026, 10, 24);
         for d in ["2026-07-25", "2026-07-26", "2026-10-24", "notes.txt"] {
             std::fs::write(dir.join(format!("{d}.jsonl")), "").unwrap();
         }

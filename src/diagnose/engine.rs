@@ -11,7 +11,8 @@
 //! twenty. Detectors are stateless and fire every tick — turning that into a
 //! stable, human-sized list of findings happens here.
 
-use chrono::{DateTime, Duration, Local, TimeZone};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, ZonedDateTime};
 use std::collections::{HashMap, HashSet};
 
 use super::baseline::{BaselineStore, SigmaFloor};
@@ -22,30 +23,25 @@ use super::rules;
 /// Time source. A trait so the fixture and the tests can pin the clock and
 /// produce byte-identical reports.
 pub trait Clock: Send + Sync {
-    fn now(&self) -> DateTime<Local>;
+    fn now(&self) -> ZonedDateTime;
 }
 
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Local> {
-        Local::now()
+    fn now(&self) -> ZonedDateTime {
+        ZonedDateTime::now()
     }
 }
 
 /// A clock frozen at one instant, then advanced by hand.
 pub struct FixedClock {
-    at: std::sync::Mutex<DateTime<Local>>,
+    at: std::sync::Mutex<ZonedDateTime>,
 }
 
 impl FixedClock {
     pub fn at(s: &str) -> Self {
-        let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-            .expect("fixed clock needs YYYY-MM-DD HH:MM:SS");
-        let at = Local
-            .from_local_datetime(&naive)
-            .single()
-            .expect("unambiguous local time");
+        let at = parse_ts(s).expect("fixed clock needs an unambiguous YYYY-MM-DD HH:MM:SS");
         Self {
             at: std::sync::Mutex::new(at),
         }
@@ -53,13 +49,15 @@ impl FixedClock {
 
     pub fn advance_secs(&self, secs: i64) {
         let mut g = self.at.lock().unwrap();
-        *g += Duration::seconds(secs);
+        *g = g
+            .checked_add(SignedDuration::from_secs(secs))
+            .expect("a fixed clock stays in range");
     }
 }
 
 impl Clock for FixedClock {
-    fn now(&self) -> DateTime<Local> {
-        *self.at.lock().unwrap()
+    fn now(&self) -> ZonedDateTime {
+        self.at.lock().unwrap().clone()
     }
 }
 
@@ -76,7 +74,7 @@ impl FixedClock {
 
 /// A shared handle, so a caller can keep setting the clock an engine owns.
 impl Clock for std::sync::Arc<FixedClock> {
-    fn now(&self) -> DateTime<Local> {
+    fn now(&self) -> ZonedDateTime {
         self.as_ref().now()
     }
 }
@@ -228,8 +226,8 @@ fn replacement_resolvers(issue: &Issue) -> impl Iterator<Item = &str> {
         })
 }
 
-pub fn format_ts(dt: DateTime<Local>) -> String {
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+pub fn format_ts(dt: &ZonedDateTime) -> String {
+    dt.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Parse a `%Y-%m-%d %H:%M:%S` local stamp of the kind every issue carries.
@@ -237,10 +235,18 @@ pub fn format_ts(dt: DateTime<Local>) -> String {
 /// Public so surfaces that place an event on a time axis measure it against
 /// the same clock the engine wrote it with, instead of re-deriving an offset
 /// and drifting by a tick.
-pub fn parse_ts(s: &str) -> Option<DateTime<Local>> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|n| Local.from_local_datetime(&n).single())
+pub fn parse_ts(s: &str) -> Option<ZonedDateTime> {
+    civil_stamp(s).and_then(|n| {
+        TimeZone::system()
+            .into_ambiguous_zoned_datetime(n)
+            .unambiguous()
+            .ok()
+    })
+}
+
+/// A `%Y-%m-%d %H:%M:%S` stamp as a wall-clock time with no zone.
+fn civil_stamp(s: &str) -> Option<jiff::civil::DateTime> {
+    jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", s).ok()
 }
 
 /// Whether a mute that ends at `until`, a stamp like [`parse_ts`] reads, is
@@ -249,10 +255,16 @@ pub fn parse_ts(s: &str) -> Option<DateTime<Local>> {
 /// the later: at worst the mute lasts an hour longer, where returning neither
 /// ended it on the next tick. A stamp that does not parse has ended: a mute
 /// that never ends would hide the issue for good.
-fn mute_over<Tz: TimeZone>(until: &str, now: &DateTime<Tz>) -> bool {
-    chrono::NaiveDateTime::parse_from_str(until, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .and_then(|n| now.timezone().from_local_datetime(&n).latest())
+fn mute_over(until: &str, now: &ZonedDateTime) -> bool {
+    civil_stamp(until)
+        .and_then(|n| {
+            let ambiguous = now.time_zone().to_ambiguous_zoned_datetime(n);
+            // A stamp in the hour a clock skips names no instant at all.
+            if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+                return None;
+            }
+            ambiguous.later().ok()
+        })
         .is_none_or(|u| u <= *now)
 }
 
@@ -378,7 +390,7 @@ struct Pending {
     /// The last sample counted, when live timing is known.
     last: Option<std::time::Instant>,
     /// When it was first seen, which becomes the issue's `since`.
-    first_seen: DateTime<Local>,
+    first_seen: ZonedDateTime,
 }
 
 pub struct Engine {
@@ -388,7 +400,7 @@ pub struct Engine {
     by_key: HashMap<String, IssueId>,
     /// When the verify condition started holding for an issue. Cleared the
     /// moment it stops.
-    verifying_since: HashMap<IssueId, DateTime<Local>>,
+    verifying_since: HashMap<IssueId, ZonedDateTime>,
     clock: Box<dyn Clock>,
     settings: Settings,
     seq: u32,
@@ -396,7 +408,7 @@ pub struct Engine {
     verification_samples: HashMap<IssueId, (std::time::Instant, std::time::Instant)>,
     /// When an open issue's subject was first seen gone; see
     /// [`subject_gone`]. Cleared the moment it is not.
-    gone_since: HashMap<IssueId, DateTime<Local>>,
+    gone_since: HashMap<IssueId, ZonedDateTime>,
     /// Path issues whose target was the periodic trace target on some tick
     /// while they were open. Only these can expire when the trace target
     /// changes: a path traced by hand was never going to be traced again.
@@ -644,7 +656,7 @@ impl Engine {
             self.settings.thresholds.sigma_floor(),
         );
         let now = self.clock.now();
-        self.end_mutes(now);
+        self.end_mutes(&now);
         let detections: Vec<_> = detectors::detect(obs, base, &self.settings.thresholds)
             .into_iter()
             .filter(|d| {
@@ -658,15 +670,15 @@ impl Engine {
 
         for d in detections {
             if self.is_tracked_key(&d.key()) {
-                self.merge(d, now, now);
-            } else if let Some(since) = self.confirmed(&d, live.map(|(t, _)| t), now) {
+                self.merge(d, &now, &now);
+            } else if let Some(since) = self.confirmed(&d, live.map(|(t, _)| t), &now) {
                 self.pending.remove(&d.key());
-                self.merge(d, now, since);
+                self.merge(d, &now, &since);
             }
         }
 
-        self.age_unseen(&seen, obs, base, now, live);
-        self.decide_verifications(now);
+        self.age_unseen(&seen, obs, base, &now, live);
+        self.decide_verifications(&now);
 
         rules::apply_suppression(&mut self.issues);
         self.sort();
@@ -683,12 +695,12 @@ impl Engine {
     /// Return every issue whose mute has run out to Open. Read from the clock,
     /// not a timer, so a replayed episode ends each mute on the frame the live
     /// engine did.
-    fn end_mutes(&mut self, now: DateTime<Local>) {
+    fn end_mutes(&mut self, now: &ZonedDateTime) {
         for issue in &mut self.issues {
             let ended = issue
                 .state
                 .muted_until()
-                .is_some_and(|until| mute_over(until, &now));
+                .is_some_and(|until| mute_over(until, now));
             if ended {
                 issue.state = IssueState::Open;
             }
@@ -709,8 +721,8 @@ impl Engine {
         &mut self,
         d: &Detection,
         times: Option<&ObservationTimes>,
-        now: DateTime<Local>,
-    ) -> Option<DateTime<Local>> {
+        now: &ZonedDateTime,
+    ) -> Option<ZonedDateTime> {
         let need = self.settings.thresholds.confirmations(d.rule);
         let sample = times
             .and_then(|t| sample_time(d.rule, &d.subject, t))
@@ -718,7 +730,7 @@ impl Engine {
         let entry = self.pending.entry(d.key()).or_insert(Pending {
             samples: 0,
             last: None,
-            first_seen: now,
+            first_seen: now.clone(),
         });
         let new_sample = match (sample, entry.last) {
             (Some(at), Some(last)) => at > last,
@@ -728,7 +740,7 @@ impl Engine {
             entry.samples += 1;
             entry.last = sample;
         }
-        (entry.samples >= need).then_some(entry.first_seen)
+        (entry.samples >= need).then(|| entry.first_seen.clone())
     }
 
     /// `since` is when the condition was first seen: `now` for an issue that
@@ -740,7 +752,7 @@ impl Engine {
     /// could chase it forever. A merge that changes the severity keeps it
     /// too, so an issue that escalates from Info keeps the verify it opened
     /// with.
-    fn merge(&mut self, d: Detection, now: DateTime<Local>, since: DateTime<Local>) {
+    fn merge(&mut self, d: Detection, now: &ZonedDateTime, since: &ZonedDateTime) {
         let key = d.key();
         let ts = format_ts(now);
 
@@ -768,7 +780,10 @@ impl Engine {
                         _ => None,
                     };
                     let within = closed_at
-                        .map(|c| now - c <= Duration::minutes(RECURRENCE_WINDOW_MINS))
+                        .map(|c| {
+                            now.duration_since(&c)
+                                <= SignedDuration::from_mins(RECURRENCE_WINDOW_MINS)
+                        })
                         .unwrap_or(false);
                     if within {
                         issue.state = IssueState::Open;
@@ -809,9 +824,9 @@ impl Engine {
         self.open_new(d, now, since);
     }
 
-    fn open_new(&mut self, d: Detection, now: DateTime<Local>, since: DateTime<Local>) {
+    fn open_new(&mut self, d: Detection, now: &ZonedDateTime, since: &ZonedDateTime) {
         self.seq += 1;
-        let id = format!("{}-{:02}", now.format("%Y-%m%d"), self.seq);
+        let id = format!("{}-{:02}", now.strftime("%Y-%m%d"), self.seq);
         let ts = format_ts(now);
         // Take the key before the detection is consumed field by field.
         let key = d.key();
@@ -860,7 +875,7 @@ impl Engine {
         seen: &[String],
         obs: &Observations,
         base: &BaselineStore,
-        now: DateTime<Local>,
+        now: &ZonedDateTime,
         live: Option<(&ObservationTimes, std::time::Instant)>,
     ) {
         let mut closed: Vec<IssueId> = Vec::new();
@@ -869,8 +884,8 @@ impl Engine {
         // one too long for a Duration means never.
         let expire_after = i64::try_from(self.settings.expire_after_secs)
             .ok()
-            .and_then(Duration::try_seconds)
-            .unwrap_or(Duration::MAX);
+            .map(SignedDuration::from_secs)
+            .unwrap_or(SignedDuration::MAX);
         for issue in self.issues.iter_mut() {
             if !issue.state.is_tracked() {
                 continue;
@@ -889,8 +904,11 @@ impl Engine {
             let periodic = self.periodic_paths.contains(&issue.id);
             match subject_gone(issue, obs, &self.coverage, live, periodic) {
                 Some(reason) => {
-                    let since = *self.gone_since.entry(issue.id.clone()).or_insert(now);
-                    if now - since >= expire_after {
+                    let since = self
+                        .gone_since
+                        .entry(issue.id.clone())
+                        .or_insert_with(|| now.clone());
+                    if now.duration_since(since) >= expire_after {
                         issue.state = IssueState::Expired {
                             at: format_ts(now),
                             reason: reason.into(),
@@ -1007,8 +1025,12 @@ impl Engine {
                     }
                 }
             }
-            let started = *self.verifying_since.entry(issue.id.clone()).or_insert(now);
-            let held = live_held.unwrap_or_else(|| (now - started).num_seconds().max(0) as u64);
+            let started = self
+                .verifying_since
+                .entry(issue.id.clone())
+                .or_insert_with(|| now.clone());
+            let held =
+                live_held.unwrap_or_else(|| now.duration_since(started).as_secs().max(0) as u64);
             if held >= issue.verify.hold_secs {
                 issue.state = IssueState::AutoClosed { at: format_ts(now) };
                 closed.push(issue.id.clone());
@@ -1079,7 +1101,10 @@ impl Engine {
     }
 
     pub fn mute(&mut self, id: &str, mins: i64) -> bool {
-        let until = format_ts(self.clock.now() + Duration::minutes(mins));
+        let until =
+            format_ts(&self.clock.now().saturating_add(
+                SignedDuration::try_from_mins(mins).unwrap_or(SignedDuration::MAX),
+            ));
         self.mute_until(id, &until)
     }
 
@@ -1099,7 +1124,7 @@ impl Engine {
     /// which, because "netwatch watched it clear" and "a human said it was
     /// fine" are different claims.
     pub fn resolve(&mut self, id: &str) -> bool {
-        let at = format_ts(self.clock.now());
+        let at = format_ts(&self.clock.now());
         self.resolve_at(id, &at)
     }
 
@@ -1147,7 +1172,7 @@ impl Engine {
 
     /// Attach a finished test run to an issue and re-rank its causes.
     pub fn record_test(&mut self, id: &str, run: super::next_test::TestRun) -> bool {
-        let now = format_ts(self.clock.now());
+        let now = format_ts(&self.clock.now());
         let Some(issue) = self.issues.iter_mut().find(|i| i.id == id) else {
             return false;
         };
@@ -1164,7 +1189,7 @@ impl Engine {
     /// From here the engine decides whether it worked; see
     /// [`super::issue::VerifyOutcome`].
     pub fn mark_step_done(&mut self, id: &str, step: usize) -> bool {
-        let at = format_ts(self.clock.now());
+        let at = format_ts(&self.clock.now());
         self.mark_step_done_at(id, step, &at)
     }
 
@@ -1207,7 +1232,7 @@ impl Engine {
     /// re-run test still points at the cause), except hand-resolved and
     /// expired ones, which nothing measured; open and muted ones past their
     /// deadline did not.
-    fn decide_verifications(&mut self, now: DateTime<Local>) {
+    fn decide_verifications(&mut self, now: &ZonedDateTime) {
         use super::issue::VerifyOutcome;
         let ts = format_ts(now);
         for issue in &mut self.issues {
@@ -1265,7 +1290,9 @@ impl Engine {
                 })
             } else {
                 let deadline = parse_ts(&v.action_at).map(|a| {
-                    a + Duration::seconds(issue.verify.hold_secs as i64 + VERIFY_GRACE_SECS)
+                    a.saturating_add(SignedDuration::from_secs(
+                        (issue.verify.hold_secs as i64).saturating_add(VERIFY_GRACE_SECS),
+                    ))
                 });
                 match deadline {
                     Some(d) if now >= d => Some(if self.verifying_since.contains_key(&issue.id) {
@@ -1871,7 +1898,7 @@ mod tests {
 
     struct ClockRef(std::sync::Arc<FixedClock>);
     impl Clock for ClockRef {
-        fn now(&self) -> DateTime<Local> {
+        fn now(&self) -> ZonedDateTime {
             self.0.now()
         }
     }
@@ -2232,7 +2259,7 @@ mod tests {
     /// so these tests are about what follows an expiry rather than what
     /// causes one. The guard's own tests drive [`subject_gone`].
     fn expire(e: &mut Engine, id: &str, reason: &str) {
-        let at = format_ts(e.clock.now());
+        let at = format_ts(&e.clock.now());
         let issue = e.issues.iter_mut().find(|i| i.id == id).unwrap();
         issue.state = IssueState::Expired {
             at,
@@ -2885,7 +2912,7 @@ mod tests {
         clock.advance_secs(10);
         tick(&mut e, &recovered, 80);
         assert_eq!(
-            e.verifying_since.get(&new.id).copied(),
+            e.verifying_since.get(&new.id).cloned(),
             parse_ts("2026-09-03 06:49:30")
         );
         assert_eq!(e.verification_samples.get(&new.id), Some(&(at(80), at(80))));
@@ -3390,14 +3417,14 @@ mod tests {
         };
         let line = |e: &Engine| e.issues()[0].verify.threshold;
         let now = clock.now();
-        e.merge(slow(10.0), now, now);
+        e.merge(slow(10.0), &now, &now);
         assert_eq!(line(&e), 10.0);
 
         // Neither a later detection with another line nor the detector's
         // own pass, with the line it derives from the baseline, moves it.
         clock.advance_secs(5);
         let now = clock.now();
-        e.merge(slow(30.0), now, now);
+        e.merge(slow(30.0), &now, &now);
         clock.advance_secs(5);
         e.observe(&obs(40.0), &b);
         assert_eq!(e.issues().len(), 1, "{:#?}", e.issues());
@@ -3412,7 +3439,7 @@ mod tests {
         assert_eq!(e.open_count(), 0);
         clock.advance_secs(60);
         let now = clock.now();
-        e.merge(slow(20.0), now, now);
+        e.merge(slow(20.0), &now, &now);
         assert_eq!(e.issues()[0].state, IssueState::Open);
         assert_eq!(e.issues()[0].recurrence, 1);
         assert_eq!(line(&e), 20.0);
@@ -4083,74 +4110,29 @@ mod tests {
 
     /// A zone whose clocks go back at 01:00 UTC on 25 October 2026, as
     /// London's do, so wall time 01:00 to 02:00 happens twice that night.
-    #[derive(Clone, Copy, Debug)]
-    struct ClocksGoBack;
-
-    impl ClocksGoBack {
-        const SUMMER: i32 = 3_600;
-        fn change() -> chrono::NaiveDateTime {
-            chrono::NaiveDate::from_ymd_opt(2026, 10, 25)
-                .and_then(|d| d.and_hms_opt(1, 0, 0))
-                .unwrap()
-        }
-        fn offset(secs: i32) -> chrono::FixedOffset {
-            chrono::FixedOffset::east_opt(secs).unwrap()
-        }
-    }
-
-    impl TimeZone for ClocksGoBack {
-        type Offset = chrono::FixedOffset;
-        fn from_offset(_: &chrono::FixedOffset) -> Self {
-            ClocksGoBack
-        }
-        fn offset_from_local_date(
-            &self,
-            _: &chrono::NaiveDate,
-        ) -> chrono::LocalResult<chrono::FixedOffset> {
-            unreachable!("mute_over reads date-times")
-        }
-        fn offset_from_local_datetime(
-            &self,
-            local: &chrono::NaiveDateTime,
-        ) -> chrono::LocalResult<chrono::FixedOffset> {
-            let (summer, winter) = (Self::offset(Self::SUMMER), Self::offset(0));
-            if *local < Self::change() {
-                chrono::LocalResult::Single(summer)
-            } else if *local < Self::change() + Duration::hours(1) {
-                chrono::LocalResult::Ambiguous(summer, winter)
-            } else {
-                chrono::LocalResult::Single(winter)
-            }
-        }
-        fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> chrono::FixedOffset {
-            unreachable!("mute_over reads date-times")
-        }
-        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
-            Self::offset(if *utc < Self::change() {
-                Self::SUMMER
-            } else {
-                0
-            })
-        }
+    fn clocks_go_back() -> TimeZone {
+        TimeZone::posix("GMT0BST,M3.5.0/1,M10.5.0").unwrap()
     }
 
     /// A mute set at 01:10 summer time ends at 01:10 winter time, a stamp
     /// that names two instants. Read as neither, it ended on the next tick.
     #[test]
     fn a_mute_into_the_hour_the_clocks_go_back_lasts_its_hour() {
-        let muted_at = ClocksGoBack
-            .from_local_datetime(&ClocksGoBack::change())
-            .earliest()
-            .unwrap()
-            + Duration::minutes(10);
-        let until = (muted_at + Duration::hours(1))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        let step = |from: &ZonedDateTime, mins: i64| {
+            from.checked_add(SignedDuration::from_mins(mins)).unwrap()
+        };
+        // 01:00 on the night happens twice. The earlier one is summer time.
+        let change = clocks_go_back()
+            .into_ambiguous_zoned_datetime(jiff::civil::date(2026, 10, 25).at(1, 0, 0, 0))
+            .earlier()
+            .unwrap();
+        let muted_at = step(&change, 10);
+        let until = format_ts(&step(&muted_at, 60));
         assert_eq!(until, "2026-10-25 01:10:00");
 
         assert!(!mute_over(&until, &muted_at));
-        assert!(!mute_over(&until, &(muted_at + Duration::minutes(59))));
-        assert!(mute_over(&until, &(muted_at + Duration::hours(1))));
+        assert!(!mute_over(&until, &step(&muted_at, 59)));
+        assert!(mute_over(&until, &step(&muted_at, 60)));
         // A stamp that does not parse still ends the mute.
         assert!(mute_over("07:48", &muted_at));
     }

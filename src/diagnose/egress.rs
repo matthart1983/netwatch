@@ -609,7 +609,7 @@ mod tests {
             }
             let now = origin + Duration::from_secs(t);
             let obs = Observations {
-                now: super::super::engine::format_ts(clock.now()),
+                now: super::super::engine::format_ts(&clock.now()),
                 egress: Some(egress),
                 ..Default::default()
             };
@@ -665,7 +665,7 @@ mod tests {
             "vanished flows close after the hold, including no-subject coverage"
         );
         let ep = recorder
-            .flush(&engine, &super::super::engine::format_ts(clock.now()))
+            .flush(&engine, &super::super::engine::format_ts(&clock.now()))
             .unwrap();
         let replay = episode::replay(&ep);
         assert!(replay.matches(), "{:?}", replay.divergences);
