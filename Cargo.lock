@@ -625,7 +625,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1379,7 +1379,8 @@ dependencies = [
 [[package]]
 name = "netwatch-sdk"
 version = "0.5.0"
-source = "git+https://github.com/matthart1983/netwatch-sdk?branch=feat%2Fjiff#17ce33306a2ab4d238a293a5f75247a57cd16336"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31d84094e67d6609128b02f5a04732c4f01c9e5afa3575815bcac25d1415a26"
 dependencies = [
  "anyhow",
  "aya",
@@ -2173,7 +2174,7 @@ dependencies = [
  "errno 0.3.14",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2360,7 +2361,7 @@ version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
- "errno 0.3.14",
+ "errno 0.2.8",
  "libc",
 ]
 
