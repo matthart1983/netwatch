@@ -5,6 +5,7 @@
   Linux, macOS, Windows and FreeBSD.
 </p>
 
+<!-- The translations cover everything above "## Views". tests/readme_translations.rs fails when a command, link or heading here changes and they don't. -->
 <p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a></p>
 
 <p align="center">

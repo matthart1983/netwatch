@@ -28,7 +28,7 @@
   Github Awesome の動画 <a href="https://www.youtube.com/watch?v=TBOtZ3mBktM&amp;t=112s">35 Self-Hosted Projects on GitHub</a> で紹介されました。
 </p>
 
-> このページは英語版 [README](README.md) の翻訳です。内容が食い違う場合は英語版が正です。`docs/` 以下のドキュメントは現在英語のみです。
+> このページは英語版 [README](README.md) の前半部分の翻訳です。内容が食い違う場合は英語版が正です。残りの部分と `docs/` 以下のドキュメントは英語のみです。
 
 netwatch は、マシンがネットワーク上で何をしているかを表示します。すべての接続と、OS が提供する場合はその背後にあるプロセス、外へ向かう経路の各ホップのレイテンシ、そしてキャプチャ権限があればアプリケーション層までデコードしたパケット。バイナリ 1 つで動き、設定は不要です。
 
@@ -94,7 +94,7 @@ netwatch uptime --since 7d               # 今週の障害：いつ、どのく�
 netwatch geoip update                    # オフライン GeoIP データベースをダウンロード
 ```
 
-`daemon` は同じコレクターを画面なしで動かします。[systemd ユニット](packaging/systemd/netwatch.service)と [launchd エージェント](packaging/launchd/com.netwatch.agent.plist)が同梱されており、メトリクスの一覧は [Prometheus エクスポート](docs/observability-export.md)にあります。`--remote URL` と `NETWATCH_API_KEY` を指定すると、自分で運用するバックエンドへスナップショットを送信します。どちらも 1.x の間は受け付けられますが、動作は実験的で、データ形式は変わる可能性があります。AI Insights、`netwatch resolver set` と `recover`、PCAPNG のパケットコメント内の JSON も同様です：[対象範囲](docs/CAPABILITIES.md#experimental)。[すべてのコマンドとフラグ](docs/REFERENCE.md#command-line)。
+デーモン動作、Prometheus エクスポート、リモート送信、実験的な機能については[英語版 README](README.md#without-the-tui) を参照してください。
 
 ## タブ
 
@@ -113,55 +113,9 @@ netwatch geoip update                    # オフライン GeoIP データベー
 
 [すべてのキー操作](docs/REFERENCE.md#keyboard-controls)、[表示フィルター](docs/REFERENCE.md#display-filters)、[デコーダー](docs/REFERENCE.md#deep-packet-inspection)、[テーマ](docs/REFERENCE.md#themes)、[設定](docs/REFERENCE.md#configuration)。
 
-## ビュー
+## その他
 
-`V` で再起動せずに 3 つすべてを切り替えられます。コレクターは動き続けます。
-
-| ビュー | サイズ | 用途 |
-|---|---|---|
-| Full | 任意 | 上記の 10 タブ |
-| Lite（`--lite`） | 80x24 | Raspberry Pi への SSH セッションや tmux の分割ペイン |
-| Dense（`--view dense`） | 130x44 以上 | ページ冒頭の画像：4 つのボックス、点字文字のスループット、カーネルの TCP 詳細 |
-
-[このデザインにした理由](docs/DESIGN-0.30.md#8-dense-and-lite)。
-
-## ドキュメント
-
-以下のドキュメントは現在英語のみです。
-
-| | |
-|---|---|
-| [リファレンス](docs/REFERENCE.md) | キー、フィルター、デコーダー、設定、権限 |
-| [安定性](STABILITY.md) | 1.0 が約束すること、実験的なまま残るもの |
-| [Diagnose](docs/REFERENCE.md#how-it-works) | ベースライン、30 のルール、順位付けされた原因、検証済みのクローズ |
-| [TLS 復号](docs/REFERENCE.md#tls-13--12-decryption) | `SSLKEYLOGFILE` を netwatch に渡して自分の通信を読む |
-| [Egress リンター](docs/egress-linter-plan.md) | 宛先を観測し、ポリシーに昇格させ、ブロックした通信をアラート |
-| [セキュリティとフォレンジック](docs/REFERENCE.md#security--forensics) | ビーコニング、スキャン、DNS トンネリング、JA4、フライトレコーダー |
-| [機能マトリクス](docs/CAPABILITIES.md) | プラットフォームの違い、診断の限界、検証範囲 |
-| [プロセス特定の根拠](docs/attribution.md) | 識別、鮮度、カバレッジの分母、対照実験の結果 |
-| [doctor コマンド](docs/doctor.md) | 読み取り専用のセットアップレポート、JSON での機能一覧、任意のキャプチャ確認 |
-| [Design 0.30](docs/DESIGN-0.30.md) | 画面がこの見た目になっている理由 |
-| [アーキテクチャ](docs/WIKI.md) | ランタイム、ソース構成、権限モデル、ビルドと検証の方法 |
-| [AI Insights](docs/INSIGHTS.md) | Diagnose 内のオプションの LLM コメント。既定で無効。実験的 |
-| [Prometheus エクスポート](docs/observability-export.md) | 公開しているメトリクスとスクレイプ設定 |
-| [パッケージング](docs/PACKAGING.md) | すべての配布チャネルと、それぞれの更新方法 |
-| [変更履歴](CHANGELOG.md) | すべてのリリース |
-
-Diagnose がネットワークを誤って判断しましたか？見た内容と `netwatch diagnose run --format json` の出力を添えて [issue を作成](https://github.com/matthart1983/netwatch/issues/new?template=bug_report.md)してください。出力にはゲートウェイとリゾルバーのアドレスが含まれるので、公開したくない場合は削除してください。
-
-## 関連プロジェクト
-
-[syswatch](https://github.com/matthart1983/syswatch) と [diskwatch](https://github.com/matthart1983/diskwatch) は同じレイアウトと配色を使っています。[kernwatch](https://github.com/matthart1983/kernwatch) は Linux のスケジューリング、メモリ逼迫、ブロック I/O を扱います。[essh](https://github.com/matthart1983/essh) は接続が切れてもリモートシェルを維持するツールで、見た目も揃えています。
-
-## 謝辞
-
-パッケージングの多くは他の方々の仕事です。Dominiquini と kemelzaidan が AUR の [`netwatch-tui`](https://aur.archlinux.org/packages/netwatch-tui) と [`netwatch-tui-bin`](https://aur.archlinux.org/packages/netwatch-tui-bin) を、tomasrivera が [nixpkgs パッケージ](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/ne/netwatch/package.nix)を、[scillidan](https://github.com/scillidan) が [Scoop のエントリ](https://github.com/ScoopInstaller/Main/blob/master/bucket/netwatch.json)を、[pavelzw](https://github.com/pavelzw) が [conda-forge の feedstock](https://github.com/conda-forge/netwatch-feedstock) をメンテナンスしており、Homebrew のメンテナーがフォーミュラを core に取り込んでくれました。パッケージの問題はそれぞれのメンテナーへ、netwatch 自体のバグはこちらへ報告してください。
-
-[@lamchau](https://github.com/lamchau)、[@fdncred](https://github.com/fdncred)、[@PeteE](https://github.com/PeteE) がパッチを送ってくれました。再現手順付きで issue を立ててくれた方、設計について議論してくれた方のおかげで、私の環境以外の多くのターミナルでも正しく表示されるようになっています。
-
-## コントリビュート
-
-[Discussions](https://github.com/matthart1983/netwatch/discussions)、[issues](https://github.com/matthart1983/netwatch/issues)、[CONTRIBUTING.md](CONTRIBUTING.md)。
+以下は英語版 README を参照してください：[ビュー](README.md#views)、[ドキュメント](README.md#docs)、[関連プロジェクト](README.md#related)、[謝辞](README.md#thanks)、[コントリビュート](README.md#contributing)。
 
 ## ライセンス
 

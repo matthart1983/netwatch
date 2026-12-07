@@ -28,7 +28,7 @@
   曾入选 Github Awesome 的视频 <a href="https://www.youtube.com/watch?v=TBOtZ3mBktM&amp;t=112s">35 Self-Hosted Projects on GitHub</a>。
 </p>
 
-> 本页是英文 [README](README.md) 的译文。如有出入，以英文版为准；`docs/` 下的文档目前只有英文版。
+> 本页翻译了英文 [README](README.md) 的前半部分。如有出入，以英文版为准；其余部分和 `docs/` 下的文档目前只有英文版。
 
 netwatch 展示你的机器在网络上做了什么：每个连接，以及操作系统能提供时对应的进程；出站路径上每一跳的延迟；在拥有抓包权限时，还能把数据包解码到应用层。它只是一个二进制文件，不需要任何配置。
 
@@ -94,7 +94,7 @@ netwatch uptime --since 7d               # 本周的中断：何时、持续多�
 netwatch geoip update                    # 下载离线 GeoIP 数据库
 ```
 
-`daemon` 运行同一套采集器，只是没有界面；随附 [systemd 单元](packaging/systemd/netwatch.service)和 [launchd 代理](packaging/launchd/com.netwatch.agent.plist)，指标列表见 [Prometheus 导出](docs/observability-export.md)。`--remote URL` 配合 `NETWATCH_API_KEY` 可把快照推送到你自己运行的后端。两者在整个 1.x 期间都会继续被接受，但它们的行为仍属实验性质：数据格式可能变化。AI Insights、`netwatch resolver set` 与 `recover`，以及 PCAPNG 数据包注释中的 JSON 同样是实验性的：[涵盖范围](docs/CAPABILITIES.md#experimental)。[全部命令和参数](docs/REFERENCE.md#command-line)。
+后台运行、Prometheus 导出、远程推送和实验性功能的说明见[英文 README](README.md#without-the-tui)。
 
 ## 标签页
 
@@ -113,55 +113,9 @@ netwatch geoip update                    # 下载离线 GeoIP 数据库
 
 [全部快捷键](docs/REFERENCE.md#keyboard-controls)、[显示过滤器](docs/REFERENCE.md#display-filters)、[解码器](docs/REFERENCE.md#deep-packet-inspection)、[主题](docs/REFERENCE.md#themes)、[配置](docs/REFERENCE.md#configuration)。
 
-## 视图
+## 更多
 
-`V` 可以在三种视图间切换，无需重启；采集器一直在运行。
-
-| 视图 | 尺寸 | 适用场景 |
-|---|---|---|
-| Full | 任意 | 上面的十个标签页 |
-| Lite（`--lite`） | 80x24 | SSH 登录树莓派，或 tmux 分屏 |
-| Dense（`--view dense`） | 130x44 以上 | 首图所示：四个面板、盲文点阵吞吐量图、内核 TCP 细节 |
-
-[为什么是这个样子](docs/DESIGN-0.30.md#8-dense-and-lite)。
-
-## 文档
-
-以下文档目前只有英文版。
-
-| | |
-|---|---|
-| [参考手册](docs/REFERENCE.md) | 快捷键、过滤器、解码器、配置、权限 |
-| [稳定性](STABILITY.md) | 1.0 的承诺，以及哪些仍属实验性质 |
-| [Diagnose](docs/REFERENCE.md#how-it-works) | 基线、30 条规则、按排序的原因、已验证的关闭 |
-| [TLS 解密](docs/REFERENCE.md#tls-13--12-decryption) | 把 `SSLKEYLOGFILE` 指向 netwatch，查看你自己的流量 |
-| [出站流量检查](docs/egress-linter-plan.md) | 观察目的地，提升为策略，对被你拦截的流量告警 |
-| [安全与取证](docs/REFERENCE.md#security--forensics) | 信标、扫描、DNS 隧道、JA4、飞行记录器 |
-| [能力矩阵](docs/CAPABILITIES.md) | 平台差异、诊断局限与验证范围 |
-| [归因证据](docs/attribution.md) | 身份、时效性、覆盖率分母与对照结果 |
-| [Doctor 命令](docs/doctor.md) | 只读的环境报告、JSON 能力清单和可选的抓包检查 |
-| [Design 0.30](docs/DESIGN-0.30.md) | 界面为什么是现在这个样子 |
-| [架构](docs/WIKI.md) | 运行时、源码结构、权限模型、如何构建和验证 |
-| [AI Insights](docs/INSIGHTS.md) | Diagnose 中可选的 LLM 点评，默认关闭。实验性功能 |
-| [Prometheus 导出](docs/observability-export.md) | 暴露的指标和抓取配置 |
-| [打包](docs/PACKAGING.md) | 所有渠道，以及各渠道由谁更新 |
-| [更新日志](CHANGELOG.md) | 每个版本 |
-
-Diagnose 误判了你的网络？请[提交 issue](https://github.com/matthart1983/netwatch/issues/new?template=bug_report.md)，附上你看到的现象和 `netwatch diagnose run --format json` 的输出。输出里含有你的网关和解析器地址，如果不想公开，请先自行删去。
-
-## 相关项目
-
-[syswatch](https://github.com/matthart1983/syswatch) 和 [diskwatch](https://github.com/matthart1983/diskwatch) 使用相同的布局和配色。[kernwatch](https://github.com/matthart1983/kernwatch) 关注 Linux 调度、内存压力和块设备 I/O。[essh](https://github.com/matthart1983/essh) 在连接中断时保持远程 shell 不掉线，外观与前几个一致。
-
-## 致谢
-
-许多打包工作是其他人完成的。Dominiquini 和 kemelzaidan 在 AUR 上维护 [`netwatch-tui`](https://aur.archlinux.org/packages/netwatch-tui) 和 [`netwatch-tui-bin`](https://aur.archlinux.org/packages/netwatch-tui-bin)，tomasrivera 维护 [nixpkgs 软件包](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/ne/netwatch/package.nix)，[scillidan](https://github.com/scillidan) 维护 [Scoop 条目](https://github.com/ScoopInstaller/Main/blob/master/bucket/netwatch.json)，[pavelzw](https://github.com/pavelzw) 维护 [conda-forge feedstock](https://github.com/conda-forge/netwatch-feedstock)，Homebrew 维护者把配方收入了 core。打包问题请反馈给他们，netwatch 本身的 bug 请反馈到这里。
-
-[@lamchau](https://github.com/lamchau)、[@fdncred](https://github.com/fdncred) 和 [@PeteE](https://github.com/PeteE) 提交过补丁。每一位附上复现步骤提交 issue、或在设计问题上与我争论过的人，都让输出在比我的终端更多的终端上是正确的。
-
-## 参与贡献
-
-[Discussions](https://github.com/matthart1983/netwatch/discussions)、[issues](https://github.com/matthart1983/netwatch/issues)、[CONTRIBUTING.md](CONTRIBUTING.md)。
+以下内容见英文 README：[视图](README.md#views)、[文档](README.md#docs)、[相关项目](README.md#related)、[致谢](README.md#thanks)、[参与贡献](README.md#contributing)。
 
 ## 许可证
 

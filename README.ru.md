@@ -28,7 +28,7 @@
   Попал в видео Github Awesome <a href="https://www.youtube.com/watch?v=TBOtZ3mBktM&amp;t=112s">35 Self-Hosted Projects on GitHub</a>.
 </p>
 
-> Это перевод английского [README](README.md). Если они расходятся, верна английская версия. Документация в `docs/` пока есть только на английском.
+> Это перевод первой части английского [README](README.md). Если они расходятся, верна английская версия. Остальное и документация в `docs/` — только на английском.
 
 netwatch показывает, что ваша машина делает в сети: каждое соединение и процесс за ним, если ОС это сообщает; задержку на каждом хопе по пути наружу; а при наличии прав на захват — пакеты, разобранные вплоть до прикладного уровня. Это один исполняемый файл, настройка не нужна.
 
@@ -94,7 +94,7 @@ netwatch uptime --since 7d               # сбои за неделю: когд�
 netwatch geoip update                    # скачать офлайн-базы GeoIP
 ```
 
-`daemon` запускает те же сборщики, только без экрана; в комплекте есть [юнит systemd](packaging/systemd/netwatch.service) и [агент launchd](packaging/launchd/com.netwatch.agent.plist), а список метрик — в разделе [экспорт в Prometheus](docs/observability-export.md). `--remote URL` вместе с `NETWATCH_API_KEY` отправляет снимки на ваш собственный бэкенд. Оба флага будут приниматься на протяжении всей 1.x, но их поведение экспериментальное: формат данных может измениться. Это же касается AI Insights, `netwatch resolver set` и `recover`, а также JSON в комментариях пакетов PCAPNG: [что сюда входит](docs/CAPABILITIES.md#experimental). [Все команды и флаги](docs/REFERENCE.md#command-line).
+Работа в фоне, экспорт в Prometheus, отправка снимков и экспериментальные функции описаны в [английском README](README.md#without-the-tui).
 
 ## Вкладки
 
@@ -113,55 +113,9 @@ netwatch geoip update                    # скачать офлайн-базы 
 
 [Все клавиши](docs/REFERENCE.md#keyboard-controls), [фильтры отображения](docs/REFERENCE.md#display-filters), [декодеры](docs/REFERENCE.md#deep-packet-inspection), [темы](docs/REFERENCE.md#themes), [конфигурация](docs/REFERENCE.md#configuration).
 
-## Режимы
+## Дальше
 
-`V` переключает все три без перезапуска; сборщики продолжают работать.
-
-| Режим | Размер | Для чего |
-|---|---|---|
-| Full | любой | Десять вкладок выше |
-| Lite (`--lite`) | 80x24 | SSH-сессия на Raspberry Pi или панель tmux |
-| Dense (`--view dense`) | от 130x44 | Картинка в начале страницы: четыре панели, график шрифтом Брайля, детали TCP из ядра |
-
-[Почему они так выглядят](docs/DESIGN-0.30.md#8-dense-and-lite).
-
-## Документация
-
-Документы ниже пока есть только на английском.
-
-| | |
-|---|---|
-| [Справочник](docs/REFERENCE.md) | Клавиши, фильтры, декодеры, конфигурация, права |
-| [Стабильность](STABILITY.md) | Что обещает 1.0 и что остаётся экспериментальным |
-| [Diagnose](docs/REFERENCE.md#how-it-works) | Базовые линии, 30 правил, ранжированные причины, подтверждённые закрытия |
-| [Расшифровка TLS](docs/REFERENCE.md#tls-13--12-decryption) | Укажите netwatch на `SSLKEYLOGFILE` и читайте собственный трафик |
-| [Контроль исходящего трафика](docs/egress-linter-plan.md) | Наблюдайте за адресами назначения, закрепите политику, получайте оповещения о том, что блокируете |
-| [Безопасность и форензика](docs/REFERENCE.md#security--forensics) | Биконинг, сканирования, DNS-туннели, JA4, бортовой самописец |
-| [Матрица возможностей](docs/CAPABILITIES.md) | Различия платформ, пределы диагностики и объём проверки |
-| [Данные атрибуции](docs/attribution.md) | Идентификация, свежесть, знаменатели покрытия и контрольные результаты |
-| [Команда doctor](docs/doctor.md) | Отчёт о настройке только для чтения, возможности в JSON и необязательная проверка захвата |
-| [Design 0.30](docs/DESIGN-0.30.md) | Почему экраны выглядят именно так |
-| [Архитектура](docs/WIKI.md) | Рантайм, структура исходников, модель прав, сборка и проверка |
-| [AI Insights](docs/INSIGHTS.md) | Необязательные комментарии LLM внутри Diagnose, по умолчанию выключены. Экспериментально |
-| [Экспорт в Prometheus](docs/observability-export.md) | Доступные метрики и настройка сбора |
-| [Пакеты](docs/PACKAGING.md) | Все каналы и что их обновляет |
-| [Список изменений](CHANGELOG.md) | Каждый релиз |
-
-Diagnose неверно понял вашу сеть? [Откройте issue](https://github.com/matthart1983/netwatch/issues/new?template=bug_report.md): опишите, что вы увидели, и приложите вывод `netwatch diagnose run --format json`. В нём есть адреса вашего шлюза и DNS-резолвера — удалите их, если не хотите их показывать.
-
-## Похожие проекты
-
-[syswatch](https://github.com/matthart1983/syswatch) и [diskwatch](https://github.com/matthart1983/diskwatch) используют ту же раскладку и палитру. [kernwatch](https://github.com/matthart1983/kernwatch) показывает планировщик Linux, нехватку памяти и блочный ввод-вывод. [essh](https://github.com/matthart1983/essh) сохраняет удалённые сессии при обрывах соединения и выглядит так же.
-
-## Благодарности
-
-Большую часть упаковки сделали другие люди. Dominiquini и kemelzaidan поддерживают [`netwatch-tui`](https://aur.archlinux.org/packages/netwatch-tui) и [`netwatch-tui-bin`](https://aur.archlinux.org/packages/netwatch-tui-bin) в AUR, tomasrivera — [пакет nixpkgs](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/ne/netwatch/package.nix), [scillidan](https://github.com/scillidan) — [запись в Scoop](https://github.com/ScoopInstaller/Main/blob/master/bucket/netwatch.json), [pavelzw](https://github.com/pavelzw) — [feedstock в conda-forge](https://github.com/conda-forge/netwatch-feedstock), а мейнтейнеры Homebrew приняли формулу в core. Проблемы с пакетами сообщайте им, ошибки самого netwatch — сюда.
-
-[@lamchau](https://github.com/lamchau), [@fdncred](https://github.com/fdncred) и [@PeteE](https://github.com/PeteE) присылали патчи. Все, кто открывал issue с шагами воспроизведения или спорил о дизайне, — причина того, что вывод правильный не только в моём терминале.
-
-## Участие
-
-[Discussions](https://github.com/matthart1983/netwatch/discussions), [issues](https://github.com/matthart1983/netwatch/issues), [CONTRIBUTING.md](CONTRIBUTING.md).
+Остальное — в английском README: [режимы](README.md#views), [документация](README.md#docs), [похожие проекты](README.md#related), [благодарности](README.md#thanks), [участие](README.md#contributing).
 
 ## Лицензия
 
