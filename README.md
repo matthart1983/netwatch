@@ -5,6 +5,9 @@
   Linux, macOS, Windows and FreeBSD.
 </p>
 
+<!-- The translations cover everything above "## Views". tests/readme_translations.rs fails when a command, link or heading here changes and they don't. -->
+<p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a></p>
+
 <p align="center">
   <a href="https://github.com/matthart1983/netwatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/matthart1983/netwatch/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status on main"></a>
   <a href="https://github.com/matthart1983/netwatch/releases/latest"><img src="https://img.shields.io/github/v/release/matthart1983/netwatch" alt="Latest release"></a>
