@@ -546,9 +546,9 @@ pub struct App {
     pub ui: AppUiState,
     pub theme: Theme,
     pub graph_style: crate::graph::GraphStyle,
-    /// Kernel TCP state (cwnd / ssthresh / mss / rwnd) per flow. Only the
-    /// Dense view reads it, and only Linux populates it today — see
-    /// [`crate::collectors::tcp_info`].
+    /// Kernel TCP state (cwnd / ssthresh / mss / rwnd) per flow, refreshed in
+    /// every view. Diagnose judges sockets from it and the Dense view prints
+    /// it. Linux and macOS populate it: see [`crate::collectors::tcp_info`].
     pub tcp_info: crate::collectors::tcp_info::TcpInfoCollector,
     pub process_bandwidth: ProcessBandwidthCollector,
     pub insights_collector: Option<crate::collectors::insights::InsightsCollector>,
@@ -1308,6 +1308,18 @@ impl App {
     }
 
     /// Advance the shared collectors and diagnostic engine without rendering.
+    /// What runs every [`HEALTH_PROBE_TICKS`] ticks rather than every tick.
+    fn start_probe_cycle(&mut self) {
+        let gateway = self.config_collector.config.gateway.clone();
+        let dns = self.config_collector.config.primary_dns();
+        self.health_prober.probe(gateway.as_deref(), dns.as_deref());
+        self.process_bandwidth.refresh_cpu();
+        // In every view: the socket verdicts on Connections, Processes and the
+        // Dashboard come from this dump, and so do Diagnose's TCP rules. It
+        // runs on its own worker.
+        self.tcp_info.update();
+    }
+
     pub fn tick(&mut self) {
         if let Some(status) = self
             .capture_export
@@ -1414,15 +1426,7 @@ impl App {
         self.health_tick += 1;
         if self.health_tick >= HEALTH_PROBE_TICKS {
             self.health_tick = 0;
-            let gateway = self.config_collector.config.gateway.clone();
-            let dns = self.config_collector.config.primary_dns();
-            self.health_prober.probe(gateway.as_deref(), dns.as_deref());
-            self.process_bandwidth.refresh_cpu();
-            // Only the Dense view renders these, and a netlink dump on a busy
-            // host isn't free — so don't pay for it in the views that ignore it.
-            if self.ui.view_mode == ViewMode::Dense {
-                self.tcp_info.update();
-            }
+            self.start_probe_cycle();
             // Every worker a tick starts has now started once, and
             // `worker::spawn` returns only after its entry.
             crate::runtime::bootstrap::log_protections(self);
@@ -4586,6 +4590,39 @@ mod tests {
         super::start_startup_trace(&app);
         let result = app.traceroute_runner.result.lock().unwrap();
         assert!(matches!(result.status, TracerouteStatus::Idle));
+    }
+
+    /// The Full view's verdicts and Diagnose's TCP rules read the kernel's
+    /// TCP state, so no view may go without it.
+    #[test]
+    fn every_view_reads_the_kernels_tcp_state() {
+        if !crate::collectors::tcp_info::platform_supported() {
+            return;
+        }
+        for view in [
+            super::ViewMode::Full,
+            super::ViewMode::Lite,
+            super::ViewMode::Dense,
+        ] {
+            // Nothing for the prober to send to.
+            let mut app = super::App::prepare_with_config(crate::config::NetwatchConfig {
+                third_party_probes: false,
+                ..Default::default()
+            });
+            app.config_collector.config.gateway = None;
+            app.config_collector.config.dns_servers.clear();
+            app.ui.view_mode = view;
+            assert!(app.tcp_info.outcome().is_none());
+            app.start_probe_cycle();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.tcp_info.outcome().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{view:?} never asked the kernel"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]

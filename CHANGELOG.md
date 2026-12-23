@@ -15,6 +15,10 @@ All notable changes to NetWatch will be documented in this file.
   verdict. Egress opens on the `risk` order, so a destination the policy did not expect is
   above the busy ones; with no policy that is still volume. Picking a sort order overrides it
   on Processes and Egress.
+- **The kernel's TCP state is read in every view**, every five refreshes, not only in Dense.
+  Without it the Full view had no socket verdicts to show, and Diagnose's retransmit,
+  bufferbloat and zero-window rules waited on a visit to Dense; they can now open issues
+  wherever you are. A socket issue expires in every view once its socket closes.
 - **Identical rows fold.** Under `group: process` and `group: remote`, sockets to one address and
   port in one state are one `×N` row with their rates added up; `group: none` still lists each.
   On Processes a program's pids are one row, opened with `space` or a click, and `z` opens all.

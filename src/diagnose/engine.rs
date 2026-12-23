@@ -2492,7 +2492,7 @@ mod tests {
         }
     }
 
-    /// Outside the Dense view nothing refreshes the socket collector, so its
+    /// While netwatch is paused nothing refreshes the socket collector, so its
     /// last dump ages out. An empty list from a collector that has stopped,
     /// or one whose input the rule cannot use, is not a socket closing.
     #[test]

@@ -237,7 +237,7 @@ impl Times {
 struct Host {
     app: App,
     rows: Vec<Connection>,
-    /// Whether each publish carries a kernel TCP dump, as in the Dense view.
+    /// Whether each publish carries a kernel TCP dump, as in a running app.
     kernel: bool,
     published: Instant,
 }
@@ -264,7 +264,7 @@ impl Host {
         host
     }
 
-    /// Add what the Dense view's kernel dump and the diagnose pass after it
+    /// Add what the kernel dump and the diagnose pass after it
     /// leave: TCP state for every established flow, and socket verdicts.
     fn with_kernel_flows(mut self) -> Self {
         self.kernel = true;
@@ -692,6 +692,17 @@ fn scale_connections_frames() {
         host.app.ui.show_geo = false;
         let samples = host.frames(iterations(n));
         report.record("frame/connections/capped", n, samples, CONNECTIONS_FRAME);
+
+        // With the kernel's TCP state, every row also has a verdict to look up.
+        let mut host = Host::new(n).with_kernel_flows();
+        for (case, tab) in [
+            ("frame/connections/verdicts", Tab::Connections),
+            ("frame/processes/verdicts", Tab::Processes),
+        ] {
+            host.app.ui.current_tab = tab;
+            let samples = host.frames(iterations(n));
+            report.record(case, n, samples, CONNECTIONS_FRAME);
+        }
     }
     report.finish();
 }
@@ -711,8 +722,7 @@ fn scale_view_frames() {
             let samples = host.frames(iterations(n));
             report.record(case, n, samples, budget);
         }
-        // Only the Dense view asks the kernel for TCP state, and the verdicts
-        // that come of it show on the Dashboard too.
+        // With the kernel's TCP state and the verdicts that come of it.
         let mut host = host.with_kernel_flows();
         host.app.ui.current_tab = Tab::Dashboard;
         let samples = host.frames(iterations(n));
@@ -874,6 +884,31 @@ fn scale_poll_real_sockets() {
             "the poll missed some of this test's sockets"
         );
         report.record("poll/update", n, samples, POLL);
+
+        // The kernel TCP dump of the same sockets, which has its own worker.
+        let tcp = crate::collectors::tcp_info::TcpInfoCollector::new();
+        let samples: Vec<Duration> = (0..iters)
+            .map(|_| {
+                let before = tcp.timed_snapshot().1;
+                let started = Instant::now();
+                tcp.update();
+                while tcp.timed_snapshot().1 == before {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(60),
+                        "the dump never finished: {:?}",
+                        tcp.outcome()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let elapsed = started.elapsed();
+                // The dump publishes before it clears its busy flag, and an
+                // update in that gap would be dropped.
+                std::thread::sleep(Duration::from_millis(5));
+                elapsed
+            })
+            .collect();
+        assert!(tcp.snapshot().len() >= 2 * pairs);
+        report.show("poll/tcp_info", n, samples);
 
         // Reset rather than close, so the next size does not start with this
         // one's sockets in TIME_WAIT.
