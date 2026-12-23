@@ -27,6 +27,8 @@ All notable changes to NetWatch will be documented in this file.
   `←` `→` move a cursor that compares each metric in the minute before that moment with the ten
   seconds after, and `↑` `↓` put it on an event. The tab opens on `notable` events, which now
   include Diagnose issues, and folds routine connections into a count; `f` shows them.
+- **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
+  health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
   accent marks what can be pressed.
 

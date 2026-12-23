@@ -25,8 +25,10 @@
 //! values and two meters painting under their own readouts; the invariant
 //! tests exist so that class of drift cannot land here silently.
 //!
-//! Below 130×44 the view degrades to a 80×24 compact layout (the `ifaces` and
-//! `health` boxes drop, the graphs halve); below that, to a too-small notice.
+//! Under 44 rows the graph and the connection list give up the difference, and
+//! all four boxes stay down to 130×30. Below that the view degrades to a 80×24
+//! compact layout (the `ifaces` and `health` boxes drop, the graphs halve);
+//! below that, to a too-small notice.
 //! Degrading never scrolls horizontally and never moves a box that stayed.
 
 pub mod paint;
@@ -52,8 +54,13 @@ use std::collections::{HashMap, VecDeque};
 /// carry more history), tables get more rows and wider host columns. Below it
 /// we fall back to the compact layout.
 pub const GRID_W: u16 = 130;
-/// See [`GRID_W`].
+/// The height the design is drawn at. From here up the boxes grow in
+/// proportion; from here down to [`GRID_MIN_H`] the middle row keeps its
+/// twelve and the other two boxes shrink.
 pub const GRID_H: u16 = 44;
+/// Shortest terminal that still gets all four boxes: two-row plots, and three
+/// connections under the detail rows.
+pub const GRID_MIN_H: u16 = 30;
 /// The compact fallback, deliberately the same grid Lite targets.
 pub const COMPACT_W: u16 = 80;
 /// See [`COMPACT_W`].
@@ -178,8 +185,16 @@ impl Layout {
         // Vertical thirds, roughly as drawn: the graph gets the most, the
         // middle row the least, the connection list takes what's left so the
         // last row is always used.
-        let net_h = ((h as u32 * 36 / 100) as u16).max(16);
+        // Under the design height the middle row cannot give anything up
+        // (four hops and their verdict fill its twelve rows), so the graph and
+        // the list split the loss. A terminal two rows short used to lose the
+        // interface and health boxes whole.
         let mid_h = ((h as u32 * 27 / 100) as u16).max(12);
+        let net_h = if h < GRID_H {
+            (h - mid_h) / 2
+        } else {
+            ((h as u32 * 36 / 100) as u16).max(16)
+        };
         let conns_h = h - net_h - mid_h;
 
         let net = Rect::new(0, 0, w, net_h);
@@ -630,6 +645,13 @@ fn nice_ceiling(max: u64) -> u64 {
 /// Three gutter labels for a plot scaled to `max`: top, middle, zero.
 fn scale_labels(max: u64) -> [String; 3] {
     [short_bytes(max), short_bytes(max / 2), "0".to_string()]
+}
+
+/// The rows, from the top of a plot `h` tall, that its end, middle and other
+/// end are labelled on. The middle goes when there is no row between the ends.
+fn scale_rows(h: u16) -> [Option<u16>; 3] {
+    let last = h.saturating_sub(1);
+    [Some(0), (h >= 3).then_some(last / 2), Some(last)]
 }
 
 /// Compact byte scale for the 4-cell gutter: `512M`, `1.2G`, `0`.
@@ -1234,7 +1256,7 @@ fn rtt_str(rtt: Option<f64>) -> String {
 // ── render ──────────────────────────────────────────────────────────────────
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    if area.width >= GRID_W && area.height >= GRID_H {
+    if area.width >= GRID_W && area.height >= GRID_MIN_H {
         render_full(f, app, area);
     } else if area.width >= COMPACT_W && area.height >= COMPACT_H {
         render_compact(f, app, area);
@@ -1407,7 +1429,10 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
 
     let faint = Style::default().fg(t.border);
     for (i, label) in scale_labels(rx_max).iter().enumerate() {
-        let y = [l.row_down_chart, l.row_down_chart + 2, l.row_axis - 1][i];
+        let Some(row) = scale_rows(l.down_chart_h)[i] else {
+            continue;
+        };
+        let y = l.row_down_chart + row;
         put_right(f, GUTTER_TICK_X - 1, y, label, faint);
         put(f, GUTTER_TICK_X, y, "┤", faint);
     }
@@ -1445,7 +1470,10 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         .iter()
         .enumerate()
     {
-        let y = [l.row_up_chart, l.row_up_chart + 2, l.row_up_chart + 4][i];
+        let Some(row) = scale_rows(l.up_chart_h)[i] else {
+            continue;
+        };
+        let y = l.row_up_chart + row;
         put_right(f, GUTTER_TICK_X - 1, y, label, faint);
         put(f, GUTTER_TICK_X, y, "┤", faint);
     }
@@ -2779,6 +2807,10 @@ mod tests {
     /// of a 200×58 window, so every invariant is now swept across sizes.
     fn sizes() -> Vec<Rect> {
         [
+            (130, 30),
+            (171, 41),
+            (145, 42),
+            (200, 43),
             (130, 44),
             (131, 45),
             (160, 50),
@@ -2849,10 +2881,34 @@ mod tests {
                 l.row_up_label < l.net.y + l.net.height - 1,
                 "{tag}: the upload label must stay inside the box"
             );
+            let (down, up) = if area.height < GRID_H { (2, 2) } else { (6, 5) };
             assert!(
-                l.down_chart_h >= 6 && l.up_chart_h >= 5,
+                l.down_chart_h >= down && l.up_chart_h >= up,
                 "{tag}: plots never shrink below the design"
             );
+        }
+    }
+
+    /// Under the design height the four boxes stay, and the scale labels stay
+    /// on their own plots.
+    #[test]
+    fn a_terminal_a_few_rows_short_keeps_all_four_boxes() {
+        assert_eq!(scale_rows(6), [Some(0), Some(2), Some(5)]);
+        assert_eq!(scale_rows(5), [Some(0), Some(2), Some(4)]);
+        assert_eq!(scale_rows(2), [Some(0), None, Some(1)]);
+        let app = App::prepare_with_config(crate::config::NetwatchConfig::default());
+        for (w, h, all) in [(171, 41, true), (130, 30, true), (130, 29, false)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| render(f, &app, f.area())).unwrap();
+            let buf = terminal.backend().buffer();
+            let screen: String = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|at| buf[at].symbol())
+                .collect();
+            for title in ["┤ ifaces ├", "┤ health ├"] {
+                assert_eq!(screen.contains(title), all, "{title} at {w}×{h}");
+            }
         }
     }
 
@@ -2886,7 +2942,11 @@ mod tests {
                 l.conns.y + l.conns.height - 1,
                 "{tag}: the connection list must run to the bottom border"
             );
-            assert!(l.conn_rows >= 10, "{tag}: never fewer rows than the design");
+            let rows = if area.height < GRID_H { 3 } else { 10 };
+            assert!(
+                l.conn_rows >= rows,
+                "{tag}: never fewer rows than the design"
+            );
         }
     }
 

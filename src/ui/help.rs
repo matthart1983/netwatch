@@ -155,7 +155,7 @@ fn build_dense_help_lines(theme: &Theme) -> Vec<Line<'static>> {
     lines.push(section_header(theme, "NOTES"));
     lines.push(key_line(theme, "RTT", "From captured TCP handshakes only"));
     lines.push(key_line(theme, "cwnd", "Kernel TCP state; Linux + macOS"));
-    lines.push(key_line(theme, "size", "Needs 130×44, then grows to fit"));
+    lines.push(key_line(theme, "size", "Needs 130×30, best from 130×44"));
 
     lines
 }
@@ -235,7 +235,7 @@ const FULL_HELP: &[Section] = &[
             ),
             (
                 "V / v",
-                "Cycle view: full → lite → dense (dense needs 130×44)",
+                "Cycle view: full → lite → dense (dense needs 130×30)",
             ),
             ("L (shift)", "Switch to the Lite view"),
             ("R (shift)", "Arm/disarm flight recorder"),

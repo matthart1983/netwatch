@@ -63,7 +63,7 @@ pub struct NetwatchConfig {
     pub theme: String,
 
     /// Which view starts: `full` (the tabbed TUI), `lite` (one 80×24 screen),
-    /// or `dense` (the four-box 130×44 screen). `full` stays the default —
+    /// or `dense` (the four-box screen, 130×30 or larger). `full` stays the default —
     /// the other two are opt-in, and `--view` overrides this for one run.
     #[serde(default = "default_view")]
     pub view: String,

@@ -82,7 +82,7 @@ Packet capture needs elevated access. On Linux, grant `cap_net_raw,cap_bpf,cap_p
 netwatch              # interfaces, connections, config. No privileges.
 sudo netwatch         # works; root containment is limited
 netwatch --lite       # one 80x24 screen
-netwatch --view dense # four boxes, 130x44 or larger
+netwatch --view dense # four boxes, 130x30 or larger
 netwatch --demo       # replay a recorded Diagnose incident, no capture needed
 ```
 
@@ -126,7 +126,7 @@ netwatch geoip update                    # download the offline GeoIP databases
 |---|---|---|
 | Full | any | The ten tabs above |
 | Lite (`--lite`) | 80x24 | An SSH session to a Pi, or a tmux split |
-| Dense (`--view dense`) | 130x44+ | The hero image: four boxes, braille throughput, kernel TCP detail |
+| Dense (`--view dense`) | 130x30+, best from 130x44 | The hero image: four boxes, braille throughput, kernel TCP detail |
 
 [Why they look like this](docs/DESIGN-0.30.md#8-dense-and-lite).
 

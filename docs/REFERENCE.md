@@ -820,7 +820,7 @@ start, so there is nothing to validate.
 | `T` | Traceroute |
 | `W` | Whois lookup |
 | `t` | The tab's own time control: scale (Dashboard), range (Stats, Timeline), run test (Diagnose) |
-| `V` | Cycle view: full → lite → dense (dense needs 130×44, then grows to fit) |
+| `V` | Cycle view: full → lite → dense (all four dense boxes need 130×30, and grow to fit) |
 | `L` | Switch to the Lite view |
 | `,` | Settings |
 | `:` | Command palette: type part of an action's name, `↵` runs it |
