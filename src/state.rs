@@ -54,6 +54,8 @@ pub struct AppCaches {
     pub top_conn_history: HashMap<(String, String), VecDeque<u64>>,
     /// Rolling RX rate history per (process, pid) for the Process drill-in
     /// chart. Updated each connection-collector tick.
+    /// Gateway, DNS and internet probes for as long as the Timeline can show.
+    pub probe_log: [VecDeque<(std::time::Instant, Option<f64>)>; 3],
     pub top_proc_rx_history: HashMap<(String, Option<u32>), VecDeque<u64>>,
     /// The same for TX, so the drill-in draws both directions as the
     /// Interfaces and Stats charts do.

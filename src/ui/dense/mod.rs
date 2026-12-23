@@ -41,6 +41,8 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::collectors::connections::Connection;
+use crate::collectors::pulse::Way;
+use crate::graph::Trace;
 use crate::theme::Theme;
 use crate::ui::text::{self, truncate_end as truncate};
 use crate::ui::widgets::{format_bytes_rate, format_bytes_total};
@@ -545,77 +547,30 @@ pub fn cpt_cols(w: u16) -> Vec<Col> {
 
 // ── data shaping ────────────────────────────────────────────────────────────
 
-/// The most recent `out` samples, oldest-first, left-padded when there aren't
-/// enough yet.
-///
-/// One sample per sub-column, so each tick shifts the plot by exactly one
-/// sub-column and it **scrolls**. The first cut bucketed the *entire* 600-sample
-/// history into however many sub-columns the plot had, which meant every tick
-/// re-divided all 600 samples into new buckets and redrew every column — the
-/// plot churned in place instead of moving, which is what read as jitter. It
-/// also quietly disagreed with the axis: the label said `2m` while the plot
-/// showed five minutes squeezed into the same width.
-pub fn fit_samples(data: &[u64], out: usize) -> Vec<u64> {
-    if out == 0 {
-        return Vec::new();
-    }
-    if data.len() >= out {
-        return data[data.len() - out..].to_vec();
-    }
-    let mut v = vec![0u64; out - data.len()];
-    v.extend_from_slice(data);
-    v
+/// `45s`, `2m`, in the gutter beside the axis.
+fn window_short(window: std::time::Duration) -> String {
+    crate::ui::lite::window_label(window.as_secs() as usize, 1000)
 }
 
-/// Fit the connection cache's fixed time window to the available sub-columns.
-/// Unlike the scrolling throughput plot, these histories have only 30 samples:
-/// one sample per sub-column would leave a permanent empty left edge once the
-/// sparkline is wider than 15 cells. [`fit_window`] keeps the same time span
-/// at every width.
-fn fit_conn_history(data: &[u64], out: usize) -> Vec<u64> {
-    fit_window(data, crate::app::TOP_CONN_HISTORY_LEN, out)
+/// A connection's rate history, for a sparkline `width` columns wide.
+fn conn_trace(app: &App, history: &[u64], width: u16) -> Trace {
+    let slots = usize::from(width) * 2;
+    let signal = app.tick_signal(history.iter().copied());
+    Trace::single(app.graph_now(), app.conn_span(), slots, signal, chart_max)
 }
 
-/// The last `window` samples spread across `out` sub-columns.
-///
-/// For plots whose header claims a fixed span — the `60s` sparkline in the
-/// interface table, the connection histories here and the detail graphs on
-/// the Connections and Processes tabs — at whatever width they get.
-/// Missing history is padded *before* resampling, so a short one fills from
-/// the right at its real age instead of being stretched across the plot.
-///
-/// Narrower than the window, each sub-column takes the **max** of its bucket
-/// rather than decimating, so a spike inside a bucket survives; dropping it
-/// would hide the one thing worth seeing in a 15-cell graph. Wider, samples
-/// repeat. One sample per sub-column there left the plot's left side blank
-/// whenever it had more sub-columns than the window had samples.
-pub fn fit_window(data: &[u64], window: usize, out: usize) -> Vec<u64> {
-    if out == 0 {
-        return Vec::new();
-    }
-    let win = fit_samples(data, window.max(1));
-    (0..out)
-        .map(|i| {
-            let a = i * win.len() / out;
-            let b = ((i + 1) * win.len() / out).max(a + 1);
-            win[a..b].iter().copied().max().unwrap_or(0)
-        })
-        .collect()
-}
-
-/// How a connection's sparkline moves: with its connection, wherever the row
-/// is, and by as many slots as [`fit_conn_history`] gave each sample.
-fn conn_motion(subject: impl std::hash::Hash, slots: &[u64]) -> crate::graph::Motion {
-    crate::graph::Motion {
-        step: slots.len() as f32 / crate::app::TOP_CONN_HISTORY_LEN as f32,
-        ..crate::graph::Motion::keyed(subject)
-    }
-}
-
-/// How many samples cover `secs` of wall clock, given the refresh interval.
-/// History gains one sample per refresh tick, not per second.
-fn samples_for_secs(secs: u64, refresh_rate_ms: u64) -> usize {
-    ((secs * 1000) / refresh_rate_ms.max(1)).max(1) as usize
+/// Both directions of the captured interface, each to its own scale.
+fn net_trace(app: &App, width: u16) -> Trace {
+    let ifaces = app.traffic.interfaces();
+    let iface: Vec<_> = ifaces
+        .iter()
+        .filter(|i| i.name == app.capture_interface)
+        .collect();
+    let slots = usize::from(width) * 2;
+    let signals = [Way::Rx, Way::Tx].map(|way| app.traffic_signal(&iface, way));
+    let scale = |v: &[Vec<u64>]| v.iter().map(|v| chart_max(v)).collect();
+    let span = app.graph_span_for(slots);
+    Trace::new(app.graph_now(), span, slots, signals.into(), scale)
 }
 
 /// The plot's ceiling, rounded up to something a human reads as a scale.
@@ -1180,10 +1135,7 @@ fn conn_history_header(f: &mut Frame, col: &Col, y: u16, app: &App, t: &Theme) {
         f,
         col,
         y,
-        &crate::ui::lite::window_label(
-            crate::app::TOP_CONN_HISTORY_LEN,
-            app.user_config.refresh_rate_ms,
-        ),
+        &format!("{:<3}", app.conn_window()),
         Style::default().fg(t.text_muted),
     );
 }
@@ -1342,17 +1294,8 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
     let ifaces = app.traffic.interfaces();
     let iface = ifaces.iter().find(|i| i.name == app.capture_interface);
 
-    let rx_hist: Vec<u64> = iface
-        .map(|i| i.rx_history.iter().copied().collect())
-        .unwrap_or_default();
-    let tx_hist: Vec<u64> = iface
-        .map(|i| i.tx_history.iter().copied().collect())
-        .unwrap_or_default();
-    let samples = l.chart_w as usize * 2;
-    let rx = fit_samples(&rx_hist, samples);
-    let tx = fit_samples(&tx_hist, samples);
-    let rx_max = chart_max(&rx);
-    let tx_max = chart_max(&tx);
+    let trace = net_trace(app, l.chart_w);
+    let (rx_max, tx_max) = (trace.ceilings()[0], trace.ceilings()[1]);
 
     let degraded = is_degraded(app);
     let sub = if degraded {
@@ -1414,7 +1357,7 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         f,
         34,
         l.row_down_label,
-        &format!("avg {}", short_bytes(mean(&rx))),
+        &format!("avg {}", short_bytes(trace.mean(0))),
         dim,
     );
     if let Some(i) = iface {
@@ -1446,11 +1389,11 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         put(f, GUTTER_TICK_X, y, "┤", faint);
     }
     if !paused {
-        paint::area_graph(
+        crate::graph::show_area(
             f.buffer_mut(),
             Rect::new(CHART_X, l.row_down_chart, l.chart_w, l.down_chart_h),
-            &rx,
-            rx_max,
+            &trace,
+            0,
             &ramps.down,
             false,
         );
@@ -1459,18 +1402,18 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
     // ── the shared axis ──
     let rule: String = "─".repeat(l.chart_w as usize);
     put(f, CHART_X, l.row_axis, &rule, faint);
-    let window = crate::ui::lite::window_label(samples, app.user_config.refresh_rate_ms);
+    let window = window_short(trace.window());
     put_right(f, GUTTER_TICK_X - 1, l.row_axis, &window, dim);
     put(f, GUTTER_TICK_X, l.row_axis, "┤", faint);
     put_right(f, l.content_x_end, l.row_axis, "┤ now ├", dim);
 
     // ── upload half, mirrored ──
     if !paused {
-        paint::area_graph(
+        crate::graph::show_area(
             f.buffer_mut(),
             Rect::new(CHART_X, l.row_up_chart, l.chart_w, l.up_chart_h),
-            &tx,
-            tx_max,
+            &trace,
+            1,
             &ramps.up,
             true,
         );
@@ -1512,7 +1455,7 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         f,
         34,
         l.row_up_label,
-        &format!("avg {}", short_bytes(mean(&tx))),
+        &format!("avg {}", short_bytes(trace.mean(1))),
         dim,
     );
     if let Some(i) = iface {
@@ -1542,13 +1485,6 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
             Style::default().fg(t.status_warn),
         );
     }
-}
-
-fn mean(v: &[u64]) -> u64 {
-    if v.is_empty() {
-        return 0;
-    }
-    (v.iter().map(|x| *x as u128).sum::<u128>() / v.len() as u128) as u64
 }
 
 fn compact_count(n: u64) -> String {
@@ -1588,6 +1524,10 @@ fn render_ifaces(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout)
     header(f, l.row_if_head, &l.if_cols, Some(if_col::DOWN), t);
 
     let spark = &l.if_cols[if_col::SPARK];
+    let span = app.graph_span(std::time::Duration::from_secs(60));
+    let window = format!("{:<3}", window_short(span.at(app.graph_now())));
+    let muted = Style::default().fg(t.text_muted);
+    cell(f, spark, l.row_if_head, &window, muted);
     for (i, r) in rows.iter().take(l.if_rows as usize).enumerate() {
         let y = l.row_if_first + i as u16;
         let down = r.state == "down";
@@ -1650,19 +1590,13 @@ fn render_ifaces(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout)
         if down || idle || r.history.is_empty() {
             paint::baseline(f.buffer_mut(), spark.x, y, spark.w, t.border);
         } else {
-            let window = samples_for_secs(60, app.user_config.refresh_rate_ms);
-            let s = fit_window(&r.history, window, spark.w as usize * 2);
-            paint::spark(
-                f.buffer_mut(),
-                Rect::new(spark.x, y, spark.w, 1),
-                &s,
-                chart_max(&s),
-                &ramps.down,
-                crate::graph::Motion {
-                    step: s.len() as f32 / window as f32,
-                    ..crate::graph::Motion::keyed(("row", &r.name))
-                },
-            );
+            let ifaces = app.traffic.interfaces();
+            let iface: Vec<_> = ifaces.iter().filter(|i| i.name == r.name).collect();
+            let signal = app.traffic_signal(&iface, Way::Rx);
+            let slots = usize::from(spark.w) * 2;
+            let s = Trace::single(app.graph_now(), span, slots, signal, chart_max);
+            let at = Rect::new(spark.x, y, spark.w, 1);
+            paint::spark(f.buffer_mut(), at, &s, &ramps.down);
         }
     }
 
@@ -2120,7 +2054,7 @@ fn render_conns(
         let is_sel = page_start + i == sel;
         if let DenseRow::Parent { group, collapsed } = row {
             let summed = group_history(history, group);
-            render_group_row(f, t, ramps, l, group, &summed, *collapsed, is_sel, y);
+            render_group_row(f, app, t, ramps, l, group, &summed, *collapsed, is_sel, y);
             continue;
         }
         let Some(c) = row.conn() else { continue };
@@ -2229,20 +2163,13 @@ fn render_conns(
         if dead || flat(&c.history) {
             paint::baseline(f.buffer_mut(), spark.x, y, spark.w, t.border);
         } else {
-            let s = fit_conn_history(&c.history, spark.w as usize * 2);
+            let s = conn_trace(app, &c.history, spark.w);
             let ramp = if c.retransmits > 0 {
                 &ramps.load
             } else {
                 &ramps.down
             };
-            paint::spark(
-                f.buffer_mut(),
-                Rect::new(spark.x, y, spark.w, 1),
-                &s,
-                chart_max(&s),
-                ramp,
-                conn_motion((&c.process, &c.local, &c.remote), &s),
-            );
+            paint::spark(f.buffer_mut(), Rect::new(spark.x, y, spark.w, 1), &s, ramp);
         }
     }
 }
@@ -2251,6 +2178,7 @@ fn render_conns(
 #[allow(clippy::too_many_arguments)]
 fn render_group_row(
     f: &mut Frame,
+    app: &App,
     t: &Theme,
     ramps: &Ramps,
     l: &Layout,
@@ -2340,16 +2268,9 @@ fn render_group_row(
     if r.dead || flat(history) {
         paint::baseline(f.buffer_mut(), spark.x, y, spark.w, t.border);
     } else {
-        let s = fit_conn_history(history, spark.w as usize * 2);
+        let s = conn_trace(app, history, spark.w);
         let ramp = if r.degraded { &ramps.load } else { &ramps.down };
-        paint::spark(
-            f.buffer_mut(),
-            Rect::new(spark.x, y, spark.w, 1),
-            &s,
-            chart_max(&s),
-            ramp,
-            conn_motion((&group.key, "group"), &s),
-        );
+        paint::spark(f.buffer_mut(), Rect::new(spark.x, y, spark.w, 1), &s, ramp);
     }
 }
 
@@ -2547,20 +2468,15 @@ fn render_detail(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, c: &ConnRow
     );
     put_right(f, l.content_x_end, l.row_detail_2, &internals, dim);
 
-    let window = crate::ui::lite::window_label(
-        crate::app::TOP_CONN_HISTORY_LEN,
-        app.user_config.refresh_rate_ms,
-    );
+    let window = app.conn_window();
     put(f, 4, l.row_detail_3, &format!("rate {window}"), dim);
     if !c.history.is_empty() {
-        let s = fit_conn_history(&c.history, l.detail_spark_w as usize * 2);
+        let s = conn_trace(app, &c.history, l.detail_spark_w);
         paint::spark(
             f.buffer_mut(),
             Rect::new(l.detail_spark_x, l.row_detail_3, l.detail_spark_w, 1),
             &s,
-            chart_max(&s),
             &ramps.down,
-            conn_motion("detail", &s),
         );
     }
     // The address, not `host`: that is the SNI name when there is one.
@@ -2590,21 +2506,8 @@ fn render_compact(f: &mut Frame, app: &App, area: Rect) {
     let ramps = Ramps::from_theme(t);
     let ifaces = app.traffic.interfaces();
     let iface = ifaces.iter().find(|i| i.name == app.capture_interface);
-    let samples = cl.chart_w as usize * 2;
-    let rx = fit_samples(
-        &iface
-            .map(|i| i.rx_history.iter().copied().collect::<Vec<_>>())
-            .unwrap_or_default(),
-        samples,
-    );
-    let tx = fit_samples(
-        &iface
-            .map(|i| i.tx_history.iter().copied().collect::<Vec<_>>())
-            .unwrap_or_default(),
-        samples,
-    );
-    let rx_max = chart_max(&rx);
-    let tx_max = chart_max(&tx);
+    let trace = net_trace(app, cl.chart_w);
+    let (rx_max, tx_max) = (trace.ceilings()[0], trace.ceilings()[1]);
 
     paint::panel(
         f.buffer_mut(),
@@ -2642,11 +2545,11 @@ fn render_compact(f: &mut Frame, app: &App, area: Rect) {
         &format!("peak {}", short_bytes(rx_max)),
         dim,
     );
-    paint::area_graph(
+    crate::graph::show_area(
         f.buffer_mut(),
         Rect::new(CPT_CHART_X, cl.row_down_chart, cl.chart_w, cl.chart_h),
-        &rx,
-        rx_max,
+        &trace,
+        0,
         &ramps.down,
         false,
     );
@@ -2658,21 +2561,15 @@ fn render_compact(f: &mut Frame, app: &App, area: Rect) {
         &"─".repeat((cl.chart_w - 3) as usize),
         faint,
     );
-    put(
-        f,
-        2,
-        cl.row_axis,
-        &crate::ui::lite::window_label(samples, app.user_config.refresh_rate_ms),
-        dim,
-    );
+    put(f, 2, cl.row_axis, &window_short(trace.window()), dim);
     put(f, 6, cl.row_axis, "┤", faint);
     put_right(f, cl.x_end, cl.row_axis, "┤ now ├", dim);
 
-    paint::area_graph(
+    crate::graph::show_area(
         f.buffer_mut(),
         Rect::new(CPT_CHART_X, cl.row_up_chart, cl.chart_w, cl.chart_h),
-        &tx,
-        tx_max,
+        &trace,
+        1,
         &ramps.up,
         true,
     );
@@ -2804,14 +2701,12 @@ fn render_compact(f: &mut Frame, app: &App, area: Rect) {
         if flat(&c.history) {
             paint::baseline(f.buffer_mut(), spark.x, y, spark.w, t.border);
         } else {
-            let s = fit_conn_history(&c.history, spark.w as usize * 2);
+            let s = conn_trace(app, &c.history, spark.w);
             paint::spark(
                 f.buffer_mut(),
                 Rect::new(spark.x, y, spark.w, 1),
                 &s,
-                chart_max(&s),
                 &ramps.down,
-                conn_motion((&c.process, &c.local, &c.remote), &s),
             );
         }
     }
@@ -3243,68 +3138,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn charts_carry_two_samples_per_column() {
-        // The whole reason for braille here. If a caller ever passes width
-        // instead of width*2, the plot silently shows half the window.
-        let l = Layout::new(Rect::new(0, 0, 130, 44));
-        let c = CompactLayout::new(Rect::new(0, 0, 80, 24));
-        assert_eq!(fit_samples(&[1, 2, 3], l.chart_w as usize * 2).len(), 240);
-        assert_eq!(fit_samples(&[1, 2, 3], c.chart_w as usize * 2).len(), 148);
-    }
-
-    /// The plot must **scroll**, not re-bucket. One sample per sub-column, so
-    /// a tick shifts everything left by exactly one and every other column is
-    /// unchanged — that identity is what makes the graph look smooth instead
-    /// of churning in place.
-    #[test]
-    fn fit_samples_scrolls_by_exactly_one_sample_per_tick() {
-        let history: Vec<u64> = (0..600).collect();
-        let before = fit_samples(&history, 240);
-
-        let mut after_history = history.clone();
-        after_history.push(600);
-        let after = fit_samples(&after_history, 240);
-
-        assert_eq!(
-            &before[1..],
-            &after[..239],
-            "every column except the newest must be the previous frame shifted one left"
-        );
-        assert_eq!(*after.last().unwrap(), 600, "`now` is the newest sample");
-    }
-
-    /// A windowed plot covers exactly the span its header claims, and a spike
-    /// inside a bucket survives — dropping it would hide the only interesting
-    /// thing in a 15-cell graph.
-    #[test]
-    fn fit_window_covers_its_claimed_span_and_keeps_spikes() {
-        let mut data = vec![1u64; 600];
-        data[560] = 999; // inside the last 120 samples
-        data[10] = 5000; // long outside the window
-        let out = fit_window(&data, 120, 30);
-        assert_eq!(out.len(), 30);
-        assert!(
-            out.contains(&999),
-            "a spike in the window must survive: {out:?}"
-        );
-        assert!(
-            !out.contains(&5000),
-            "a sample older than the window must not appear"
-        );
-    }
-
-    /// A short history sits at its real age in the window rather than being
-    /// stretched across it, wide or narrow.
-    #[test]
-    fn fit_window_pads_a_short_history_to_its_window() {
-        assert_eq!(fit_window(&[10, 20], 4, 8), [0, 0, 0, 0, 10, 10, 20, 20]);
-        let mut narrow = vec![0; 29];
-        narrow.push(20);
-        assert_eq!(fit_window(&[10, 20], 60, 30), narrow);
-        assert!(fit_window(&[10], 60, 0).is_empty());
-    }
-
     /// The interface sparkline covers the 60s its header claims at every
     /// width and refresh rate. It drew one sample per sub-column whenever the
     /// window held fewer samples than the plot had sub-columns, and left the
@@ -3385,57 +3218,6 @@ mod tests {
         let a = chart_max(&[430_000, 300_000]);
         let b = chart_max(&[470_000, 310_000]);
         assert_eq!(a, b, "a 9% change in peak must not rescale the plot");
-    }
-
-    /// btop fills its plot in from the right as history accrues; it does not
-    /// stretch what it has across the whole window. Ours must not either.
-    #[test]
-    fn fit_samples_fills_from_the_right_and_never_stretches() {
-        let out = fit_samples(&[5, 6], 8);
-        assert_eq!(out, vec![0, 0, 0, 0, 0, 0, 5, 6]);
-        assert_eq!(
-            *out.last().unwrap(),
-            6,
-            "`now` must land on the last sample"
-        );
-
-        // A 20-sample history in a 240-sample plot must stay 20 samples wide,
-        // not become 20 plateaus twelve columns each.
-        let short: Vec<u64> = (1..=20).collect();
-        let wide = fit_samples(&short, 240);
-        assert_eq!(wide.len(), 240);
-        assert_eq!(&wide[220..], &short[..], "real samples sit flush right");
-        assert!(
-            wide[..220].iter().all(|&v| v == 0),
-            "the past is empty, not smeared"
-        );
-    }
-
-    #[test]
-    fn fit_samples_handles_empty_and_zero() {
-        assert_eq!(fit_samples(&[], 4), vec![0, 0, 0, 0]);
-        assert!(fit_samples(&[1, 2], 0).is_empty());
-    }
-
-    #[test]
-    fn connection_history_warms_up_without_stretching_its_age() {
-        let depth = crate::app::TOP_CONN_HISTORY_LEN;
-        let fitted = fit_conn_history(&[10, 20], depth * 2);
-        assert!(fitted[..(depth - 2) * 2].iter().all(|&v| v == 0));
-        assert_eq!(&fitted[(depth - 2) * 2..], &[10, 10, 20, 20]);
-        assert_eq!(fit_conn_history(&[], 8), vec![0; 8]);
-        assert!(fit_conn_history(&[10], 0).is_empty());
-    }
-
-    #[test]
-    fn narrow_connection_sparklines_keep_old_and_new_peaks() {
-        let mut history = vec![1; crate::app::TOP_CONN_HISTORY_LEN];
-        history[0] = 100;
-        *history.last_mut().unwrap() = 200;
-        let fitted = fit_conn_history(&history, 10);
-        assert_eq!(fitted[0], 100);
-        assert_eq!(fitted[9], 200);
-        assert_eq!(&fitted[1..9], &[1; 8]);
     }
 
     /// A list that reorders under the cursor is the difference between a live
@@ -3717,6 +3499,7 @@ mod group_tests {
         )]);
         let groups = conn_groups(rank_conns(&history, &conns));
         let summed = group_history(&history, &groups[0]);
+        let app = crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
         let theme = crate::theme::nord();
         let ramps = Ramps::from_theme(&theme);
         for width in [130, 160, 240, 400] {
@@ -3727,6 +3510,7 @@ mod group_tests {
                 .draw(|frame| {
                     render_group_row(
                         frame,
+                        &app,
                         &theme,
                         &ramps,
                         &layout,

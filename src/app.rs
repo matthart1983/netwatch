@@ -502,8 +502,17 @@ pub struct App {
     pub uptime: crate::uptime::Monitor,
     pub packet_collector: PacketCollector,
     pub session_started_at: std::time::Instant,
-    /// The time graphs end at. See [`App::graph_now`].
+    /// Interface traffic ten times a second, for the graphs.
+    pub pulse: crate::collectors::pulse::Pulse,
+    /// When the latest refresh was due. Its readings are placed there and not
+    /// at the few milliseconds later they were taken, or every one would
+    /// shift the whole record a little.
     graph_clock: std::time::Instant,
+    /// Where graphs that are still filling their window start.
+    graph_origin: std::time::Instant,
+    /// What "now" is to the frame being drawn, set by the terminal loop. It
+    /// stands still while paused.
+    view_time: Option<std::time::Instant>,
     pub capture_interface: String,
     /// The interface the default route left by when netwatch started: the one
     /// the gateway and the resolvers belong to.
@@ -696,7 +705,10 @@ impl App {
             uptime: crate::uptime::Monitor::new(None),
             packet_collector,
             session_started_at: std::time::Instant::now(),
+            pulse: Default::default(),
             graph_clock: std::time::Instant::now(),
+            graph_origin: std::time::Instant::now(),
+            view_time: None,
             capture_interface,
             bpf_filter_active,
             incident_recorder: IncidentRecorder::new(),
@@ -864,32 +876,134 @@ impl App {
         crate::graph::GraphOpts {
             fade: self.user_config.graph_fade,
             bg: self.theme.bg,
-            motion: Default::default(),
-            clip: None,
+            turn: None,
             terminal_palette: self.theme.defers_to_terminal(),
             baseline: true,
         }
     }
 
-    /// "Now" for a time axis: the latest refresh, to the millisecond it was
-    /// due.
-    ///
-    /// A plot that reads the real clock moves with every redraw, a key press
-    /// included, and a refresh a few milliseconds early or late can carry it
-    /// over two slots or none. This moves by one refresh interval at each
-    /// refresh, and catches up only when it is a whole interval out.
+    /// "Now" for a graph and its time axis: one moment for everything on the
+    /// frame.
     pub fn graph_now(&self) -> std::time::Instant {
-        let now = std::time::Instant::now();
-        // Between sessions of refreshing, in a test or before the first one.
-        let stale = self.refresh_interval() * 3;
-        if now.saturating_duration_since(self.graph_clock) > stale {
-            now
+        self.view_time.unwrap_or_else(std::time::Instant::now)
+    }
+
+    fn start_frame(&mut self) -> std::time::Instant {
+        let now = match self.view_time {
+            Some(held) if self.ui.paused => held,
+            _ => std::time::Instant::now(),
+        };
+        self.view_time = Some(now);
+        now
+    }
+
+    fn graph_pace(&self) -> crate::graph::motion::Pace {
+        use crate::graph::motion::{Pace, REMOTE, SMOOTHEST};
+        let far = std::env::var_os("SSH_CONNECTION").is_some();
+        if !self.user_config.graph_motion {
+            Pace::Off
+        } else if self.ui.paused || self.covered() {
+            Pace::Held
         } else {
-            self.graph_clock
+            Pace::Moving(if far { REMOTE } else { SMOOTHEST })
         }
     }
 
-    fn refresh_interval(&self) -> std::time::Duration {
+    /// The window of a graph that shows up to `full`: all there is to show,
+    /// until there is that much. Every graph has the same start, so graphs of
+    /// one length share a time axis.
+    pub fn graph_span(&self, full: std::time::Duration) -> crate::graph::Stretch {
+        crate::graph::Stretch::new(self.graph_from(), full)
+    }
+
+    /// When the record starts: with the session, unless the histories go back
+    /// further. The start must not move with the clock, or every graph would
+    /// shift sideways when a refresh is late.
+    fn graph_from(&self) -> std::time::Instant {
+        let every = self.refresh_interval();
+        let ticks = self.traffic.interfaces();
+        let ticks = ticks.iter().map(|i| i.rx_history.len()).max().unwrap_or(0) as u32;
+        let known = self.graph_origin.min(self.session_started_at);
+        match self.graph_clock.checked_sub(every * ticks) {
+            Some(first) if first + every * 3 < known => first,
+            _ => known,
+        }
+    }
+
+    /// The window of a graph `slots` wide that shows a refresh a slot, or
+    /// everything kept if that is less.
+    pub fn graph_span_for(&self, slots: usize) -> crate::graph::Stretch {
+        let kept = std::time::Duration::from_secs(HISTORY_WINDOW_SECS - 5);
+        self.graph_span((self.refresh_interval() * slots as u32).min(kept))
+    }
+
+    /// The window of a connection's rate history.
+    pub fn conn_span(&self) -> crate::graph::Stretch {
+        self.graph_span(self.refresh_interval() * TOP_CONN_HISTORY_LEN as u32)
+    }
+
+    /// How much of it there is, for a column header.
+    pub fn conn_window(&self) -> String {
+        let shown = self.conn_span().at(self.graph_now());
+        crate::ui::lite::window_label(shown.as_millis() as usize, 1)
+    }
+
+    /// When the latest refresh was due.
+    pub fn graph_tick(&self) -> std::time::Instant {
+        self.graph_clock
+    }
+
+    /// `values`, one a refresh and the last from the latest.
+    pub fn tick_signal(&self, values: impl IntoIterator<Item = u64>) -> crate::graph::Signal {
+        crate::graph::Signal::regular(values, self.graph_clock, self.refresh_interval())
+    }
+
+    /// What `interfaces` carried, added up.
+    pub fn traffic_signal(
+        &self,
+        interfaces: &[&crate::collectors::traffic::InterfaceTraffic],
+        way: crate::collectors::pulse::Way,
+    ) -> crate::graph::Signal {
+        use crate::collectors::pulse::Way;
+        use crate::ui::dashboard::{aggregate_rx, aggregate_tx};
+        let values = match way {
+            Way::Rx => aggregate_rx(interfaces),
+            Way::Tx => aggregate_tx(interfaces),
+            Way::Both => aggregate_rx(interfaces)
+                .into_iter()
+                .zip(aggregate_tx(interfaces))
+                .map(|(rx, tx)| rx + tx)
+                .collect(),
+        };
+        let names = interfaces.iter().map(|i| i.name.clone());
+        self.tick_signal(values).fed(self.pulse.feed(names, way))
+    }
+
+    /// Answers from a health probe, in microseconds.
+    pub fn probe_signal(
+        &self,
+        values: &VecDeque<Option<f64>>,
+        times: &VecDeque<std::time::Instant>,
+    ) -> crate::graph::Signal {
+        let every = self.refresh_interval() * HEALTH_PROBE_TICKS;
+        if values.len() != times.len() {
+            return Default::default();
+        }
+        let micros = |v: &Option<f64>| {
+            v.filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1000.0).round().max(1.0) as u64)
+        };
+        // A probe's completion time wanders, so a little over one period.
+        let hold = every + self.refresh_interval();
+        crate::graph::Signal::timed(
+            times.iter().copied().zip(values.iter().map(micros)),
+            every,
+            hold,
+        )
+        .read_every(self.refresh_interval())
+    }
+
+    pub fn refresh_interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.user_config.refresh_rate_ms.clamp(100, 5000))
     }
 
@@ -901,6 +1015,7 @@ impl App {
             .saturating_duration_since(next)
             .max(next.saturating_duration_since(now));
         self.graph_clock = if out < every { next } else { now };
+        self.graph_origin = self.graph_from();
     }
 
     /// Something is open over the view, so its graphs keep still.
@@ -1343,7 +1458,6 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        self.advance_graph_clock();
         if let Some(status) = self
             .capture_export
             .as_mut()
@@ -1373,6 +1487,7 @@ impl App {
         if self.ui.paused {
             return;
         }
+        self.advance_graph_clock();
         self.traffic.update();
 
         // Refresh interface info every ~10 ticks (10s at 1s tick rate)
@@ -1446,6 +1561,7 @@ impl App {
         let dns = self.config_collector.config.primary_dns().is_some();
         self.uptime
             .observe(&self.health_prober.status(), gateway, dns);
+        self.log_probes();
 
         self.health_tick += 1;
         if self.health_tick >= HEALTH_PROBE_TICKS {
@@ -1520,6 +1636,28 @@ impl App {
         if at.is_some() && at != self.caches.proc_tcp_at {
             self.caches.proc_tcp_at = at;
             update_proc_tcp(&mut self.caches.proc_tcp, &conns, &flows);
+        }
+    }
+
+    /// Add the probes finished since the last refresh to the hour-long record.
+    fn log_probes(&mut self) {
+        let hs = self.health_prober.status();
+        let series = [
+            (&hs.gateway_rtt_history, &hs.completed.gateway_history),
+            (&hs.dns_rtt_history, &hs.completed.dns_history),
+            (&hs.internet_rtt_history, &hs.completed.internet_history),
+        ];
+        let hour = std::time::Duration::from_secs(3_600 + 30);
+        for (log, (values, times)) in self.caches.probe_log.iter_mut().zip(series) {
+            if values.len() != times.len() {
+                continue;
+            }
+            let after = log.back().map(|(at, _)| *at);
+            let new = times.iter().copied().zip(values.iter().copied());
+            log.extend(new.filter(|(at, _)| after.is_none_or(|a| *at > a)));
+            while log.front().is_some_and(|(at, _)| at.elapsed() > hour) {
+                log.pop_front();
+            }
         }
     }
 
@@ -1873,20 +2011,14 @@ where
     //   5. Handle whatever else is already queued the same way, so a burst of
     //      input costs one frame rather than one each
     // Each iteration is: render → wait → handle → repeat. While it waits, the
-    // graphs already drawn move toward the sample that has just arrived; that
-    // repaints them and nothing else. See `graph::motion`.
+    // graphs already drawn go on moving; that repaints them and nothing else. See `graph::motion`.
     // Collectors run on background threads and share state via Arc<Mutex<T>>.
-    let mut ticked = true;
     'frames: loop {
-        crate::graph::motion::begin(
-            std::time::Instant::now(),
-            app.user_config.graph_motion && !app.covered(),
-            std::mem::take(&mut ticked),
-            app.refresh_interval(),
-        );
+        let now = app.start_frame();
+        crate::graph::motion::begin(now, app.graph_pace());
         let drawn = present(terminal, |f| {
             draw_frame(f, &mut app);
-            crate::graph::motion::end(f.buffer_mut());
+            crate::graph::motion::end(f.buffer_mut(), now);
         });
         if let Err(error) = drawn {
             // A hangup fails the frame's write, the one the TUI is blocked in
@@ -1908,9 +2040,9 @@ where
         let mut spent = std::time::Duration::ZERO;
         let mut event = loop {
             // A terminal that takes long to accept a frame gets fewer, so that
-            // drawing never has more than an eighth of the time.
+            // drawing never has more than a fifth of the time.
             let next = crate::graph::motion::next_frame(std::time::Instant::now())
-                .map(|wait| wait.max(spent * 8));
+                .map(|wait| wait.max(spent * 4));
             tokio::select! {
                 biased;
                 _ = &mut shutdown => {
@@ -1938,7 +2070,6 @@ where
         };
         // Bound each batch so continuous input cannot starve rendering or signals.
         for index in 0..64 {
-            ticked |= matches!(event, AppEvent::Tick);
             if handle_event(&mut app, event, remote) {
                 finish_session(&mut app);
                 return Ok(());
@@ -2471,7 +2602,7 @@ fn update_top_conn_history(
 
     let push = |buf: &mut VecDeque<u64>, rate: f64| {
         buf.push_back(rate.round() as u64);
-        if buf.len() > TOP_CONN_HISTORY_LEN {
+        if buf.len() > TOP_CONN_HISTORY_LEN + SPARE_SAMPLES {
             buf.pop_front();
         }
     };
@@ -2522,6 +2653,9 @@ pub(crate) fn top_conn_host(addr: &str) -> &str {
 /// had to repeat each sample across two or three columns and a one-second
 /// burst became a solid block.
 pub const TOP_PROC_HISTORY_LEN: usize = tick_history_len(1000);
+/// Kept beyond what a graph's window holds. Its left edge is still sliding
+/// off the oldest sample when the next one arrives.
+pub const SPARE_SAMPLES: usize = 4;
 const IFACE_EVENTS_CAP: usize = 200;
 
 #[derive(Debug, Clone)]

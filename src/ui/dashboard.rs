@@ -1,5 +1,7 @@
 use crate::app::App;
+use crate::collectors::pulse::Way;
 use crate::collectors::traffic::InterfaceTraffic;
+use crate::graph::{Signal, Trace};
 use crate::sort::{SortColumn, TabSortState};
 use crate::ui::text::truncate_end as truncate;
 use crate::ui::widgets;
@@ -45,6 +47,7 @@ const IFACE_MIN_ROWS: u16 = 4;
 /// throughput tile showing one, at identical width. Same column, different
 /// moment, no way to tell.
 const KPI_WINDOW_SECS: u64 = 300;
+const KPI_WINDOW: std::time::Duration = std::time::Duration::from_secs(KPI_WINDOW_SECS);
 
 /// How far apart rx and tx peaks have to be before the throughput mirror
 /// gives each half its own scale. At 20× the quieter direction is under one
@@ -230,7 +233,7 @@ struct HealthCell {
     value: Option<String>,
     unit: &'static str,
     reading: Reading,
-    history: Vec<u64>,
+    history: Signal,
     /// Diagnose rules that would explain an alarm here, if one fired.
     rules: &'static [&'static str],
 }
@@ -245,14 +248,15 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
     let cfg = &app.config_collector.config;
     let gateway = cfg.gateway.clone().unwrap_or_default();
     let dns = cfg.primary_dns().unwrap_or_default();
-    let rtt = |label, value: Option<f64>, subject: &str, metric, history: &_, rules| HealthCell {
-        label,
-        value: value.map(fmt_ms),
-        unit: "ms",
-        reading: Reading::baselined(app, subject, metric, value),
-        history: rtt_history_to_u64(history),
-        rules,
-    };
+    let rtt =
+        |label, value: Option<f64>, subject: &str, metric, history: Signal, rules| HealthCell {
+            label,
+            value: value.map(fmt_ms),
+            unit: "ms",
+            reading: Reading::baselined(app, subject, metric, value),
+            history,
+            rules,
+        };
 
     // Loss has no learned distribution: the only healthy value is zero, so
     // there is nothing to be σ away from. It says what window it measured
@@ -314,7 +318,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             hs.gateway_rtt_ms,
             &gateway,
             "gateway.rtt",
-            &hs.gateway_rtt_history,
+            app.probe_signal(&hs.gateway_rtt_history, &hs.completed.gateway_history),
             &["gateway."],
         ),
         rtt(
@@ -322,7 +326,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             hs.dns_rtt_ms,
             &dns,
             "dns.rtt_p50",
-            &hs.dns_rtt_history,
+            app.probe_signal(&hs.dns_rtt_history, &hs.completed.dns_history),
             &["dns."],
         ),
         rtt(
@@ -330,7 +334,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             hs.internet_rtt_ms,
             "internet",
             "path.rtt",
-            &hs.internet_rtt_history,
+            app.probe_signal(&hs.internet_rtt_history, &hs.completed.internet_history),
             &["path."],
         ),
         HealthCell {
@@ -338,7 +342,10 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             value: measured.map(|pct| format!("{pct:.0}")),
             unit: "%",
             reading: loss,
-            history: rtt_history_to_loss(&hs.gateway_rtt_history),
+            history: app.probe_signal(
+                &rtt_history_to_loss(&hs.gateway_rtt_history),
+                &hs.completed.gateway_history,
+            ),
             rules: &["path.high_loss", "gateway.unreachable"],
         },
         HealthCell {
@@ -346,7 +353,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             value: Some(format!("{per_min:.0}")),
             unit: "/min",
             reading: retrans,
-            history: Vec::new(),
+            history: Signal::default(),
             rules: &["tcp.retrans_burst"],
         },
     ]
@@ -364,7 +371,7 @@ fn render_health(f: &mut Frame, app: &App, area: Rect) {
     let inner = widgets::Panel::new("health")
         .meta(format!(
             "last {} against each baseline",
-            fmt_window(KPI_WINDOW_SECS)
+            fmt_window(app.graph_span(KPI_WINDOW).at(app.graph_now()).as_secs())
         ))
         .fit(area.width)
         .render(f, t, area);
@@ -372,7 +379,6 @@ fn render_health(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     // Health series advance once per probe.
-    let probe_secs = probe_window_secs(app, 1);
     let edge = |i: usize| inner.x + (usize::from(inner.width) * i / cells.len()) as u16;
     for (i, cell) in cells.iter().enumerate() {
         let from = edge(i);
@@ -386,11 +392,11 @@ fn render_health(f: &mut Frame, app: &App, area: Rect) {
         // A column of padding either side, and one for the rule.
         let x = from + if i > 0 { 2 } else { 1 };
         let area = Rect::new(x, inner.y, edge(i + 1).saturating_sub(x + 1), inner.height);
-        render_health_cell(f, app, cell, probe_secs, area);
+        render_health_cell(f, app, cell, area);
     }
 }
 
-fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, probe_secs: u64, area: Rect) {
+fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, area: Rect) {
     let t = &app.theme;
     let r = &cell.reading;
     let alarmed = r.severity == t.status_warn || r.severity == t.status_error;
@@ -455,27 +461,24 @@ fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, probe_secs: u
     if cell.history.is_empty() || spark_w < 8 {
         return;
     }
-    // Onto the shared window, so a column is the same moment in every cell.
-    let data = crate::graph::resample_recorded(
-        &cell.history,
-        probe_secs,
-        KPI_WINDOW_SECS,
-        usize::from(spark_w),
-    );
-    let drawn = data.len() as u16;
-    let motion = crate::graph::Motion::keyed(("health", area.x, area.y)).scrolling(
-        std::time::Duration::from_secs(probe_secs),
-        std::time::Duration::from_secs(KPI_WINDOW_SECS),
+    // One window for every cell, so a column is the same moment in each.
+    let plot = Rect::new(area.x, area.y + 1, spark_w, 1);
+    let trace = Trace::single(
+        app.graph_now(),
+        app.graph_span(KPI_WINDOW),
         usize::from(spark_w) * crate::graph::samples_per_column(app.graph_style),
+        cell.history.clone(),
+        |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
     );
-    crate::graph::render_bucketed_with_max(
-        f,
-        Rect::new(area.x + spark_w - drawn, area.y + 1, drawn, 1),
-        &data,
-        crate::graph::settled(crate::graph::robust_max(&data, 0.95)),
+    let color = if alarmed { r.severity } else { t.neutral() };
+    crate::graph::show_trace(
+        f.buffer_mut(),
+        plot,
+        &trace,
+        0,
         app.graph_style,
-        if alarmed { r.severity } else { t.neutral() },
-        app.graph_opts().moving(motion),
+        color,
+        app.graph_opts(),
     );
 }
 
@@ -653,6 +656,18 @@ pub(crate) fn split_scale(rx_peak: u64, tx_peak: u64) -> bool {
     rx_peak / tx_peak >= SPLIT_SCALE_RATIO || tx_peak / rx_peak >= SPLIT_SCALE_RATIO
 }
 
+/// Ceilings for received and sent: one for both, unless that would hide the
+/// quieter of them.
+pub(crate) fn mirror_ceilings(shown: &[Vec<u64>]) -> Vec<u64> {
+    let peak = |v: &[u64]| v.iter().copied().max().unwrap_or(0);
+    let (rx, tx) = (peak(&shown[0]), peak(&shown[1]));
+    if split_scale(rx, tx) {
+        vec![rx, tx]
+    } else {
+        vec![rx.max(tx); 2]
+    }
+}
+
 fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
     let interfaces = app.traffic.interfaces();
     let actives = active_ifaces(&interfaces, &app.interface_info);
@@ -660,8 +675,8 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
         name: actives
             .first()
             .map_or(widgets::NO_VALUE, |i| i.name.as_str()),
-        rx: aggregate_rx(&actives),
-        tx: aggregate_tx(&actives),
+        rx: app.traffic_signal(&actives, Way::Rx),
+        tx: app.traffic_signal(&actives, Way::Tx),
         rx_rate: actives.iter().map(|i| i.rx_rate).sum(),
         tx_rate: actives.iter().map(|i| i.tx_rate).sum(),
         badge: Some(crate::app::Tab::Interfaces),
@@ -673,8 +688,8 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
 pub(super) struct Throughput<'a> {
     /// Beside the title.
     pub name: &'a str,
-    pub rx: Vec<u64>,
-    pub tx: Vec<u64>,
+    pub rx: Signal,
+    pub tx: Signal,
     pub rx_rate: f64,
     pub tx_rate: f64,
     pub badge: Option<crate::app::Tab>,
@@ -700,34 +715,39 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
     let t = &app.theme;
     let Throughput {
         name,
-        rx: agg_rx,
-        tx: agg_tx,
+        rx,
+        tx,
         rx_rate: total_rx,
         tx_rate: total_tx,
         badge,
     } = chart;
-    let peak = agg_rx
-        .iter()
-        .chain(agg_tx.iter())
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let rx_peak = agg_rx.iter().copied().max().unwrap_or(0);
-    let tx_peak = agg_tx.iter().copied().max().unwrap_or(0);
-    // Split only when the quieter direction would otherwise be invisible, and
-    // only when it has something to show: two empty halves are still better
-    // read against one scale.
-    let split = split_scale(rx_peak, tx_peak);
-    let mean = {
-        let n = agg_rx.len() + agg_tx.len();
-        if n == 0 {
-            0
+    // The gutter is as wide as the largest label, which the plot's width
+    // decides in turn. A label a column narrower or wider moves the window by
+    // two slots in hundreds, which no peak turns on.
+    let log = app.ui.dashboard_log_scale;
+    let per_column = crate::graph::samples_per_column(app.graph_style);
+    let trace_over = |width: u16| {
+        let slots = usize::from(width) * per_column;
+        let trace = Trace::new(
+            app.graph_now(),
+            app.graph_span_for(slots),
+            slots,
+            vec![rx.clone(), tx.clone()],
+            mirror_ceilings,
+        );
+        if log {
+            trace.mapped(log_scale)
         } else {
-            (agg_rx.iter().sum::<u64>() + agg_tx.iter().sum::<u64>()) / n as u64
+            trace
         }
     };
+    let trace = trace_over(area.width.saturating_sub(8).max(1));
+    let ceilings = trace.ceilings();
+    let (rx_peak, tx_peak) = (ceilings[0], ceilings[1]);
+    let peak = rx_peak.max(tx_peak);
+    let split = rx_peak != tx_peak;
+    let mean = (trace.mean(0) + trace.mean(1)) / 2;
 
-    let log = app.ui.dashboard_log_scale;
     let meta = vec![
         Span::styled("▲ rx ", Style::default().fg(t.rx_rate)),
         Span::styled(
@@ -786,37 +806,17 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
         height: inner.height - 1,
     };
 
-    // Both halves share one maximum — that is the point of the mirror — and
-    // one zero line, which the graph module owns so the two halves cannot
-    // each draw their own.
-    let axis_scale = |v: u64| {
-        if log {
-            log_scale(v)
-        } else {
-            v.max(1)
-        }
-    };
-    let (rx_scale, tx_scale) = if split {
-        (axis_scale(rx_peak), axis_scale(tx_peak))
-    } else {
-        (axis_scale(peak), axis_scale(peak))
-    };
-    let rx_plot = maybe_log(&agg_rx, log);
-    let tx_plot = maybe_log(&agg_tx, log);
-    let rx_h = crate::graph::render_mirrored_scaled(
+    let trace = trace_over(plot.width);
+    let rx_h = crate::graph::show_mirrored(
         f.buffer_mut(),
         plot,
-        &rx_plot,
-        &tx_plot,
-        rx_scale,
-        tx_scale,
+        &trace,
         app.graph_style,
-        t.rx_rate,
-        t.tx_rate,
+        (t.rx_rate, t.tx_rate),
         app.graph_opts(),
     );
     let tx_h = plot.height - rx_h;
-    widgets::render_record_start(f, app, plot, plot.y + rx_h.max(1) - 1, agg_rx.len());
+    widgets::render_record_start(f, app, plot, plot.y + rx_h.max(1) - 1, &trace);
 
     // y-axis: peak at the top, zero on the shared line, peak again at the
     // bottom — the bottom half is tx growing downward, not a negative rate.
@@ -854,16 +854,7 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
         label(inner.y + rx_h + tx_h - 1, tx_label);
     }
 
-    // x-axis, derived from how many samples the plot is actually showing.
-    //
-    // Capacity depends on the style: braille carries two samples per column,
-    // blocks one. Getting that wrong halves or doubles the window the axis
-    // claims — it read `-15s` over thirty seconds of data.
-    let secs = crate::graph::axis_window_secs(
-        plot.width,
-        app.graph_style,
-        app.user_config.refresh_rate_ms,
-    );
+    let secs = trace.window().as_secs();
     let axis_y = inner.y + inner.height - 1;
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -877,12 +868,12 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
             height: 1,
         },
     );
-    render_onset(f, app, plot, axis_y);
+    render_onset(f, app, plot, &trace, axis_y);
 }
 
 /// Where the worst open issue began, on a chart whose right edge is now: did
 /// the traffic change when the trouble started?
-fn render_onset(f: &mut Frame, app: &App, plot: Rect, axis_y: u16) {
+fn render_onset(f: &mut Frame, app: &App, plot: Rect, trace: &Trace, axis_y: u16) {
     let t = &app.theme;
     let Some(issue) = app
         .diagnose
@@ -893,47 +884,40 @@ fn render_onset(f: &mut Frame, app: &App, plot: Rect, axis_y: u16) {
     else {
         return;
     };
-    let now = std::time::Instant::now();
+    let now = app.graph_now();
     let Some(opened) = crate::ui::timeline_tracks::issue_opened(app, issue, now) else {
         return;
     };
-    let tick = u128::from(app.user_config.refresh_rate_ms.max(1));
-    let samples = now.saturating_duration_since(opened).as_millis() / tick;
-    let back = samples / crate::graph::samples_per_column(app.graph_style) as u128;
-    let Some(x) = u16::try_from(back)
-        .ok()
-        .and_then(|back| (plot.width - 1).checked_sub(back))
-    else {
-        return;
-    };
     let style = Style::default().fg(crate::ui::diagnose::severity_color(issue.severity, t));
-    let buf = f.buffer_mut();
-    for y in plot.y..plot.bottom() {
-        buf[(plot.x + x, y)].set_symbol("│").set_style(style);
-    }
     let title = format!(
         "{} {}",
         crate::diagnose::issue::short_time(&issue.since),
         issue.title
     );
-    // Right of the mark, or left of it when the mark is new and by the edge.
-    let after = usize::from(plot.width - x);
-    let right = format!("▲ {title} ");
-    let left = format!(" {title} ▲");
-    let (text, at) = if crate::ui::text::width(&right) <= after {
-        (right, plot.x + x)
-    } else {
-        let w = crate::ui::text::width(&left) as u16;
-        match (x + 1).checked_sub(w) {
-            Some(from) => (left, plot.x + from),
-            None => ("▲".to_string(), plot.x + x),
+    let trace = trace.clone();
+    crate::graph::motion::over(f.buffer_mut(), now, move |buf, now| {
+        let Some(x) = trace.column_at(opened, plot.width, now) else {
+            return;
+        };
+        for y in plot.y..plot.bottom() {
+            buf[(plot.x + x, y)].set_symbol("│").set_style(style);
         }
-    };
-    let w = crate::ui::text::width(&text) as u16;
-    f.render_widget(
-        Paragraph::new(text).style(style),
-        Rect::new(at, axis_y, w, 1),
-    );
+        // Right of the mark, or left of it when the mark is new and by the
+        // edge.
+        let after = usize::from(plot.width - x);
+        let right = format!("▲ {title} ");
+        let left = format!(" {title} ▲");
+        let (text, at) = if crate::ui::text::width(&right) <= after {
+            (right, plot.x + x)
+        } else {
+            let w = crate::ui::text::width(&left) as u16;
+            match (x + 1).checked_sub(w) {
+                Some(from) => (left, plot.x + from),
+                None => ("▲".to_string(), plot.x + x),
+            }
+        };
+        buf.set_string(at, axis_y, text, style);
+    });
 }
 
 /// Connections, ordered by concern.
@@ -1756,14 +1740,6 @@ fn log_scale(v: u64) -> u64 {
     (((v as f64) + 1.0).ln() * 1000.0).round() as u64
 }
 
-fn maybe_log(samples: &[u64], log: bool) -> Vec<u64> {
-    if log {
-        samples.iter().copied().map(log_scale).collect()
-    } else {
-        samples.to_vec()
-    }
-}
-
 /// The incident timeline: three metrics on one time axis, with the events
 /// underneath them.
 ///
@@ -1781,17 +1757,10 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     // with no label or a label with no track.
     const GUTTER: u16 = 12;
     const READING: u16 = 10;
-    // The window is whatever the plot can show at one sample per tick — the
-    // same rule the throughput chart above follows. It used to be a fixed ten
-    // minutes squeezed onto ~134 columns, which is 4.5 seconds a column: the
-    // strip sat still for four ticks and then lurched, and because the bucket
-    // edges were anchored to "now" every sample crossed a column boundary on
-    // its own tick, so the shape crawled and shimmered rather than scrolling.
-    // One sample per slot, one slot per tick, everything moves together.
     let plot_w = area.width.saturating_sub(2 + GUTTER + READING);
-    let window_secs =
-        crate::graph::axis_window_secs(plot_w, app.graph_style, app.user_config.refresh_rate_ms);
     let slots = plot_w as usize * crate::graph::samples_per_column(app.graph_style);
+    let (now, span) = (app.graph_now(), app.graph_span_for(slots));
+    let window_secs = span.at(now).as_secs();
 
     let inner = widgets::Panel::new("timeline")
         .tab_badge(crate::app::Tab::Timeline)
@@ -1809,50 +1778,27 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     // border is one column each side, so this is the same number.
     debug_assert_eq!(plot_w, inner.width - GUTTER - READING);
     // Taller tracks where there is room, after a row for the marks.
-    let track_h = ((inner.height - 1) / 3).min(3);
+    let track_h = (inner.height - 1) / 3;
 
-    let throughput: Vec<u64> = aggregate_rx(&actives)
-        .into_iter()
-        .zip(aggregate_tx(&actives))
-        .map(|(rx, tx)| rx + tx)
-        .collect();
-
-    let tick_ms = app.user_config.refresh_rate_ms.max(1);
-    let probe_ms = tick_ms * crate::app::HEALTH_PROBE_TICKS as u64;
-    let window_ms = slots as u64 * tick_ms;
-    let now = app.graph_now();
     let tracks = [
         (
             "throughput",
-            crate::graph::resample_recorded(&throughput, tick_ms, window_ms, slots),
+            app.traffic_signal(&actives, Way::Both),
             t.rx_rate,
-            throughput
-                .last()
-                .map(|v| widgets::format_bytes_rate(*v as f64)),
+            (!actives.is_empty()).then(|| {
+                let rate = actives.iter().map(|i| i.rx_rate + i.tx_rate).sum();
+                widgets::format_bytes_rate(rate)
+            }),
         ),
         (
             "dns rtt",
-            timed_rtt_track(
-                &hs.dns_rtt_history,
-                &hs.completed.dns_history,
-                now,
-                probe_ms,
-                window_ms,
-                slots,
-            ),
+            app.probe_signal(&hs.dns_rtt_history, &hs.completed.dns_history),
             track_color(app, "dns."),
             hs.dns_rtt_ms.map(|v| format!("{} ms", fmt_ms(v))),
         ),
         (
             "gateway rtt",
-            timed_rtt_track(
-                &hs.gateway_rtt_history,
-                &hs.completed.gateway_history,
-                now,
-                probe_ms,
-                window_ms,
-                slots,
-            ),
+            app.probe_signal(&hs.gateway_rtt_history, &hs.completed.gateway_history),
             track_color(app, "gateway."),
             hs.gateway_rtt_ms.map(|v| format!("{} ms", fmt_ms(v))),
         ),
@@ -1880,32 +1826,26 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 height: 1,
             },
         );
-        // One sample per slot on the panel's shared grid. The time base is
-        // common; the *scale* deliberately is not — these are different units,
-        // and a shared maximum would flatten every track but throughput.
-        // A ceiling one outlier cannot own — see `graph::robust_max`. With a
-        // raw max, a single rtt excursion scaled every other sample to the
-        // floor and the track read as a dead flat line.
-        let max = crate::graph::settled(crate::graph::robust_max(&data, 0.95));
-        // Blank before the first reading; a missed probe after it is not.
-        let first = data.iter().position(|v| *v > 0).unwrap_or(data.len());
-        let data = if i == 0 { &data[..] } else { &data[first..] };
-        // Through the same entry point as the throughput chart, so a braille
-        // column carries two consecutive samples here as it does there,
-        // rather than one value doubled.
-        crate::graph::render_with_max(
-            f,
+        // The time base is common; the *scale* deliberately is not — these are
+        // different units, and a shared maximum would flatten every track but
+        // throughput. A ceiling one outlier cannot own — see
+        // `graph::robust_max`. With a raw max, a single rtt excursion scaled
+        // every other sample to the floor and the track read as a flat line.
+        let trace = Trace::single(now, span, slots, data, |v| {
+            crate::graph::settled(crate::graph::robust_max(v, 0.95))
+        });
+        crate::graph::show_trace(
+            f.buffer_mut(),
             Rect {
                 x: inner.x + GUTTER,
                 y,
                 width: plot_w,
                 height: track_h,
             },
-            data,
-            max,
+            &trace,
+            0,
             app.graph_style,
             color,
-            t.status_warn,
             app.graph_opts(),
         );
     }
@@ -2285,6 +2225,12 @@ pub(crate) fn total_throughput(app: &App) -> Vec<u64> {
         .collect()
 }
 
+/// The same, as finely as it is measured.
+pub(crate) fn throughput_signal(app: &App) -> Signal {
+    let interfaces = app.traffic.interfaces();
+    app.traffic_signal(&active_ifaces(&interfaces, &app.interface_info), Way::Both)
+}
+
 /// Sum per-interface histories onto one series, aligned at *now*.
 ///
 /// Every history ends at the current tick and grows backwards, so the right
@@ -2310,77 +2256,12 @@ where
     acc
 }
 
-/// RTT history as microseconds, for plotting.
-///
-/// Whole milliseconds threw away everything these graphs exist to show: a LAN
-/// resolver answering in 0.5ms and a gateway at 2.4ms both round to small
-/// integers, so the series became 0s and 1s and any non-zero sample rendered
-/// at full height. The plots only care about relative magnitude, so the unit
-/// is free — microseconds keep three more digits of the variation.
-fn rtt_history_to_u64(history: &std::collections::VecDeque<Option<f64>>) -> Vec<u64> {
+fn rtt_history_to_loss(
+    history: &std::collections::VecDeque<Option<f64>>,
+) -> std::collections::VecDeque<Option<f64>> {
     history
         .iter()
-        .map(|r| r.map(|v| (v * 1000.0).round().max(0.0) as u64).unwrap_or(0))
-        .collect()
-}
-
-/// Hold an observed RTT until the next result, for at most one probe period.
-/// Completion times keep old spikes fixed on the axis between probe updates.
-/// Missing/invalid replies and expired readings leave gaps, not zero RTTs.
-fn timed_rtt_track(
-    values: &std::collections::VecDeque<Option<f64>>,
-    times: &std::collections::VecDeque<std::time::Instant>,
-    now: std::time::Instant,
-    hold_ms: u64,
-    window_ms: u64,
-    slots: usize,
-) -> Vec<u64> {
-    let mut out = vec![0; slots];
-    if slots == 0 || window_ms == 0 || values.len() != times.len() {
-        return out;
-    }
-    let window = std::time::Duration::from_millis(window_ms);
-    let hold = std::time::Duration::from_millis(hold_ms);
-    for (i, (&at, value)) in times.iter().zip(values).enumerate() {
-        let Some(value) = value.filter(|v| v.is_finite() && *v >= 0.0) else {
-            continue;
-        };
-        let Some(age) = now.checked_duration_since(at) else {
-            continue;
-        };
-        let end = times
-            .get(i + 1)
-            .copied()
-            .unwrap_or(now)
-            .min(at + hold)
-            .min(now);
-        let end_age = now.saturating_duration_since(end);
-        if end_age >= window {
-            continue;
-        }
-        let to_slot = |age: std::time::Duration| {
-            ((window.as_nanos() - age.min(window).as_nanos()) * slots as u128 / window.as_nanos())
-                .min((slots - 1) as u128) as usize
-        };
-        let first = to_slot(age);
-        // Half-open intervals: a timeout must not inherit the previous RTT.
-        let last = if end == now {
-            slots - 1
-        } else {
-            to_slot(end_age + std::time::Duration::from_nanos(1))
-        };
-        let value = (value * 1000.0).round().max(1.0) as u64;
-        for cell in out.iter_mut().take(last + 1).skip(first) {
-            *cell = (*cell).max(value);
-        }
-    }
-    out
-}
-
-fn rtt_history_to_loss(history: &std::collections::VecDeque<Option<f64>>) -> Vec<u64> {
-    history
-        .iter()
-        .map(|r| if r.is_none() { 100 } else { 0 })
+        .map(|r| Some(if r.is_none() { 100.0 } else { 0.0 }))
         .collect()
 }
 
@@ -2637,50 +2518,6 @@ mod tests {
             hosts: hosts.len(),
             conns,
         }
-    }
-
-    #[test]
-    fn rtt_timeline_uses_real_times_and_expires_old_readings() {
-        use std::{
-            collections::VecDeque,
-            time::{Duration, Instant},
-        };
-        let now = Instant::now();
-        let times = VecDeque::from([now - Duration::from_secs(8), now - Duration::from_secs(2)]);
-        let values = VecDeque::from([Some(0.5), Some(2.0)]);
-        let data = timed_rtt_track(&values, &times, now, 3000, 10000, 10);
-        assert_eq!(data, vec![0, 0, 500, 500, 500, 0, 0, 0, 2000, 2000]);
-        let later = timed_rtt_track(
-            &values,
-            &times,
-            now + Duration::from_secs(2),
-            3000,
-            10000,
-            10,
-        );
-        assert_eq!(later, vec![500, 500, 500, 0, 0, 0, 2000, 2000, 2000, 0]);
-    }
-
-    #[test]
-    fn rtt_timeline_keeps_timeout_gaps_and_subsecond_positions() {
-        use std::{
-            collections::VecDeque,
-            time::{Duration, Instant},
-        };
-        let now = Instant::now();
-        let times = VecDeque::from([
-            now - Duration::from_millis(750),
-            now - Duration::from_millis(250),
-        ]);
-        let values = VecDeque::from([Some(0.125), None]);
-        assert_eq!(
-            timed_rtt_track(&values, &times, now, 1000, 1000, 4),
-            vec![0, 125, 125, 0]
-        );
-        assert_eq!(
-            timed_rtt_track(&values, &VecDeque::new(), now, 1000, 1000, 4),
-            vec![0; 4]
-        );
     }
 
     #[test]

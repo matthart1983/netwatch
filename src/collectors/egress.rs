@@ -1021,7 +1021,7 @@ impl EgressProfiler {
             dest.bytes_out = dest.bytes_out.saturating_add(bytes_out);
             dest.bytes_in = dest.bytes_in.saturating_add(bytes_in);
             dest.activity.push_back(bytes_out);
-            while dest.activity.len() > ACTIVITY_SAMPLES {
+            while dest.activity.len() > ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES {
                 dest.activity.pop_front();
             }
             // Backfill a name/ASN that wasn't resolved on first sight (SNI

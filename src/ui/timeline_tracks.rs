@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use crate::app::{App, TimelineWindow};
+use crate::graph::{Signal, Trace};
 use crate::ui::widgets;
 use ratatui::{prelude::*, widgets::Paragraph};
 
@@ -27,6 +28,10 @@ pub struct Track {
     samples: Vec<(Instant, Option<f64>)>,
     /// How long a sample stands for, when no later one replaces it.
     hold: Duration,
+    /// What the plot draws, where that is finer than the samples.
+    signal: Option<Signal>,
+    /// How long after its time a sample is complete.
+    lag: Duration,
     format: fn(f64) -> String,
     color: Color,
     /// When a Diagnose issue on this metric opened, and its colour.
@@ -34,6 +39,22 @@ pub struct Track {
 }
 
 impl Track {
+    fn signal(&self, now: Instant, refresh: Duration) -> Signal {
+        if let Some(signal) = &self.signal {
+            return signal.clone();
+        }
+        let points = self
+            .samples
+            .iter()
+            .map(|(at, v)| (*at + self.lag, *v))
+            .filter(|(at, _)| *at <= now)
+            .map(|(at, v)| {
+                let v = v.filter(|v| v.is_finite() && *v >= 0.0);
+                (at, v.map(|v| (v * 1000.0).round() as u64))
+            });
+        Signal::timed(points, self.hold, self.hold).read_every(refresh)
+    }
+
     /// The reading in force at `at`.
     fn value_at(&self, at: Instant) -> Option<f64> {
         let i = self.samples.partition_point(|(when, _)| *when <= at);
@@ -67,66 +88,6 @@ impl Track {
     }
 }
 
-/// The plot's time base.
-#[derive(Clone, Copy)]
-struct Grid {
-    end: Instant,
-    slot: Duration,
-    slots: usize,
-}
-
-impl Grid {
-    /// Slot edges sit at fixed moments of the session. Anchored to "now", a
-    /// sample crossed an edge on its own tick and the shape shimmered instead
-    /// of scrolling.
-    fn new(origin: Instant, now: Instant, window: Duration, slots: usize) -> Self {
-        let slot = (window / slots.max(1) as u32).max(Duration::from_millis(1));
-        let elapsed = now.saturating_duration_since(origin).as_nanos();
-        let edges = elapsed / slot.as_nanos() + 1;
-        let to_edge = (edges * slot.as_nanos()).saturating_sub(elapsed);
-        Self {
-            end: now + Duration::from_nanos(to_edge as u64),
-            slot,
-            slots,
-        }
-    }
-
-    /// The slot holding `at`: `None` when it is off the left-hand edge.
-    fn slot_of(&self, at: Instant) -> Option<usize> {
-        let back = self.end.saturating_duration_since(at).as_nanos();
-        let back = usize::try_from(back.div_ceil(self.slot.as_nanos())).ok()?;
-        self.slots.checked_sub(back.max(1))
-    }
-
-    /// Fixed-point readings per slot, zero where there is none. A slot takes
-    /// the largest that falls in it, so a one-second spike survives an hour's
-    /// window.
-    fn plot(&self, track: &Track, now: Instant) -> Vec<u64> {
-        let mut out = vec![0u64; self.slots];
-        for (i, (when, value)) in track.samples.iter().enumerate() {
-            let Some(value) = value.filter(|v| v.is_finite() && *v >= 0.0) else {
-                continue;
-            };
-            let next = track.samples.get(i + 1).map_or(now, |(w, _)| *w);
-            let until = next.min(*when + track.hold).min(now);
-            // Up to, not including, the moment the next sample takes over.
-            let last = until
-                .checked_sub(Duration::from_nanos(1))
-                .unwrap_or(until)
-                .max(*when);
-            let Some(last) = self.slot_of(last) else {
-                continue;
-            };
-            let first = self.slot_of(*when).unwrap_or(0);
-            let value = (value * 1000.0).round() as u64;
-            for cell in &mut out[first..=last.max(first)] {
-                *cell = (*cell).max(value);
-            }
-        }
-        out
-    }
-}
-
 /// The tracks, from what the collectors keep.
 pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
     let t = &app.theme;
@@ -139,19 +100,39 @@ pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
     let origin = app.session_started_at;
     let ticks = now.saturating_duration_since(origin).as_nanos() / tick.as_nanos();
     let latest = origin + tick * u32::try_from(ticks).unwrap_or(u32::MAX);
-    let total = crate::ui::dashboard::total_throughput(app);
-    let throughput = total
+    // The refresh's own readings go back ten minutes. A longer range uses the
+    // totals the Stats tab keeps, for all of it: the two have different peaks.
+    let window = app.graph_span(Duration::from_secs(app.ui.timeline_window.seconds()));
+    let window = window.at(now);
+    let long = window.as_secs() + 5 > crate::app::HISTORY_WINDOW_SECS;
+    let (total, end, every) = if long {
+        let (rx, tx, every) = app.range_stats.rates(window, now);
+        let both = rx.into_iter().zip(tx).map(|(rx, tx)| rx + tx).collect();
+        let end = app.range_stats.rates_end(window, now);
+        (both, end, Duration::from_secs(every))
+    } else {
+        (crate::ui::dashboard::total_throughput(app), latest, tick)
+    };
+    let throughput: Vec<_> = total
         .iter()
         .enumerate()
         .filter_map(|(i, &v)| {
-            let back = tick * (total.len() - 1 - i) as u32;
-            Some((latest.checked_sub(back)?, Some(v as f64)))
+            let back = every * (total.len() - 1 - i) as u32;
+            Some((end.checked_sub(back)?, Some(v as f64)))
         })
         .collect();
+    let throughput_signal = if long {
+        Signal::regular(total, end, every)
+    } else {
+        crate::ui::dashboard::throughput_signal(app)
+    };
 
-    let rtt = |values: &std::collections::VecDeque<Option<f64>>,
+    let rtt = |log: &std::collections::VecDeque<(Instant, Option<f64>)>,
+               values: &std::collections::VecDeque<Option<f64>>,
                times: &std::collections::VecDeque<Instant>| {
-        if values.len() == times.len() {
+        if !log.is_empty() {
+            log.iter().copied().collect()
+        } else if values.len() == times.len() {
             times.iter().copied().zip(values.iter().copied()).collect()
         } else {
             Vec::new()
@@ -164,11 +145,13 @@ pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
             format!("{v:.0} ms")
         }
     };
-    let latency = |label, values, times, rules| Track {
+    let latency = |label, log: usize, values, times, rules| Track {
         label,
-        samples: rtt(values, times),
+        samples: rtt(&app.caches.probe_log[log], values, times),
         // A probe's completion time wanders, so a little over one period.
         hold: probe + tick,
+        signal: None,
+        lag: Duration::ZERO,
         format: ms,
         color: t.neutral(),
         trouble: trouble(app, rules, now),
@@ -177,25 +160,30 @@ pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
         Track {
             label: "throughput",
             samples: throughput,
-            hold: tick,
+            hold: every,
+            signal: Some(throughput_signal),
+            lag: Duration::ZERO,
             format: widgets::format_bytes_rate,
             color: t.rx_rate,
             trouble: None,
         },
         latency(
             "gateway rtt",
+            0,
             &hs.gateway_rtt_history,
             &hs.completed.gateway_history,
             "gateway.",
         ),
         latency(
             "dns rtt",
+            1,
             &hs.dns_rtt_history,
             &hs.completed.dns_history,
             "dns.",
         ),
         latency(
             "internet rtt",
+            2,
             &hs.internet_rtt_history,
             &hs.completed.internet_history,
             "path.",
@@ -204,6 +192,8 @@ pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
             label: "conns opened",
             samples: opened_per_second(app, now),
             hold: Duration::from_secs(1),
+            signal: None,
+            lag: Duration::from_secs(1),
             format: |v| {
                 // A mean of a few a second is not a whole number.
                 if v > 0.0 && v < 10.0 && v.fract() != 0.0 {
@@ -285,14 +275,18 @@ pub struct Mark {
 
 /// Rows the panel takes in a tab `height` rows tall: taller tracks where
 /// there is room, one row each where there is not.
-pub fn panel_height(height: u16) -> u16 {
+pub fn panel_height(height: u16, events: usize) -> u16 {
     let row = match height {
         0..=37 => 1,
         38..=51 => 2,
         _ => 3,
     };
-    // Five tracks, the marks, the axis and two borders.
-    5 * row + 4
+    // Five tracks, the marks, the axis and two borders. The header, chips and
+    // footer take seven rows, and the list what it needs, in steps of ten so
+    // that the tracks do not shrink with every event.
+    let list = 12 + (events / 10 * 10).min(200) as u16;
+    let spare = height.saturating_sub(7 + list + 4) / 5;
+    5 * spare.max(row) + 4
 }
 
 fn clock(now: Instant, at: Instant) -> String {
@@ -314,15 +308,9 @@ pub fn render(
 ) {
     let t = &app.theme;
     let window = app.ui.timeline_window;
-    // The window can be longer than the metrics are kept. The left of the
-    // plot is then blank, and the title says why.
-    let kept = crate::app::HISTORY_WINDOW_SECS;
-    let mut meta = format!("last {}", window.label());
-    if window.seconds() > kept {
-        meta.push_str(&format!(" · metrics kept {}m", kept / 60));
-    }
+    let span = app.graph_span(Duration::from_secs(window.seconds()));
     let inner = widgets::Panel::new("tracks")
-        .meta(meta)
+        .meta(widgets::last(span.at(now)))
         .fit(area.width)
         .render(f, t, area);
     let rows = tracks.len() as u16;
@@ -336,25 +324,7 @@ pub fn render(
         height: track_h * rows,
         ..inner
     };
-    let per_column = crate::graph::samples_per_column(app.graph_style);
-    let grid = Grid::new(
-        app.session_started_at,
-        now,
-        Duration::from_secs(window.seconds()),
-        usize::from(plot.width) * per_column,
-    );
-    let column = |at: Instant| grid.slot_of(at).map(|s| (s / per_column) as u16);
-    // Slots are fixed moments, so on a long window the plot moves one slot
-    // every few refreshes; it takes all of them over it.
-    let motion = crate::graph::Motion {
-        pace: grid.slot,
-        ..crate::graph::Motion::default().scrolling(
-            Duration::from_millis(app.user_config.refresh_rate_ms),
-            Duration::from_secs(window.seconds()),
-            grid.slots,
-        )
-    };
-
+    let slots = usize::from(plot.width) * crate::graph::samples_per_column(app.graph_style);
     for (i, track) in tracks.iter().enumerate() {
         let y = inner.y + i as u16 * track_h;
         let at = cursor.unwrap_or(now);
@@ -382,117 +352,104 @@ pub fn render(
             Rect::new(plot.x + plot.width, floor, READING - 1, 1),
         );
 
-        let data = grid.plot(track, now);
-        let max = crate::graph::settled(crate::graph::robust_max(&data, 0.95));
-        // Nothing was measured before the first sample. A line drawn there
-        // claims a zero, so the plot starts where the data does.
-        let Some(first) = track.samples.first().map(|(at, _)| *at) else {
-            continue;
+        let trace = Trace::single(
+            now,
+            span,
+            slots,
+            track.signal(now, app.refresh_interval()),
+            |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
+        );
+        crate::graph::show_trace(
+            f.buffer_mut(),
+            Rect {
+                y,
+                height: track_h,
+                ..plot
+            },
+            &trace,
+            0,
+            app.graph_style,
+            track.color,
+            app.graph_opts().turning(track.trouble),
+        );
+    }
+
+    let marks: Vec<(Instant, String, Color)> = marks
+        .iter()
+        .map(|m| (m.when, format!("▲ {}", m.label), m.color))
+        .collect();
+    let line = Style::default().fg(t.brand);
+    let chip = Style::default().fg(t.text_inverse).bg(t.brand).bold();
+    let muted = Style::default().fg(t.text_muted);
+    crate::graph::motion::over(f.buffer_mut(), now, move |buf, now| {
+        let shown = span.at(now);
+        let column = |at: Instant| {
+            let back = now.saturating_duration_since(at).as_secs_f64() / shown.as_secs_f64();
+            u64::from(plot.width)
+                .checked_sub((back * f64::from(plot.width)) as u64 + 1)
+                .map(|x| x as u16)
         };
-        let start = column(first).unwrap_or(0);
-        let turn = track
-            .trouble
-            .map_or(plot.width, |(since, _)| column(since).unwrap_or(0))
-            .max(start);
-        for (from, to, color) in [
-            (start, turn, track.color),
-            (turn, plot.width, track.trouble.map_or(track.color, |x| x.1)),
-        ] {
-            if from >= to {
+        let cursor = cursor.and_then(|at| Some((column(at)?, at)));
+        if let Some((x, _)) = cursor {
+            for y in plot.y..plot.y + plot.height {
+                buf[(plot.x + x, y)].set_symbol("│").set_style(line);
+            }
+        }
+
+        // Marks that would overlap are dropped: two labels in the same columns
+        // are unreadable, and every event is in the list below.
+        let mut placed: Vec<_> = marks
+            .iter()
+            .filter_map(|m| Some((column(m.0)?, m)))
+            .collect();
+        placed.sort_by_key(|(x, _)| *x);
+        let marks_y = plot.y + plot.height;
+        let mut free = 0;
+        for (x, (_, label, color)) in placed {
+            if x < free {
                 continue;
             }
-            crate::graph::render_with_max(
-                f,
-                Rect {
-                    y,
-                    height: track_h,
-                    ..plot
-                },
-                &data,
-                max,
-                app.graph_style,
-                color,
-                t.status_warn,
-                app.graph_opts().moving(motion).clipped(from, to),
-            );
+            let room = usize::from(plot.width - x);
+            let text = crate::ui::text::truncate_end(label, room.min(26));
+            let w = crate::ui::text::width(&text) as u16;
+            buf.set_string(plot.x + x, marks_y, &text, Style::default().fg(*color));
+            free = x + w + 1;
         }
-    }
 
-    let cursor = cursor.and_then(|at| Some((column(at)?, at)));
-    if let Some((x, _)) = cursor {
-        let buf = f.buffer_mut();
-        for y in plot.y..plot.y + plot.height {
-            buf[(plot.x + x, y)]
-                .set_symbol("│")
-                .set_style(Style::default().fg(t.brand));
+        // The axis: clock times, which is what a log on another machine has.
+        // The cursor's own time takes the place of any it covers.
+        let axis_y = marks_y + 1;
+        let mut labels: Vec<(u16, String, Style)> = Vec::new();
+        if let Some((x, at)) = cursor {
+            let text = format!(" {} ", clock(now, at));
+            let w = text.len() as u16;
+            let x = x.saturating_sub(w / 2).min(plot.width.saturating_sub(w));
+            labels.push((x, text, chip));
         }
-    }
-
-    // Marks that would overlap are dropped: two labels in the same columns
-    // are unreadable, and every event is in the list below.
-    let mut placed: Vec<(u16, &Mark)> = marks
-        .iter()
-        .filter_map(|m| Some((column(m.when)?, m)))
-        .collect();
-    placed.sort_by_key(|(x, _)| *x);
-    let marks_y = plot.y + plot.height;
-    let mut free = 0;
-    for (x, mark) in placed {
-        if x < free {
-            continue;
+        let back = |frac: f64| {
+            let back = shown.mul_f64(frac);
+            now.checked_sub(back).map(|at| clock(now, at))
+        };
+        let ends = [
+            (plot.width.saturating_sub(3), Some("now".to_string())),
+            (0, back(1.0)),
+            ((plot.width / 2).saturating_sub(4), back(0.5)),
+        ];
+        for (x, text) in ends {
+            let Some(text) = text else { continue };
+            let w = text.len() as u16;
+            let clear = labels
+                .iter()
+                .all(|(lx, l, _)| x + w < *lx || lx + (l.len() as u16) < x);
+            if clear && x + w <= plot.width {
+                labels.push((x, text, muted));
+            }
         }
-        let room = usize::from(plot.width - x);
-        let text = format!("▲ {}", mark.label);
-        let text = crate::ui::text::truncate_end(&text, room.min(26));
-        let w = crate::ui::text::width(&text) as u16;
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                text.to_string(),
-                Style::default().fg(mark.color),
-            )),
-            Rect::new(plot.x + x, marks_y, w, 1),
-        );
-        free = x + w + 1;
-    }
-
-    // The axis: clock times, which is what a log on another machine has. The
-    // cursor's own time takes the place of any it covers.
-    let axis_y = marks_y + 1;
-    let mut labels: Vec<(u16, String, Style)> = Vec::new();
-    let muted = Style::default().fg(t.text_muted);
-    if let Some((x, at)) = cursor {
-        let text = format!(" {} ", clock(now, at));
-        let w = text.len() as u16;
-        let x = x.saturating_sub(w / 2).min(plot.width.saturating_sub(w));
-        let chip = Style::default().fg(t.text_inverse).bg(t.brand).bold();
-        labels.push((x, text, chip));
-    }
-    let back = |frac: f64| {
-        let back = Duration::from_secs((window.seconds() as f64 * frac) as u64);
-        now.checked_sub(back).map(|at| clock(now, at))
-    };
-    let ends = [
-        (plot.width.saturating_sub(3), Some("now".to_string())),
-        (0, back(1.0)),
-        ((plot.width / 2).saturating_sub(4), back(0.5)),
-    ];
-    for (x, text) in ends {
-        let Some(text) = text else { continue };
-        let w = text.len() as u16;
-        let clear = labels
-            .iter()
-            .all(|(lx, l, _)| x + w < *lx || lx + (l.len() as u16) < x);
-        if clear && x + w <= plot.width {
-            labels.push((x, text, muted));
+        for (x, text, style) in labels {
+            let room = usize::from(plot.width - x);
+            buf.set_stringn(plot.x + x, axis_y, text, room, style);
         }
-    }
-    for (x, text, style) in labels {
-        let w = text.len() as u16;
-        f.render_widget(
-            Paragraph::new(Span::styled(text, style)),
-            Rect::new(plot.x + x, axis_y, w.min(plot.width - x), 1),
-        );
-    }
+    });
 }
 
 /// What each metric read before and after the cursor.
@@ -566,6 +523,8 @@ mod tests {
             label: "dns rtt",
             samples,
             hold: Duration::from_secs(hold),
+            signal: None,
+            lag: Duration::ZERO,
             format: |v| format!("{v}"),
             color: Color::White,
             trouble: None,
@@ -574,51 +533,6 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
-    }
-
-    /// A lost probe and an expired reading are gaps, and a reading holds
-    /// until the next one.
-    #[test]
-    fn a_reading_holds_until_the_next_and_no_longer() {
-        let t0 = Instant::now();
-        let now = t0 + secs(20);
-        let track = track(
-            vec![
-                (t0, Some(1.0)),
-                (t0 + secs(5), None),
-                (t0 + secs(10), Some(2.0)),
-            ],
-            5,
-        );
-        let plot = Grid::new(t0, now, secs(20), 20).plot(&track, now);
-        // The grid ends on the next edge, one slot past `now`.
-        assert_eq!(&plot[..4], &[1000; 4]);
-        assert_eq!(&plot[4..9], &[0; 5], "the lost probe is not a 1 ms one");
-        assert_eq!(&plot[9..14], &[2000; 5]);
-        assert_eq!(&plot[14..], &[0; 6], "nor does the last run on to now");
-        assert_eq!(track.value_at(t0 + secs(4)), Some(1.0));
-        assert_eq!(track.value_at(t0 + secs(7)), None);
-        assert_eq!(track.value_at(now), None);
-    }
-
-    /// Between two redraws inside one slot, nothing moves.
-    #[test]
-    fn the_plot_moves_by_whole_slots() {
-        let t0 = Instant::now();
-        let window = secs(300);
-        let sample = t0 + secs(40);
-        let at =
-            |ms: u64| Grid::new(t0, t0 + Duration::from_millis(ms), window, 100).slot_of(sample);
-        assert_eq!(at(60_100), at(62_900));
-        assert_eq!(at(63_100), at(62_900).map(|s| s - 1));
-    }
-
-    #[test]
-    fn a_moment_before_the_window_has_no_column() {
-        let t0 = Instant::now();
-        let grid = Grid::new(t0, t0 + secs(600), secs(60), 60);
-        assert_eq!(grid.slot_of(t0), None);
-        assert_eq!(grid.slot_of(t0 + secs(600)), Some(59));
     }
 
     #[test]

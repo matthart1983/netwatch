@@ -71,11 +71,16 @@ All notable changes to NetWatch will be documented in this file.
   it the conversation is a ladder between its two ends, under a line on how it turned out. Resends
   are findings, so `n` stops at them and `x` keeps them. The stream number has moved from the list
   to the conversation's title.
-- **Graphs glide.** Every graph, in all three views, now moves smoothly from one sample to the next
-  at up to 30 frames a second instead of stepping once a refresh, and a new scale is eased into.
-  The newest column finishes rising as the next sample arrives. Only the graphs are repainted, so
-  the cost does not grow with the number of connections. `graph_motion = false`, or the setting,
-  turns it off.
+- **Graphs move all the time.** Every graph, in all three views, slides at up to 60 frames a second
+  (30 over SSH) instead of stepping once a refresh, and a new scale is eased into. On Linux the
+  throughput graphs now read the interface counters every 100 ms. Only the graphs are repainted in
+  between, so the cost does not grow with the number of connections. `graph_motion = false`, or the
+  setting, turns it off.
+- **Graphs use the room they have.** A graph starts with a short window across its whole width and
+  the window grows as there is more to show, up to its full length; before, a five-minute graph
+  was blank on the left for its first five minutes. Heights are no longer capped on Processes,
+  Topology, Lite and the Timeline, whose tracks take the rows the event list does not need. The
+  Timeline keeps round trips for the hour it can show, not ten minutes.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the

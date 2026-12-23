@@ -21,7 +21,8 @@ use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
 
 pub mod motion;
-pub use motion::Motion;
+pub mod trace;
+pub use trace::{Signal, Stretch, Trace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GraphStyle {
@@ -80,21 +81,13 @@ pub struct GraphOpts {
     /// claims an event at every second of the window. A red line across an
     /// empty timeline is worse than a gap.
     pub baseline: bool,
-    /// How the data moves between samples. See [`motion`].
-    pub motion: Motion,
-    /// The columns to paint, when a plot changes colour part of the way
-    /// across. Each part gets the whole series, so both move as one.
-    pub clip: Option<(u16, u16)>,
+    /// The colour a plot takes from a moment on, as when an issue opened.
+    pub turn: Option<(std::time::Instant, Color)>,
 }
 
 impl GraphOpts {
-    pub fn moving(mut self, motion: Motion) -> Self {
-        self.motion = motion;
-        self
-    }
-
-    pub fn clipped(mut self, from: u16, to: u16) -> Self {
-        self.clip = Some((from, to));
+    pub fn turning(mut self, turn: Option<(std::time::Instant, Color)>) -> Self {
+        self.turn = turn;
         self
     }
 
@@ -112,8 +105,7 @@ impl Default for GraphOpts {
             bg: Color::Reset,
             terminal_palette: false,
             baseline: true,
-            motion: Motion::default(),
-            clip: None,
+            turn: None,
         }
     }
 }
@@ -214,29 +206,7 @@ pub fn area_graph(
     ramp: &Ramp,
     flip: bool,
 ) {
-    area_graph_moving(buf, area, samples, max, ramp, flip, Motion::default());
-}
-
-/// [`area_graph`], told how its data moves between samples.
-pub fn area_graph_moving(
-    buf: &mut Buffer,
-    area: Rect,
-    samples: &[u64],
-    max: u64,
-    ramp: &Ramp,
-    flip: bool,
-    motion: Motion,
-) {
-    if samples.len() != usize::from(area.width) * 2 {
-        area_graph_with(buf, area, samples, max, ramp, flip, true);
-        return;
-    }
-    let shape = motion::Shape::Braille {
-        ramp: ramp.clone(),
-        flip,
-        baseline: true,
-    };
-    motion::draw(buf, area, samples, max, shape, motion, None);
+    area_graph_with(buf, area, samples, max, ramp, flip, true);
 }
 
 /// [`area_graph`], with explicit control over the zero-sample floor. An
@@ -305,143 +275,6 @@ pub fn area_graph_with(
             cell.set_style(Style::default().fg(ramp.at(f)));
         }
     }
-}
-
-/// Draw values that are **already bucketed to one per column**.
-///
-/// The Timeline builds its three severity layers by column — a column maps to
-/// an event's severity — so it has exactly `width` values and no more. Passing
-/// those to [`render_with_max`] under the braille style right-aligns them into
-/// a plot with room for twice as many, leaving the left half of the strip
-/// blank. Here each bucket fills its own column in both styles.
-/// One row of bottom-anchored eighths, for a sparkline that lives inside a
-/// line of text rather than its own plot area.
-///
-/// The Diagnose detail is a `Vec<Line>`: it has no plot rectangle to hand a
-/// renderer, and giving it one would mean splitting the pane and laying the
-/// two halves out separately. A row of glyphs slots into the text it explains
-/// and keeps the pane a single flow.
-///
-/// Values at or below zero draw the floor glyph rather than a blank, so a
-/// quiet series reads as measured-and-quiet, not as missing data.
-pub fn bar_row(data: &[u64], width: usize, max: u64) -> Vec<char> {
-    const GLYPHS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    if width == 0 || data.is_empty() {
-        return vec![];
-    }
-    let start = data.len().saturating_sub(width);
-    data[start..]
-        .iter()
-        .map(|&v| {
-            if max == 0 {
-                return GLYPHS[0];
-            }
-            let scaled = (v.min(max) as u128 * (GLYPHS.len() as u128 - 1) / max as u128) as usize;
-            GLYPHS[scaled]
-        })
-        .collect()
-}
-
-pub fn render_bucketed_with_max(
-    f: &mut Frame,
-    area: Rect,
-    buckets: &[u64],
-    max: u64,
-    style: GraphStyle,
-    base: Color,
-    opts: GraphOpts,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    match style {
-        GraphStyle::Bars => {
-            render_half(f.buffer_mut(), area, buckets, max, style, base, opts, false)
-        }
-        GraphStyle::Dots => {
-            // Each bucket lights both sub-columns of its own cell.
-            let doubled: Vec<u64> = buckets.iter().flat_map(|&v| [v, v]).collect();
-            render_dots(f.buffer_mut(), area, &doubled, max, base, opts);
-        }
-    }
-}
-
-/// Put a series on a fixed wall-clock grid, so several of them can share one
-/// time axis.
-///
-/// `data` is oldest-first and its samples are `secs_per_sample` apart, ending
-/// now. The result is exactly `slots` values covering the last `window_secs`,
-/// oldest first — whatever cadence the source ran at.
-///
-/// Without this, tracks drawn one above the other are only aligned at their
-/// right edge. The Dashboard's timeline plots throughput, which advances once
-/// per refresh tick, beside dns and gateway latency, which advance once per
-/// health probe — five times slower. Every track was right-aligned to "now",
-/// so a column *N* from the right meant a different moment on each row, and
-/// reading down the stack gave a correlation that was not there. That reading
-/// is the entire reason the panel exists.
-///
-/// A slot takes the **maximum** of the samples landing in it, not their mean:
-/// these are spike-hunting plots, and averaging is how a one-second stall
-/// disappears into the four quiet seconds around it. A slot with no sample
-/// gets 0 — the series genuinely has no reading for that moment.
-pub fn resample_to_window(
-    data: &[u64],
-    secs_per_sample: u64,
-    window_secs: u64,
-    slots: usize,
-) -> Vec<u64> {
-    let mut out = vec![0u64; slots];
-    if slots == 0 || window_secs == 0 || data.is_empty() {
-        return out;
-    }
-    let secs_per_sample = secs_per_sample.max(1);
-
-    for (i, &v) in data.iter().enumerate() {
-        // Age of this sample: the last one is "now", each earlier one a
-        // further `secs_per_sample` back.
-        let age = (data.len() - 1 - i) as u64 * secs_per_sample;
-        if age >= window_secs {
-            continue;
-        }
-        // A sample stands for the whole interval it was measured over, not
-        // for one instant. Mapping only its timestamp left holes wherever the
-        // source is coarser than a column: 120 five-second probes across 134
-        // columns lit about seven in eight, and the rtt tracks read as a comb
-        // of dropouts next to a solid throughput track — the same window,
-        // drawn as if the probe kept stopping.
-        //
-        // Slot 0 is the oldest end of the window. Every slot the interval
-        // touches gets it: with more slots than seconds, taking only the slot
-        // its last second began in left every other column empty, and with
-        // fewer, a spike hopped from slot to slot instead of passing through.
-        let end = u128::from(window_secs - age);
-        let begin = end.saturating_sub(u128::from(secs_per_sample));
-        let (slots_, window_) = (slots as u128, u128::from(window_secs));
-        let first = (begin * slots_ / window_) as usize;
-        let last = ((end * slots_).div_ceil(window_) as usize).clamp(first + 1, slots) - 1;
-        for slot in out.iter_mut().take(last + 1).skip(first) {
-            *slot = (*slot).max(v);
-        }
-    }
-    out
-}
-
-/// [`resample_to_window`], without the slots older than the first sample. The
-/// renderers right-align, so what is left out is drawn blank.
-pub fn resample_recorded(
-    data: &[u64],
-    secs_per_sample: u64,
-    window_secs: u64,
-    slots: usize,
-) -> Vec<u64> {
-    let mut out = resample_to_window(data, secs_per_sample, window_secs, slots);
-    let covered = data.len() as u128 * u128::from(secs_per_sample.max(1));
-    if covered < u128::from(window_secs) {
-        let kept = (covered * slots as u128).div_ceil(u128::from(window_secs)) as usize;
-        out.drain(..slots.saturating_sub(kept));
-    }
-    out
 }
 
 /// A plotting ceiling that a single outlier cannot dominate.
@@ -523,21 +356,6 @@ pub fn spike_capped_max(data: &[u64]) -> (u64, bool) {
         return (peak, false);
     }
     (body.saturating_mul(2), true)
-}
-
-/// The span of time a plot `width` columns wide covers, in seconds.
-///
-/// This is the plot's *capacity*, not how much of it happens to be filled.
-/// Plots right-align — newest at the right edge — so on a fresh start the
-/// left columns are genuinely empty, and the axis saying so is accurate.
-/// Labelling by the data instead stretches a short history's window across
-/// columns that hold nothing, which claims those columns are inside it.
-///
-/// Capacity depends on the style — braille carries two samples per column,
-/// blocks one — and a sample is one refresh interval, not one second. Getting
-/// either wrong makes the axis name a window the graph is not drawing.
-pub fn axis_window_secs(width: u16, style: GraphStyle, refresh_ms: u64) -> u64 {
-    width as u64 * samples_per_column(style) as u64 * refresh_ms / 1000
 }
 
 /// Samples a column of this style shows: braille packs two, blocks one.
@@ -890,7 +708,11 @@ fn render_half(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let shape = match style {
+    shape(style, color, opts, flip).paint(buf, area, data, max);
+}
+
+fn shape(style: GraphStyle, color: Color, opts: GraphOpts, flip: bool) -> motion::Shape {
+    match style {
         GraphStyle::Bars => motion::Shape::Bars {
             base: color,
             opts,
@@ -901,8 +723,74 @@ fn render_half(
             flip,
             baseline: opts.baseline,
         },
+    }
+}
+
+/// Draw series `line` of `trace`. This is how a graph on screen is drawn: it
+/// goes on moving until the next full draw.
+pub fn show_trace(
+    buf: &mut Buffer,
+    area: Rect,
+    trace: &Trace,
+    line: usize,
+    style: GraphStyle,
+    color: Color,
+    opts: GraphOpts,
+) {
+    motion::show(
+        buf,
+        area,
+        trace,
+        line,
+        shape(style, color, opts, false),
+        opts.turn
+            .map(|(at, color)| (at, shape(style, color, opts, false))),
+    );
+}
+
+/// [`show_trace`] in a ramp of the caller's, always in braille.
+pub fn show_area(
+    buf: &mut Buffer,
+    area: Rect,
+    trace: &Trace,
+    line: usize,
+    ramp: &Ramp,
+    flip: bool,
+) {
+    let shape = motion::Shape::Braille {
+        ramp: ramp.clone(),
+        flip,
+        baseline: true,
     };
-    motion::draw(buf, area, data, max, shape, opts.motion, opts.clip);
+    motion::show(buf, area, trace, line, shape, None);
+}
+
+/// The first two series of `trace` as a mirrored pair. See
+/// [`render_mirrored_scaled`]. Returns the height of the upper half.
+pub fn show_mirrored(
+    buf: &mut Buffer,
+    plot: Rect,
+    trace: &Trace,
+    style: GraphStyle,
+    (up, down): (Color, Color),
+    opts: GraphOpts,
+) -> u16 {
+    let down_h = plot.height / 2;
+    let up_h = plot.height - down_h;
+    let upper = Rect {
+        height: up_h,
+        ..plot
+    };
+    let lower = Rect {
+        y: plot.y + up_h,
+        height: down_h,
+        ..plot
+    };
+    motion::show(buf, upper, trace, 0, shape(style, up, opts, false), None);
+    // The zero line the upper half draws is this half's floor too.
+    let bare = opts.without_baseline();
+    motion::show(buf, lower, trace, 1, shape(style, down, bare, true), None);
+    up_h
 }
 
 /// The right-hand part of `area` that `len` samples reach.
@@ -1283,147 +1171,6 @@ mod tests {
         // Percentiles outside 0..1 must not index out of bounds.
         assert!(robust_max(&[1, 2, 3], 5.0) >= 1);
         assert!(robust_max(&[1, 2, 3], -1.0) >= 1);
-    }
-
-    #[test]
-    fn streams_of_different_cadences_land_on_the_same_columns() {
-        const WINDOW: u64 = 600;
-        const SLOTS: usize = 60;
-
-        // 600 one-second samples and 120 five-second samples cover the same
-        // ten minutes. A ramp in each should light the same slots.
-        let fast: Vec<u64> = (0..600).map(|i| i as u64).collect();
-        let slow: Vec<u64> = (0..120).map(|i| i as u64 * 5).collect();
-
-        let a = resample_to_window(&fast, 1, WINDOW, SLOTS);
-        let b = resample_to_window(&slow, 5, WINDOW, SLOTS);
-
-        assert_eq!(a.len(), b.len());
-        assert!(
-            a.iter().all(|&v| v > 0),
-            "a full fast series must fill every slot"
-        );
-        assert!(
-            b.iter().all(|&v| v > 0),
-            "a full slow series covering the same window must fill every slot too"
-        );
-    }
-
-    /// The bug this was reported as: the slow series retained half the window
-    /// of the fast one, so its track stopped extending part-way across and
-    /// stayed there while its neighbour kept growing.
-    #[test]
-    fn a_short_retention_leaves_dead_columns_the_neighbour_fills() {
-        const WINDOW: u64 = 600;
-        const SLOTS: usize = 60;
-
-        let fast: Vec<u64> = vec![7; 600];
-        let starved: Vec<u64> = vec![7; 60]; // 60 × 5s = 300s — half the window
-
-        let a = resample_to_window(&fast, 1, WINDOW, SLOTS);
-        let b = resample_to_window(&starved, 5, WINDOW, SLOTS);
-
-        let a_filled = a.iter().filter(|&&v| v > 0).count();
-        let b_filled = b.iter().filter(|&&v| v > 0).count();
-        assert_eq!(a_filled, SLOTS);
-        assert!(
-            b_filled < a_filled,
-            "this is the reported symptom, reproduced: {b_filled} of {SLOTS} slots"
-        );
-
-        // And with the retention corrected, they agree.
-        let fixed: Vec<u64> = vec![7; 120];
-        let c = resample_to_window(&fixed, 5, WINDOW, SLOTS);
-        assert_eq!(c.iter().filter(|&&v| v > 0).count(), SLOTS);
-    }
-
-    /// The dashboard draws this window across the panel's full width, which
-    /// is more columns than the probes have samples. Every column inside the
-    /// covered span must carry data: a five-second probe owns five seconds of
-    /// the axis, not one instant of it.
-    #[test]
-    fn a_coarse_cadence_fills_every_column_it_covers() {
-        const WINDOW: u64 = 600;
-        // Wider than the 120 samples a 5s probe retains over ten minutes,
-        // which is the dashboard's real geometry.
-        const SLOTS: usize = 134;
-
-        let probes: Vec<u64> = vec![7; 120];
-        let out = resample_to_window(&probes, 5, WINDOW, SLOTS);
-        assert_eq!(
-            out.iter().filter(|&&v| v > 0).count(),
-            SLOTS,
-            "a fully-retained series must not leave gaps: {out:?}"
-        );
-
-        // And it still agrees column-for-column with a per-tick series over
-        // the same window, which is the whole point of the stack.
-        let ticks: Vec<u64> = vec![7; 600];
-        assert_eq!(out, resample_to_window(&ticks, 1, WINDOW, SLOTS));
-    }
-
-    /// What "smooth" means for a scrolling strip: one tick later, every slot
-    /// holds what its right-hand neighbour held, and the new sample is at the
-    /// end. A window sized to the slots at the source cadence gives exactly
-    /// that. The old fixed ten-minute window over ~134 columns did not — a
-    /// sample crossed a column edge on its own schedule, so the shape
-    /// crawled and shimmered between lurches instead of scrolling.
-    #[test]
-    fn one_tick_later_the_strip_has_shifted_by_exactly_one_slot() {
-        const SLOTS: usize = 134;
-        let mut history: Vec<u64> = (0..600).map(|i| i * 7 % 101).collect();
-        let before = resample_to_window(&history, 1, SLOTS as u64, SLOTS);
-
-        history.remove(0);
-        history.push(999);
-        let after = resample_to_window(&history, 1, SLOTS as u64, SLOTS);
-
-        assert_eq!(&after[..SLOTS - 1], &before[1..]);
-        assert_eq!(after[SLOTS - 1], 999);
-
-        // And a slower source over the same window shifts in step with it:
-        // a 5s probe covers five slots, and next tick covers the next five.
-        let probes: Vec<u64> = (0..120).map(|i| i + 1).collect();
-        let a = resample_to_window(&probes, 5, SLOTS as u64, SLOTS);
-        let newest_run = a.iter().rev().take_while(|&&v| v == 120).count();
-        assert_eq!(newest_run, 5, "the newest probe owns its five slots: {a:?}");
-    }
-
-    #[test]
-    fn the_newest_sample_is_always_the_rightmost_slot() {
-        // Whatever the cadence, "now" is the right edge — otherwise stacked
-        // tracks would disagree about where the present is.
-        for (cadence, len) in [(1u64, 600usize), (5, 120)] {
-            let mut data = vec![1u64; len];
-            *data.last_mut().unwrap() = 999;
-            let out = resample_to_window(&data, cadence, 600, 60);
-            assert_eq!(
-                *out.last().unwrap(),
-                999,
-                "cadence {cadence}: newest sample must land in the last slot"
-            );
-        }
-    }
-
-    #[test]
-    fn a_partly_filled_series_right_aligns() {
-        // Ten minutes of capacity, one minute of data: the newest end is
-        // populated and the old end is honestly empty.
-        let data = vec![5u64; 60];
-        let out = resample_to_window(&data, 1, 600, 60);
-        assert_eq!(*out.last().unwrap(), 5);
-        assert_eq!(out[0], 0, "the ten-minutes-ago slot holds no data yet");
-    }
-
-    #[test]
-    fn resampling_is_total_for_degenerate_inputs() {
-        assert!(resample_to_window(&[], 1, 600, 60).iter().all(|&v| v == 0));
-        assert!(resample_to_window(&[1, 2], 1, 0, 60)
-            .iter()
-            .all(|&v| v == 0));
-        assert_eq!(resample_to_window(&[1, 2], 1, 600, 0).len(), 0);
-        // A zero cadence must not divide by zero.
-        assert_eq!(resample_to_window(&[1, 2], 0, 600, 4).len(), 4);
     }
 
     /// A cell carries **two** samples, one per braille sub-column.
@@ -1967,128 +1714,6 @@ mod tests {
             assert_ne!(buf[(0, 1)].symbol(), " ", "{style:?} drew no baseline");
             assert_eq!(buf[(0, 0)].symbol(), " ", "{style:?} floor is not a fill");
         }
-    }
-
-    /// Two feeds at different cadences land on the same grid. This is the
-    /// property the Dashboard's timeline rests on: throughput advances once
-    /// per refresh tick, latency once per health probe — five times slower —
-    /// and before this they were only aligned at their right edge, so reading
-    /// down the stack gave a correlation that was not there.
-    #[test]
-    fn feeds_at_different_cadences_land_on_the_same_grid() {
-        // 60s window, 6 slots → each slot is 10s.
-        // Fast feed: one sample per second, a spike 25s ago.
-        let mut fast = vec![0u64; 60];
-        fast[60 - 1 - 25] = 99;
-        // Slow feed: one sample per 5s, a spike at the same 25s ago.
-        let mut slow = vec![0u64; 12];
-        slow[12 - 1 - 5] = 99;
-
-        let a = resample_to_window(&fast, 1, 60, 6);
-        let b = resample_to_window(&slow, 5, 60, 6);
-
-        let spike = |v: &[u64]| v.iter().position(|&x| x == 99);
-        assert_eq!(
-            spike(&a),
-            spike(&b),
-            "same moment, different slot: {a:?} {b:?}"
-        );
-        assert!(spike(&a).is_some(), "the spike must survive resampling");
-    }
-
-    /// A slot takes the maximum of what falls in it. Averaging is how a
-    /// one-second stall disappears into the four quiet seconds around it.
-    #[test]
-    fn resampling_keeps_spikes_rather_than_averaging_them_away() {
-        // 10s window, 2 slots of 5s each; one spike among four zeroes.
-        let data = vec![0, 0, 80, 0, 0, 0, 0, 0, 0, 0];
-        let out = resample_to_window(&data, 1, 10, 2);
-        assert_eq!(out, vec![80, 0], "{out:?}");
-    }
-
-    /// Samples older than the window are dropped, and the newest lands in the
-    /// last slot — the right edge is "now" in every style.
-    #[test]
-    fn resampling_windows_and_right_aligns() {
-        let data: Vec<u64> = (1..=100).collect();
-        let out = resample_to_window(&data, 1, 10, 10);
-        assert_eq!(out.len(), 10);
-        assert_eq!(
-            *out.last().unwrap(),
-            100,
-            "the newest sample is at the right"
-        );
-        assert!(
-            !out.contains(&50),
-            "a sample 50s old is outside a 10s window"
-        );
-
-        // Degenerate inputs must not panic.
-        assert!(resample_to_window(&[], 1, 60, 8).iter().all(|&v| v == 0));
-        assert!(resample_to_window(&data, 1, 60, 0).is_empty());
-        assert!(resample_to_window(&data, 0, 0, 4).iter().all(|&v| v == 0));
-    }
-
-    /// A feed with less history than the window fills only its recent slots,
-    /// leaving the older ones empty rather than stretching to fit.
-    #[test]
-    fn a_short_history_leaves_the_old_slots_empty() {
-        let out = resample_to_window(&[7, 7, 7], 1, 60, 6);
-        assert_eq!(out[..5], [0, 0, 0, 0, 0], "{out:?}");
-        assert_eq!(out[5], 7, "{out:?}");
-    }
-
-    /// Time before the first sample is blank in both styles; a quiet second
-    /// after it is on the zero line.
-    #[test]
-    fn a_plot_starts_at_its_first_sample() {
-        let area = Rect::new(0, 0, 10, 4);
-        for style in [GraphStyle::Dots, GraphStyle::Bars] {
-            let data = vec![0u64; 3 * samples_per_column(style)];
-            let mut buf = Buffer::empty(area);
-            let rx_h = render_mirrored_with_max(
-                &mut buf,
-                area,
-                &data,
-                &data,
-                1,
-                style,
-                Color::Green,
-                Color::Blue,
-                GraphOpts::default(),
-            );
-            let line: Vec<bool> = (0..10)
-                .map(|x| buf[(x, rx_h - 1)].symbol() != " ")
-                .collect();
-            assert_eq!(
-                line,
-                [[false; 7].as_slice(), &[true; 3]].concat(),
-                "{style:?}"
-            );
-        }
-        assert_eq!(resample_recorded(&[0, 7, 0], 1, 60, 60), [0, 7, 0]);
-        assert_eq!(resample_recorded(&[7; 90], 1, 60, 60).len(), 60);
-        assert!(resample_recorded(&[], 1, 60, 60).is_empty());
-    }
-
-    /// The x-axis names the window the plot covers. It assumed braille
-    /// packing and a one-second sample, so under `bars` it claimed twice the
-    /// history it showed, and at a non-default refresh rate it was wrong for
-    /// everyone. It is the plot's capacity, not the data's length: plots
-    /// right-align, so labelling by a short history stretches its window
-    /// across columns that hold nothing.
-    #[test]
-    fn the_axis_window_is_capacity_in_the_current_style() {
-        // Braille packs two samples per column, blocks one.
-        assert_eq!(axis_window_secs(100, GraphStyle::Dots, 1000), 200);
-        assert_eq!(axis_window_secs(100, GraphStyle::Bars, 1000), 100);
-
-        // A sample is one refresh interval, not one second.
-        assert_eq!(axis_window_secs(100, GraphStyle::Bars, 500), 50);
-        assert_eq!(axis_window_secs(100, GraphStyle::Bars, 2000), 200);
-
-        // Degenerate sizes must not panic or divide by zero.
-        assert_eq!(axis_window_secs(0, GraphStyle::Dots, 1000), 0);
     }
 
     /// The axis strip puts the window's start at the left, its midpoint in

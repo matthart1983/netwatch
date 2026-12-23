@@ -103,15 +103,8 @@ impl Ramps {
 pub use crate::graph::area_graph;
 
 /// Single-row sparkline: [`area_graph`] at height 1.
-pub fn spark(
-    buf: &mut Buffer,
-    area: Rect,
-    samples: &[u64],
-    max: u64,
-    ramp: &Ramp,
-    motion: crate::graph::Motion,
-) {
-    crate::graph::area_graph_moving(buf, area, samples, max, ramp, false, motion);
+pub fn spark(buf: &mut Buffer, area: Rect, trace: &crate::graph::Trace, ramp: &Ramp) {
+    crate::graph::show_area(buf, area, trace, 0, ramp, false);
 }
 
 /// A flat baseline for a series that is present but not moving — an idle or

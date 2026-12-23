@@ -1,4 +1,5 @@
 use crate::app::{sort_columns_for_tab, App, InterfaceFilter, Tab};
+use crate::collectors::pulse::Way;
 use crate::collectors::traffic::InterfaceTraffic;
 use crate::platform::InterfaceInfo;
 use crate::sort::{
@@ -144,15 +145,14 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         let signal_h = if signal.is_some() { SIGNAL_ROWS } else { 0 };
         let (graph, link) = widgets::take_top(cols[1], cols[1].height - signal_h);
         if graph.width >= 20 {
-            let (rx, tx) = (&iface.rx_history, &iface.tx_history);
             crate::ui::dashboard::render_throughput(
                 f,
                 app,
                 graph,
                 crate::ui::dashboard::Throughput {
                     name: "",
-                    rx: rx.iter().copied().collect(),
-                    tx: tx.iter().copied().collect(),
+                    rx: app.traffic_signal(&[iface], Way::Rx),
+                    tx: app.traffic_signal(&[iface], Way::Tx),
                     rx_rate: iface.rx_rate,
                     tx_rate: iface.tx_rate,
                     badge: None,
@@ -293,9 +293,11 @@ const COLS: [(&str, u16, bool); 9] = [
     ("errors", 7, true),
     ("drops", 8, true),
     // Whatever is left.
-    ("  last 60s", 0, false),
+    ("", 0, false),
 ];
 const SPARK: usize = 8;
+/// What the graph at the end of a row covers.
+const SPARK_SPAN: std::time::Duration = std::time::Duration::from_secs(60);
 /// Cells of the bar under `of link speed`, and what follows it.
 const BAR: usize = 8;
 
@@ -391,9 +393,15 @@ fn render_table(f: &mut Frame, app: &App, rows: &[InterfaceTraffic], at: usize, 
             line
         })
     };
+    let recent = app.graph_span(SPARK_SPAN).at(app.graph_now());
+    let recent = format!("  {}", widgets::last(recent));
     let header = line(
         COLS.iter()
-            .map(|(name, _, right)| cell((*name).to_string(), *right, t.text_muted))
+            .enumerate()
+            .map(|(i, (name, _, right))| {
+                let name = if i == SPARK { &recent } else { *name };
+                cell(name.to_string(), *right, t.text_muted)
+            })
             .collect(),
     );
 
@@ -483,12 +491,9 @@ fn render_table(f: &mut Frame, app: &App, rows: &[InterfaceTraffic], at: usize, 
         let x = COLS[..SPARK].iter().map(|c| c.1 + 1).sum::<u16>() + 2;
         let w = inner.width - x;
         for (y, iface) in rows.iter().skip(top).take(visible).enumerate() {
-            let both = crate::ui::processes::add_series(
-                iface.rx_history.iter().copied().collect(),
-                &iface.tx_history.iter().copied().collect::<Vec<_>>(),
-            );
+            let both = app.traffic_signal(&[iface], Way::Both);
             let at = Rect::new(inner.x + x, inner.y + 1 + y as u16, w, 1);
-            crate::ui::processes::render_spark(f, app, at, &iface.name, &both);
+            crate::ui::processes::render_spark(f, app, at, both);
         }
     }
 
@@ -704,8 +709,10 @@ fn render_signal(
 ) {
     let t = &app.theme;
     let muted = Style::default().fg(t.text_muted);
+    let span = app.graph_span(std::time::Duration::from_secs(SIGNAL_SECS));
+    let window = span.at(app.graph_now());
     let inner = widgets::Panel::new("signal")
-        .meta(format!("last {} min", SIGNAL_SECS / 60))
+        .meta(widgets::last(window))
         .fit(area.width)
         .render(f, t, area)
         .inner(Margin::new(1, 0));
@@ -715,24 +722,22 @@ fn render_signal(
     }
     let plot = Rect::new(inner.x, inner.y, inner.width - VALUE, inner.height - 1);
     let slots = usize::from(plot.width) * crate::graph::samples_per_column(app.graph_style);
-    let data: Vec<u64> = history.iter().copied().collect();
-    let tick = app.user_config.refresh_rate_ms.max(1);
-    let data = crate::graph::resample_recorded(&data, tick, SIGNAL_SECS * 1000, slots);
-    crate::graph::render_with_max(
-        f,
-        plot,
-        &data,
+    let trace = crate::graph::Trace::single(
+        app.graph_now(),
+        span,
+        slots,
+        app.tick_signal(history.iter().copied()),
         // −40 dBm is as strong as it gets beside the access point.
-        (-40 - SIGNAL_FLOOR_DBM) as u64,
+        |_| (-40 - SIGNAL_FLOOR_DBM) as u64,
+    );
+    crate::graph::show_trace(
+        f.buffer_mut(),
+        plot,
+        &trace,
+        0,
         app.graph_style,
         t.neutral(),
-        t.status_warn,
-        app.graph_opts()
-            .moving(crate::graph::Motion::default().scrolling(
-                std::time::Duration::from_millis(tick),
-                std::time::Duration::from_secs(SIGNAL_SECS),
-                slots,
-            )),
+        app.graph_opts(),
     );
     if let Some(dbm) = now {
         let weak = app.diagnose.engine.settings().thresholds.wifi_rssi_dbm;
@@ -753,7 +758,7 @@ fn render_signal(
         }
     }
     f.render_widget(
-        Paragraph::new(crate::graph::time_axis(plot.width, SIGNAL_SECS)).style(muted),
+        Paragraph::new(crate::graph::time_axis(plot.width, window.as_secs())).style(muted),
         Rect::new(plot.x, plot.bottom(), plot.width, 1),
     );
 }

@@ -922,7 +922,7 @@ impl Columns {
         )
     }
 
-    fn header(&self, t: &crate::theme::Theme, names: &[&'static str]) -> Row<'static> {
+    fn header(&self, t: &crate::theme::Theme, names: &[&str]) -> Row<'static> {
         self.row(
             names
                 .iter()
@@ -930,7 +930,7 @@ impl Columns {
                     if matches!(*n, "sent" | "received") {
                         right((*n).to_string(), t.text_muted)
                     } else {
-                        Cell::from(*n).style(Style::default().fg(t.text_muted))
+                        Cell::from((*n).to_string()).style(Style::default().fg(t.text_muted))
                     }
                 })
                 .collect(),
@@ -1100,11 +1100,21 @@ fn render_allowed(
         .fit(area.width)
         .render(f, t, area);
     let table = inner.inner(Margin::new(1, 0));
+    let activity_span =
+        app.graph_span(app.refresh_interval() * crate::collectors::egress::ACTIVITY_SAMPLES as u32);
+    let recent = format!("{} sent", widgets::last(activity_span.at(app.graph_now())));
+    // The graph takes a third of what a wide terminal leaves over.
+    let activity_w = 20 + table.width.saturating_sub(130) / 3;
     // process, destination, matched by, sent, received, last seen, activity
-    let cols = columns(table.width, &[20, 0, 13, 9, 9, 12, 20], &[6, 4, 5, 2], 24);
+    let cols = columns(
+        table.width,
+        &[20, 0, 13, 9, 9, 12, activity_w],
+        &[6, 4, 5, 2],
+        24,
+    );
     let w = window(area, false, split, rows.len(), cursor);
     let now = SystemTime::now();
-    let mut graphs: Vec<(u16, usize, Vec<u64>)> = Vec::new();
+    let mut graphs: Vec<(u16, Vec<u64>)> = Vec::new();
     let body: Vec<Row> = (w.from..w.from + w.len)
         .enumerate()
         .map(|(line, i)| {
@@ -1153,14 +1163,14 @@ fn render_allowed(
                 ),
                 EgressRow::Earlier { hidden } => {
                     // Written across the columns once the table is down.
-                    graphs.push((line as u16, i, Vec::new()));
+                    graphs.push((line as u16, Vec::new()));
                     let _ = hidden;
                     return Row::new([Cell::default()]).style(row_style(t, selected));
                 }
             };
             let (age, live) = seen;
             if !activity.is_empty() {
-                graphs.push((line as u16, i, activity));
+                graphs.push((line as u16, activity));
             }
             let quiet = if live { t.text_primary } else { t.text_muted };
             cols.row(vec![
@@ -1188,14 +1198,14 @@ fn render_allowed(
         "sent",
         "received",
         " last seen",
-        "last 40s sent",
+        &recent,
     ];
     f.render_widget(
         Table::new(body, cols.widths.clone()).header(cols.header(t, &names)),
         table,
     );
     let first_row = table.y + 1;
-    for (line, i, activity) in graphs {
+    for (line, activity) in graphs {
         let y = first_row + line;
         if activity.is_empty() {
             let hidden = hidden_history_count(app);
@@ -1213,23 +1223,21 @@ fn render_allowed(
                 Rect::new(table.x, y, table.width, 1),
             );
         } else if cols.keep[6] {
-            crate::graph::render(
-                f,
-                Rect::new(table.right() - 20, y, 20, 1),
-                &activity,
+            let trace = crate::graph::Trace::single(
+                app.graph_now(),
+                activity_span,
+                usize::from(activity_w) * crate::graph::samples_per_column(app.graph_style),
+                app.tick_signal(activity),
+                |v| v.iter().copied().max().unwrap_or(0),
+            );
+            crate::graph::show_trace(
+                f.buffer_mut(),
+                Rect::new(table.right() - activity_w, y, activity_w, 1),
+                &trace,
+                0,
                 app.graph_style,
                 t.tx_rate,
-                t.status_warn,
-                app.graph_opts()
-                    .moving(crate::graph::Motion::keyed(match &all[i] {
-                        EgressRow::Dest {
-                            process,
-                            label,
-                            dest,
-                            ..
-                        } => (*process, *label, dest.port),
-                        row => (row.process().unwrap_or_default(), "", 0),
-                    })),
+                app.graph_opts(),
             );
         }
     }

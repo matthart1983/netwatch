@@ -762,17 +762,31 @@ pub fn capture_failure(app: &App) -> Option<String> {
         .filter(|_| !app.diagnose.is_demo())
 }
 
+/// `last 45s`, `last 5 min`: what a graph's window is right now.
+pub fn last(window: std::time::Duration) -> String {
+    match window.as_secs() {
+        s if s >= 120 && s % 60 == 0 => format!("last {} min", s / 60),
+        s if s >= 120 => format!("last {}m{:02}s", s / 60, s % 60),
+        s => format!("last {s}s"),
+    }
+}
+
 /// Why the left of a plot is blank: when its `samples`, one a tick, began. On
 /// the row `y` of the plot's zero line, where the reader sees the line stop.
-pub fn render_record_start(f: &mut Frame, app: &App, plot: Rect, y: u16, samples: usize) {
-    let per_column = crate::graph::samples_per_column(app.graph_style);
-    let drawn = samples.div_ceil(per_column).min(usize::from(plot.width)) as u16;
-    let blank = plot.width - drawn;
-    if samples == 0 || blank < 2 {
+pub fn render_record_start(
+    f: &mut Frame,
+    app: &App,
+    plot: Rect,
+    y: u16,
+    trace: &crate::graph::Trace,
+) {
+    let blank = trace.first_column(plot.width);
+    if blank < 2 || blank >= plot.width {
         return;
     }
+    let drawn = plot.width - blank;
     let t = &app.theme;
-    let kept = app.user_config.refresh_rate_ms.max(1) * samples as u64 / 1000;
+    let kept = trace.window().as_secs() * u64::from(drawn) / u64::from(plot.width);
     let up = app.session_started_at.elapsed().as_secs();
     let clock = |back: u64| {
         jiff::ZonedDateTime::now()

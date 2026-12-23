@@ -24,6 +24,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::collectors::pulse::Way;
+use crate::graph::Trace;
 use crate::theme::Theme;
 use crate::ui::text;
 
@@ -110,13 +112,6 @@ pub fn window_label(samples: usize, refresh_rate_ms: u64) -> String {
     } else {
         format!("{secs}s")
     }
-}
-
-/// Samples covered by sparkline column `i`, as a half-open range.
-pub fn spark_bucket(i: u16, samples: usize) -> std::ops::Range<usize> {
-    let lo = (i as usize * samples) / SPARK_W as usize;
-    let hi = ((i as usize + 1) * samples) / SPARK_W as usize;
-    lo..hi.max(lo + 1)
 }
 
 // ── Talker table ────────────────────────────────────────────────────────────
@@ -245,6 +240,10 @@ pub struct Layout {
     pub x_up: u16,
     pub x_rtt: u16,
     pub x_spark: u16,
+    pub spark_w: u16,
+    /// Rows of each chart. A taller terminal gives them half of what it adds.
+    pub down_h: u16,
+    pub up_h: u16,
     pub row_talkers: u16,
     /// Talker rows available with no detail block open.
     pub talker_rows: u16,
@@ -265,7 +264,8 @@ impl Layout {
         let x_end = content_x + content_w - 1;
 
         // Right-anchored fields, walking leftward from the content edge.
-        let x_spark = x_end + 1 - SPARK_W;
+        let spark_w = SPARK_W + area.width.saturating_sub(GRID_W) / 4;
+        let x_spark = x_end + 1 - spark_w;
         let x_rtt = x_spark - FIELD_GAP - W_RTT;
         let x_up = x_rtt - FIELD_GAP - W_RATE;
         let x_down = x_up - FIELD_GAP - W_RATE;
@@ -277,7 +277,10 @@ impl Layout {
 
         let row_footer = area.y + area.height - 1;
         let row_prompt = row_footer - 1;
-        let row_talkers = area.y + ROW_TALKERS;
+        let taller = area.height.saturating_sub(GRID_H) / 2;
+        let up_h = UP_CHART_H + taller * 2 / 5;
+        let down_h = DOWN_CHART_H + taller - taller * 2 / 5;
+        let row_talkers = area.y + ROW_TALKERS + taller;
 
         Self {
             content_x,
@@ -290,11 +293,24 @@ impl Layout {
             x_up,
             x_rtt,
             x_spark,
+            spark_w,
+            down_h,
+            up_h,
             row_talkers,
             talker_rows: row_prompt.saturating_sub(row_talkers),
             row_prompt,
             row_footer,
         }
+    }
+
+    /// How far everything under the down chart has moved.
+    fn below_down(&self) -> u16 {
+        self.down_h - DOWN_CHART_H
+    }
+
+    /// The same under both charts.
+    fn below(&self) -> u16 {
+        self.below_down() + self.up_h - UP_CHART_H
     }
 
     pub fn content_x_end(&self) -> u16 {
@@ -541,67 +557,24 @@ fn put_right(f: &mut Frame, x_end: u16, y: u16, s: &str, style: Style) {
     put(f, x, y, s, style, x_end);
 }
 
-/// Left-pad a history with zeros to exactly `width` samples.
-///
-/// Required before handing data to the graph module: `render_bars` right-aligns
-/// a short series but `render_dots` indexes cells directly and left-aligns it,
-/// so an unpadded series renders in the wrong half of the chart under one style
-/// and not the other. Padding to the exact width makes `now` land on the right
-/// edge under both, and matches what every other chart call site does.
-fn pad_to_width(data: &[u64], width: usize) -> Vec<u64> {
-    if width == 0 {
-        return Vec::new();
-    }
-    if data.len() >= width {
-        return data[data.len() - width..].to_vec();
-    }
-    let mut out = vec![0u64; width - data.len()];
-    out.extend_from_slice(data);
-    out
-}
-
-/// Collapse a history of any length to exactly [`SPARK_W`] values, taking the
-/// **max** of each bucket so a spike anywhere inside it survives.
-///
-/// This has to happen before the graph module sees the data: `render_bars`
-/// keeps only the last `width` samples and discards the rest, which for a
-/// 30-sample history in a 9-column cell would throw away 21 of them.
-fn bucket_history(data: &[u64]) -> Vec<u64> {
-    (0..SPARK_W)
-        .map(|i| {
-            let b = spark_bucket(i, data.len());
-            data[b.start..b.end.min(data.len())]
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-        })
-        .collect()
-}
-
 /// Row sparkline, rendered through the shared graph module so it follows the
 /// app-wide bars/dots setting like every other chart.
-fn draw_sparkline(
-    f: &mut Frame,
-    app: &App,
-    (x, y): (u16, u16),
-    subject: &impl std::hash::Hash,
-    data: &[u64],
-    color: Color,
-) {
-    if data.is_empty() {
-        return;
-    }
-    let bucketed = bucket_history(data);
-    crate::graph::render(
-        f,
-        Rect::new(x, y, SPARK_W, 1),
-        &bucketed,
+fn draw_sparkline(f: &mut Frame, app: &App, area: Rect, data: &[u64], color: Color) {
+    let trace = Trace::single(
+        app.graph_now(),
+        app.conn_span(),
+        usize::from(area.width) * crate::graph::samples_per_column(app.graph_style),
+        app.tick_signal(data.iter().copied()),
+        |v| v.iter().copied().max().unwrap_or(0),
+    );
+    crate::graph::show_trace(
+        f.buffer_mut(),
+        area,
+        &trace,
+        0,
         app.graph_style,
         color,
-        app.theme.status_warn,
-        app.graph_opts()
-            .moving(crate::graph::Motion::keyed(subject)),
+        app.graph_opts(),
     );
 }
 
@@ -742,11 +715,27 @@ fn render_header(
     );
 }
 
+fn throughput_trace(app: &App, l: &Layout) -> Trace {
+    let ifaces = app.traffic.interfaces();
+    let iface: Vec<_> = ifaces
+        .iter()
+        .filter(|i| i.name == app.capture_interface)
+        .collect();
+    let slots = usize::from(l.content_w) * crate::graph::samples_per_column(app.graph_style);
+    let signals = [Way::Rx, Way::Tx].map(|way| app.traffic_signal(&iface, way));
+    let span = app.graph_span_for(slots);
+    Trace::new(app.graph_now(), span, slots, signals.into(), |shown| {
+        let peak = |v: &Vec<u64>| v.iter().copied().max().unwrap_or(0);
+        shown.iter().map(peak).collect()
+    })
+}
+
 fn render_throughput(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
     let t = &app.theme;
     let end = l.content_x_end();
     let ifaces = app.traffic.interfaces();
     let iface = ifaces.iter().find(|i| i.name == app.capture_interface);
+    let trace = throughput_trace(app, l);
 
     // Paused greys the charts, but the rate numbers stay legible — greying
     // the whole screen to the faintest token makes pause the least readable
@@ -754,25 +743,25 @@ fn render_throughput(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
     let down_chart = Style::default().fg(if paused { t.text_muted } else { t.rx_rate });
     let up_chart = Style::default().fg(if paused { t.text_muted } else { t.tx_rate });
 
-    for (label, y_label, y_chart, h, rate, hist, arrow, chart_style, series) in [
+    for (label, y_label, y_chart, h, rate, line, arrow, chart_style, series) in [
         (
             "down",
             ROW_DOWN_LABEL,
             ROW_DOWN_CHART,
-            DOWN_CHART_H,
+            l.down_h,
             iface.map(|i| i.rx_rate).unwrap_or(0.0),
-            iface.map(|i| &i.rx_history),
+            0,
             "↓",
             down_chart,
             t.rx_rate,
         ),
         (
             "up",
-            ROW_UP_LABEL,
-            ROW_UP_CHART,
-            UP_CHART_H,
+            ROW_UP_LABEL + l.below_down(),
+            ROW_UP_CHART + l.below_down(),
+            l.up_h,
             iface.map(|i| i.tx_rate).unwrap_or(0.0),
-            iface.map(|i| &i.tx_history),
+            1,
             "↑",
             up_chart,
             t.tx_rate,
@@ -809,19 +798,11 @@ fn render_throughput(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
 
         // peak / avg carry their own units — the headline's unit can differ
         // (upload peaking in MB/s while current sits in KB/s).
-        let samples: Vec<u64> = hist
-            .map(|h| {
-                let take = (l.content_w as usize).min(h.len());
-                h.iter().skip(h.len() - take).copied().collect()
-            })
-            .unwrap_or_default();
-        let ctx = if samples.is_empty() {
+        let ctx = if trace.values(line).is_empty() {
             "peak —  avg —".to_string()
         } else {
-            let peak = samples.iter().copied().max().unwrap_or(0) as f64;
-            let avg = samples.iter().copied().sum::<u64>() as f64 / samples.len() as f64;
-            let (pv, pu) = split_rate(peak);
-            let (av, au) = split_rate(avg);
+            let (pv, pu) = split_rate(trace.ceilings()[line] as f64);
+            let (av, au) = split_rate(trace.mean(line) as f64);
             format!("peak {pv} {pu}  avg {av} {au}")
         };
         put_right(f, end, y_label, &ctx, Style::default().fg(t.text_secondary));
@@ -832,13 +813,13 @@ fn render_throughput(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
         // only the fallback colour; the style itself comes from config.
         let series_color = if paused { t.text_muted } else { series };
         let _ = chart_style;
-        crate::graph::render(
-            f,
+        crate::graph::show_trace(
+            f.buffer_mut(),
             Rect::new(l.content_x, y_chart, l.content_w, h),
-            &pad_to_width(&samples, l.content_w as usize),
+            &trace,
+            line,
             app.graph_style,
             series_color,
-            t.status_warn,
             app.graph_opts(),
         );
     }
@@ -847,17 +828,24 @@ fn render_throughput(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
 fn render_axis(f: &mut Frame, app: &App, t: &Theme, l: &Layout) {
     let rule: String = "─".repeat(l.content_w as usize);
     let style = Style::default().fg(t.text_muted);
-    put(f, l.content_x, ROW_AXIS, &rule, style, l.content_x_end());
+    put(
+        f,
+        l.content_x,
+        ROW_AXIS + l.below(),
+        &rule,
+        style,
+        l.content_x_end(),
+    );
     // One sample per column, so the window is the chart width in samples —
     // converted to wall-clock, since a sample is one refresh tick, not a second.
     let left = format!(
         " {} ago ",
-        window_label(l.content_w as usize, app.user_config.refresh_rate_ms)
+        window_label(throughput_trace(app, l).window().as_secs() as usize, 1000)
     );
     put(
         f,
         l.content_x,
-        ROW_AXIS,
+        ROW_AXIS + l.below(),
         &left,
         Style::default().fg(t.text_secondary),
         l.content_x_end(),
@@ -865,7 +853,7 @@ fn render_axis(f: &mut Frame, app: &App, t: &Theme, l: &Layout) {
     put_right(
         f,
         l.content_x_end(),
-        ROW_AXIS,
+        ROW_AXIS + l.below(),
         " now ",
         Style::default().fg(t.text_secondary),
     );
@@ -903,7 +891,7 @@ fn render_health_line(
         put(
             f,
             x,
-            ROW_HEALTH,
+            ROW_HEALTH + l.below(),
             &format!("{label} "),
             Style::default().fg(t.text_secondary),
             end,
@@ -912,7 +900,7 @@ fn render_health_line(
         put(
             f,
             x,
-            ROW_HEALTH,
+            ROW_HEALTH + l.below(),
             &val,
             Style::default().fg(if bad { t.status_error } else { t.text_primary }),
             end,
@@ -943,7 +931,7 @@ fn render_health_line(
             }),
         )
     };
-    put_right(f, end, ROW_HEALTH, verdict_text, style);
+    put_right(f, end, ROW_HEALTH + l.below(), verdict_text, style);
 }
 
 fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
@@ -951,11 +939,36 @@ fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
     let end = l.content_x_end();
     let head = Style::default().fg(t.text_secondary);
 
-    put(f, l.x_process, ROW_TABLE_HEAD, "process", head, end);
-    put(f, l.x_host, ROW_TABLE_HEAD, "host", head, end);
-    put_right(f, l.x_down + W_RATE - 1, ROW_TABLE_HEAD, "down", head);
-    put_right(f, l.x_up + W_RATE - 1, ROW_TABLE_HEAD, "up", head);
-    put_right(f, l.x_rtt + W_RTT - 1, ROW_TABLE_HEAD, "rtt", head);
+    put(
+        f,
+        l.x_process,
+        ROW_TABLE_HEAD + l.below(),
+        "process",
+        head,
+        end,
+    );
+    put(f, l.x_host, ROW_TABLE_HEAD + l.below(), "host", head, end);
+    put_right(
+        f,
+        l.x_down + W_RATE - 1,
+        ROW_TABLE_HEAD + l.below(),
+        "down",
+        head,
+    );
+    put_right(
+        f,
+        l.x_up + W_RATE - 1,
+        ROW_TABLE_HEAD + l.below(),
+        "up",
+        head,
+    );
+    put_right(
+        f,
+        l.x_rtt + W_RTT - 1,
+        ROW_TABLE_HEAD + l.below(),
+        "rtt",
+        head,
+    );
     // Derived, like the axis label — but from the sparkline's OWN depth, which
     // is the per-group history cap, not the chart width. The two series have
     // different depths, so reusing the chart's number here would trade a
@@ -963,11 +976,8 @@ fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
     put(
         f,
         l.x_spark,
-        ROW_TABLE_HEAD,
-        &window_label(
-            crate::app::TOP_CONN_HISTORY_LEN,
-            app.user_config.refresh_rate_ms,
-        ),
+        ROW_TABLE_HEAD + l.below(),
+        &app.conn_window(),
         head,
         end,
     );
@@ -976,7 +986,7 @@ fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
     put(
         f,
         l.content_x,
-        ROW_RULE,
+        ROW_RULE + l.below(),
         &rule,
         Style::default().fg(t.text_muted),
         end,
@@ -1064,8 +1074,7 @@ fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
         draw_sparkline(
             f,
             app,
-            (l.x_spark, y),
-            &(&talker.process, &talker.remote_addr),
+            Rect::new(l.x_spark, y, l.spark_w, 1),
             &talker.history,
             if selected { t.rx_rate } else { t.text_muted },
         );
@@ -1317,18 +1326,6 @@ mod tests {
     }
 
     #[test]
-    fn spark_buckets_cover_the_history_exactly() {
-        let mut prev_end = 0;
-        for i in 0..SPARK_W {
-            let b = spark_bucket(i, HISTORY_SAMPLES);
-            assert_eq!(b.start, prev_end, "gap or overlap at sparkline column {i}");
-            assert!(!b.is_empty(), "sparkline column {i} has no samples");
-            prev_end = b.end;
-        }
-        assert_eq!(prev_end, HISTORY_SAMPLES);
-    }
-
-    #[test]
     fn history_is_one_sample_per_chart_column() {
         // The handoff labelled the axis "60s ago" while drawing 78 columns,
         // which duplicated ~30% of samples. Keep these locked together.
@@ -1368,7 +1365,7 @@ mod tests {
         for (w, h) in [(80, 24), (100, 30), (130, 36), (200, 60)] {
             let l = Layout::new(Rect::new(0, 0, w, h));
             assert_eq!(
-                l.x_spark + SPARK_W - 1,
+                l.x_spark + l.spark_w - 1,
                 l.content_x_end(),
                 "sparkline must end on the content edge at {w}×{h}"
             );
@@ -1555,22 +1552,6 @@ mod tests {
     }
 
     #[test]
-    fn sparkline_bucket_keeps_spikes() {
-        // A spike in any sample inside a bucket must survive to the glyph —
-        // this is the whole reason buckets take the max instead of sampling.
-        let mut data = vec![0u64; 78];
-        data[40] = 1_000_000;
-        let b = (0..SPARK_W)
-            .map(|i| {
-                let r = spark_bucket(i, data.len());
-                data[r.start..r.end].iter().copied().max().unwrap_or(0)
-            })
-            .max()
-            .unwrap();
-        assert_eq!(b, 1_000_000, "the spike was sampled away");
-    }
-
-    #[test]
     fn window_label_converts_samples_to_wall_clock() {
         // A sample is one refresh tick, not one second. At the 1000ms default
         // the numbers coincide; at any other rate they must not.
@@ -1609,31 +1590,5 @@ mod tests {
             chart, spark,
             "chart and sparkline cover different windows and must be labelled separately"
         );
-    }
-
-    #[test]
-    fn padding_anchors_the_newest_sample_to_the_right_edge() {
-        // Short history left-pads with zeros so `now` lands on the right edge
-        // under both bars (which right-aligns) and dots (which does not).
-        let padded = pad_to_width(&[7, 8, 9], 6);
-        assert_eq!(padded, vec![0, 0, 0, 7, 8, 9]);
-        // Over-long history keeps the newest samples, not the oldest.
-        assert_eq!(pad_to_width(&[1, 2, 3, 4, 5], 3), vec![3, 4, 5]);
-        assert_eq!(pad_to_width(&[1, 2, 3], 3), vec![1, 2, 3]);
-        assert!(pad_to_width(&[1, 2, 3], 0).is_empty());
-    }
-
-    #[test]
-    fn bucketing_yields_exactly_one_value_per_sparkline_column() {
-        // The graph module keeps only the last `width` samples, so the
-        // bucketing has to hand it a pre-collapsed series of exactly SPARK_W.
-        for len in [1usize, 5, 9, 30, 78, 600] {
-            let data: Vec<u64> = (0..len as u64).collect();
-            assert_eq!(
-                bucket_history(&data).len(),
-                SPARK_W as usize,
-                "history of {len} produced the wrong column count"
-            );
-        }
     }
 }

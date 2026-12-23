@@ -90,6 +90,26 @@ fn parse_iw_signal(text: &str) -> Option<i32> {
     })
 }
 
+/// The byte counters of `/proc/net/dev`, one read for every interface.
+pub fn interface_bytes() -> Option<HashMap<String, (u64, u64)>> {
+    Some(parse_net_dev(&fs::read_to_string("/proc/net/dev").ok()?))
+}
+
+/// `name: rx_bytes rx_packets …` with sixteen figures, the ninth `tx_bytes`,
+/// under two lines of headings. A name holds no colon and no space.
+fn parse_net_dev(text: &str) -> HashMap<String, (u64, u64)> {
+    text.lines()
+        .skip(2)
+        .filter_map(|line| {
+            let (name, figures) = line.split_once(':')?;
+            let mut figures = figures.split_whitespace();
+            let rx = figures.next()?.parse().ok()?;
+            let tx = figures.nth(7)?.parse().ok()?;
+            Some((name.trim().to_string(), (rx, tx)))
+        })
+        .collect()
+}
+
 pub fn collect_interface_stats() -> Result<HashMap<String, InterfaceStats>> {
     let mut stats = HashMap::new();
     let net_dir = Path::new("/sys/class/net");
@@ -255,6 +275,17 @@ fn get_ip_addresses(iface: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_dev_gives_both_byte_counters() {
+        let text = "Inter-|   Receive |  Transmit\n face |bytes packets\n    \
+             lo: 100 1 0 0 0 0 0 0 200 2 0 0 0 0 0 0\n\
+             wlp192s0:9000000000 1 0 0 0 0 0 0 7 2 0 0 0 0 0 0\nbad line\n";
+        let got = parse_net_dev(text);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["lo"], (100, 200));
+        assert_eq!(got["wlp192s0"], (9_000_000_000, 7));
+    }
 
     #[test]
     fn default_route_dev_typical_dhcp() {

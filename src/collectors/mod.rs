@@ -11,6 +11,7 @@ mod lru;
 pub mod network_intel;
 pub mod packets;
 pub mod process_bandwidth;
+pub mod pulse;
 pub mod quic;
 pub mod range_stats;
 pub mod tcp_info;

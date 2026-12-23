@@ -20,8 +20,10 @@ use crate::diagnose::issue::{
     Applied, Capability, CheckResult, Issue, IssueState, Severity, Step, StepKind,
 };
 use crate::diagnose::rules;
+use crate::graph::{Signal, Stretch, Trace};
 use crate::theme::Theme;
 use crate::ui::widgets;
+use std::time::Duration;
 
 /// Everything the tab needs to draw itself.
 pub struct View<'a> {
@@ -67,7 +69,9 @@ pub struct View<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricHistory {
     pub metric: String,
-    /// Seconds before now, and the reading, oldest first.
+    /// When the ages below were measured.
+    pub at: std::time::Instant,
+    /// Milliseconds before `at`, and the reading, oldest first.
     pub samples: Vec<(u64, f64)>,
     /// Seconds a reading stands for, when no later one replaces it.
     pub every: u64,
@@ -165,6 +169,7 @@ fn selected_history(app: &crate::app::App) -> Option<MetricHistory> {
         (samples.len() >= 4).then(|| MetricHistory {
             metric: headline.metric.clone(),
             unit: headline.unit.clone(),
+            at: app.graph_now(),
             samples,
             every,
             opened,
@@ -174,6 +179,7 @@ fn selected_history(app: &crate::app::App) -> Option<MetricHistory> {
     // The replay's own readings. This machine's would be a different resolver.
     if let Some(demo) = &app.diagnose.demo {
         let (samples, opened) = demo.history(&headline.metric, &issue.since)?;
+        let samples = samples.into_iter().map(|(s, v)| (s * 1000, v)).collect();
         return history(samples, 1, opened);
     }
 
@@ -187,11 +193,11 @@ fn selected_history(app: &crate::app::App) -> Option<MetricHistory> {
     if values.len() != times.len() {
         return None;
     }
-    let now = std::time::Instant::now();
+    let now = app.graph_now();
     let samples = times
         .iter()
         .zip(values)
-        .filter_map(|(at, v)| Some((now.saturating_duration_since(*at).as_secs(), (*v)?)))
+        .filter_map(|(at, v)| Some((now.saturating_duration_since(*at).as_millis() as u64, (*v)?)))
         .collect();
     let since = crate::diagnose::engine::parse_ts(&issue.since)?;
     let opened = jiff::ZonedDateTime::now().duration_since(&since).as_secs();
@@ -1354,7 +1360,7 @@ fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) 
 }
 
 /// Rows of the graph and its time axis, and the least it is worth drawing in.
-const GRAPH_ROWS: std::ops::RangeInclusive<u16> = 4..=8;
+const GRAPH_ROWS: std::ops::RangeInclusive<u16> = 4..=16;
 
 /// The readings behind the headline number, with the line the issue closes on
 /// and where it opened. Blank before the first reading: nothing was measured.
@@ -1377,54 +1383,26 @@ fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, a
         .find(|w| h.opened * 5 / 4 < *w)
         .unwrap_or(600);
     let (style, opts) = view.graph;
-    let per_column = crate::graph::samples_per_column(style);
-    let slots = usize::from(plot.width) * per_column;
-    let slot = |age: u64| {
-        let from_left = window - age.min(window);
-        (from_left as usize * slots / window as usize).min(slots - 1)
-    };
-    let mut data = vec![0u64; slots];
-    for (i, &(age, value)) in h.samples.iter().enumerate() {
-        if age > window {
-            continue;
-        }
-        let next = h.samples.get(i + 1).map_or(0, |s| s.0);
-        let until = next.max(age.saturating_sub(h.every));
-        for cell in &mut data[slot(age)..=slot(until)] {
-            *cell = (*cell).max((value.max(0.0) * 1000.0) as u64);
-        }
-    }
-    let Some(first) = h.samples.iter().map(|s| s.0).find(|age| *age <= window) else {
-        return;
-    };
-    let column = |age: u64| (slot(age) / per_column) as u16;
+    let slots = usize::from(plot.width) * crate::graph::samples_per_column(style);
+    let ago = |ms: u64| h.at.checked_sub(Duration::from_millis(ms)).unwrap_or(h.at);
+    // From the first reading, or the start of the window when that is later.
+    let oldest = h.samples.first().map_or(0, |s| s.0).max(h.opened * 1000);
+    let span = Stretch::new(ago(oldest), Duration::from_secs(window));
+    let every = Duration::from_secs(h.every);
+    let points = h
+        .samples
+        .iter()
+        .map(|&(ms, v)| (ago(ms), Some((v.max(0.0) * 1000.0) as u64)));
     let limit = h.threshold.map(|l| (l * 1000.0) as u64);
-    let max = data.iter().copied().chain(limit).max().unwrap_or(0).max(1);
-    let motion = crate::graph::Motion::default().scrolling(
-        std::time::Duration::from_secs(1),
-        std::time::Duration::from_secs(window),
-        slots,
-    );
-    let start = column(first);
-    let turn = if h.opened > window {
-        start
-    } else {
-        column(h.opened).max(start)
-    };
-    for (from, to, color) in [(start, turn, t.neutral()), (turn, plot.width, color)] {
-        if from < to {
-            crate::graph::render_with_max(
-                f,
-                plot,
-                &data,
-                max,
-                style,
-                color,
-                color,
-                opts.moving(motion).clipped(from, to),
-            );
-        }
-    }
+    let signal = Signal::timed(points, every, every);
+    let trace = Trace::single(h.at, span, slots, signal, move |v| {
+        v.iter().copied().chain(limit).max().unwrap_or(0).max(1)
+    });
+    let max = trace.ceilings()[0];
+    let window = trace.window().as_secs_f64().round() as u64;
+    let opened = ago(h.opened * 1000);
+    let opts = opts.turning(Some((opened, color)));
+    crate::graph::show_trace(f.buffer_mut(), plot, &trace, 0, style, t.neutral(), opts);
 
     let label = |f: &mut Frame, y: u16, v: u64| {
         let text = format!("{} {}", round_for_caption(v as f64 / 1000.0), h.unit);
@@ -1436,12 +1414,13 @@ fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, a
     if let Some(limit) = limit {
         let up = (limit as u128 * u128::from(plot.height) / u128::from(max)) as u16;
         let y = plot.bottom() - 1 - up.min(plot.height - 1);
-        let buf = f.buffer_mut();
-        for x in plot.x..plot.right() {
-            if buf[(x, y)].symbol() == " " {
-                buf[(x, y)].set_symbol("╌").set_style(muted);
+        crate::graph::motion::over(f.buffer_mut(), h.at, move |buf, _| {
+            for x in plot.x..plot.right() {
+                if buf[(x, y)].symbol() == " " {
+                    buf[(x, y)].set_symbol("╌").set_style(muted);
+                }
             }
-        }
+        });
         label(f, y, limit);
         if y > plot.y {
             label(f, plot.y, max);
@@ -1456,15 +1435,19 @@ fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, a
         let x = x.min(area.right().saturating_sub(w));
         f.render_widget(Paragraph::new(text).style(style), Rect::new(x, axis, w, 1));
     };
-    put(f, plot.x, format!("-{}m", window / 60), muted);
+    let start = match window % 60 {
+        0 => format!("-{}m", window / 60),
+        _ => format!("-{window}s"),
+    };
+    put(f, plot.x, start, muted);
     put(f, plot.right() - 3, "now".into(), muted);
-    if h.opened <= window {
-        let x = column(h.opened);
+    crate::graph::motion::over(f.buffer_mut(), h.at, move |buf, now| {
         // Clear of both ends of the axis.
-        if x > 5 && x + 12 < plot.width {
-            put(f, plot.x + x, "▲ opened".into(), Style::default().fg(color));
+        let x = trace.column_at(opened, plot.width, now);
+        if let Some(x) = x.filter(|x| *x > 5 && *x + 12 < plot.width) {
+            buf.set_string(plot.x + x, axis, "▲ opened", Style::default().fg(color));
         }
-    }
+    });
 }
 
 /// Captions carry one decimal at most: the axis is a reminder of scale, not a
@@ -2334,7 +2317,8 @@ mod tests {
     fn history(samples: Vec<(u64, f64)>, opened: u64) -> MetricHistory {
         MetricHistory {
             metric: "dns.rtt_p50".into(),
-            samples,
+            at: std::time::Instant::now(),
+            samples: samples.into_iter().map(|(s, v)| (s * 1000, v)).collect(),
             every: 5,
             opened,
             threshold: Some(5.0),
@@ -2356,7 +2340,7 @@ mod tests {
             "no readings, no graph: {quiet}"
         );
         let drawn = draw(150, 50, |v| v.history = Some(history(samples.clone(), 50)));
-        for text in ["5 ms", "40 ms", "╌╌╌", "▲ opened", "-2m", "now 40 ms"] {
+        for text in ["5 ms", "40 ms", "╌╌╌", "▲ opened", "-95s", "now 40 ms"] {
             assert!(drawn.contains(text), "{text}: {drawn}");
         }
         // The words keep their rows where there is no room for both.
@@ -2366,9 +2350,9 @@ mod tests {
     }
 
     /// Before the issue opened the readings were ordinary, and are drawn so.
-    /// Before the first reading there is nothing to draw.
+    /// The window opens on the first reading.
     #[test]
-    fn the_graph_turns_when_the_issue_opened_and_is_blank_before_it_was_measured() {
+    fn the_graph_turns_when_the_issue_opened_and_starts_when_it_was_measured() {
         let (engine, baselines) = fixture::run();
         let theme = crate::theme::by_name("nord");
         let view = View {
@@ -2394,9 +2378,9 @@ mod tests {
             .draw(|f| render_history(f, &view, &h, theme.status_error, f.area()))
             .unwrap();
         let buf = terminal.backend().buffer();
-        // 120 columns for 120 seconds, after a nine-column gutter.
-        let cell = |ago: u16| &buf[(128 - ago, 5)];
-        assert_eq!(cell(100).symbol(), "╌", "not measured yet");
+        // All 120 columns for the minute on record, after the gutter.
+        let cell = |ago: u16| &buf[(128 - ago * 2, 5)];
+        assert_ne!(cell(59).symbol(), "╌", "measured from the left edge");
         assert_eq!(cell(58).fg, theme.neutral());
         assert_eq!(cell(1).fg, theme.status_error);
     }

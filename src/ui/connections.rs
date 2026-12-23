@@ -2319,10 +2319,7 @@ fn render_detail_right(f: &mut Frame, app: &App, area: Rect, conn: &Connection) 
         width: area.width,
         height: 1,
     };
-    let window = crate::ui::lite::window_label(
-        crate::app::TOP_CONN_HISTORY_LEN,
-        app.user_config.refresh_rate_ms,
-    );
+    let window = app.conn_window();
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!("rx {window}"),
@@ -2340,24 +2337,21 @@ fn render_detail_right(f: &mut Frame, app: &App, area: Rect, conn: &Connection) 
                 width: area.width,
                 height: area.height.saturating_sub(2),
             };
-            // The cache's whole window across the pane. One sample per column
-            // left everything left of the newest 30 columns empty.
-            let fitted = crate::ui::dense::fit_window(
-                &data,
-                crate::app::TOP_CONN_HISTORY_LEN,
+            let trace = crate::graph::Trace::single(
+                app.graph_now(),
+                app.conn_span(),
                 spark_area.width as usize * crate::graph::samples_per_column(app.graph_style),
+                app.tick_signal(data),
+                |v| v.iter().copied().max().unwrap_or(0),
             );
-            crate::graph::render(
-                f,
+            crate::graph::show_trace(
+                f.buffer_mut(),
                 spark_area,
-                &fitted,
+                &trace,
+                0,
                 app.graph_style,
                 t.rx_rate,
-                t.status_warn,
-                app.graph_opts().moving(crate::graph::Motion {
-                    step: fitted.len() as f32 / crate::app::TOP_CONN_HISTORY_LEN as f32,
-                    ..crate::graph::Motion::keyed(&key)
-                }),
+                app.graph_opts(),
             );
         }
     }
@@ -3583,10 +3577,11 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let mut app =
             crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.session_started_at -= std::time::Duration::from_secs(200);
         let c = conn("curl", "ESTABLISHED", "8.8.8.8:443");
         app.caches.top_conn_history.insert(
             ("curl".into(), "8.8.8.8".into()),
-            vec![1000; crate::app::TOP_CONN_HISTORY_LEN].into(),
+            vec![1000; crate::app::TOP_CONN_HISTORY_LEN + crate::app::SPARE_SAMPLES].into(),
         );
         let area = Rect::new(0, 0, 80, 6);
         for style in [GraphStyle::Bars, GraphStyle::Dots] {

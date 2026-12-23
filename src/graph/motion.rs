@@ -1,56 +1,40 @@
-//! Graphs that glide between samples instead of stepping.
+//! The frames between two full draws.
 //!
-//! A sample arrives once a refresh, so a graph drawn only then moves once a
-//! refresh: every column jumps to its neighbour's height, and a new peak
-//! rescales the whole plot in one frame. Here each plot remembers what it last
-//! showed and spends the time until the next sample getting to the new
-//! picture. A column's height on the way is the line between two samples, so
-//! a spike slides along the axis at a steady speed and a new scale is reached
-//! rather than cut to.
-//!
-//! The frames in between repaint the plots and nothing else. The rest of the
-//! screen is kept from the last full draw, so they cost the same with ten
-//! connections as with ten thousand. A cell that something else was drawn on
-//! afterwards, a cursor or a label, is left alone.
+//! A refresh comes once a second and redraws everything. In between, this
+//! repaints the graphs alone, each as its [`Trace`] says it stands at that
+//! moment, over the rest of the last screen. A frame so costs the same with
+//! ten connections as with ten thousand. A cell that something else was drawn
+//! on after the graph, a cursor or a label, is left alone.
 //!
 //! State is per thread and off until [`begin`] turns it on, which only the
-//! terminal loop does. Everywhere else a graph draws its data as it is.
+//! terminal loop does. Everywhere else a graph is a picture of its latest
+//! readings.
 
+use super::trace::Trace;
 use super::*;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-/// How a plot's data moves from one refresh to the next.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Motion {
-    /// What the plot shows, when its place does not say: a table row's graph
-    /// belongs to the row's subject, and rows change places. Zero is unset.
-    pub key: u64,
-    /// Slots the data moves when a sample arrives, when that is more than one.
-    pub step: f32,
-    /// How long one move takes, when that is longer than a refresh.
-    pub pace: Duration,
+/// What graphs are doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pace {
+    /// Drawn from the latest readings, once a refresh.
+    #[default]
+    Off,
+    /// Held where they were, as while paused.
+    Held,
+    /// Moving, with at least this long between frames.
+    Moving(Duration),
 }
 
-impl Motion {
-    pub fn keyed(subject: impl std::hash::Hash) -> Self {
-        use std::hash::{DefaultHasher, Hasher};
-        let mut h = DefaultHasher::new();
-        subject.hash(&mut h);
-        Self {
-            key: h.finish() | 1,
-            ..Self::default()
-        }
-    }
-
-    /// Samples `every` apart on a plot of `slots` covering `window`.
-    pub fn scrolling(mut self, every: Duration, window: Duration, slots: usize) -> Self {
-        if !window.is_zero() {
-            self.step = (every.as_secs_f64() / window.as_secs_f64() * slots as f64) as f32;
-        }
-        self
-    }
-}
+/// Sixty frames a second, for a terminal on this machine.
+pub const SMOOTHEST: Duration = Duration::from_millis(16);
+/// Thirty, where every frame crosses a network.
+pub const REMOTE: Duration = Duration::from_millis(33);
+/// How often a graph that is standing still is looked at.
+const IDLE: Duration = Duration::from_millis(50);
+/// The furthest a column should go in one frame, in dots.
+const STRIDE: f32 = 0.5;
 
 /// How a plot turns heights into cells.
 #[derive(Clone)]
@@ -68,27 +52,16 @@ pub(super) enum Shape {
 }
 
 impl Shape {
-    fn kind(&self) -> (bool, bool) {
-        match self {
-            Shape::Braille { flip, .. } => (true, *flip),
-            Shape::Bars { flip, .. } => (false, *flip),
-        }
+    /// Heights a plot of this many rows can tell apart.
+    fn levels(&self, rows: u16) -> f32 {
+        let row = match self {
+            Shape::Braille { .. } => 4.0,
+            Shape::Bars { .. } => 8.0,
+        };
+        row * f32::from(rows)
     }
 
-    fn slots(&self, area: Rect) -> usize {
-        usize::from(area.width) * if self.kind().0 { 2 } else { 1 }
-    }
-
-    /// Heights a cell can tell apart.
-    fn levels(&self) -> f32 {
-        if self.kind().0 {
-            4.0
-        } else {
-            8.0
-        }
-    }
-
-    fn paint(&self, buf: &mut Buffer, area: Rect, data: &[u64], max: u64) {
+    pub(super) fn paint(&self, buf: &mut Buffer, area: Rect, data: &[u64], max: u64) {
         match self {
             Shape::Braille {
                 ramp,
@@ -107,360 +80,182 @@ impl Shape {
     }
 }
 
-/// The scale heights on the move are painted at.
+/// The scale heights are painted at.
 const UNIT: u64 = 1 << 16;
-/// Thirty frames a second. A column moves by whole dots, so more would mostly
-/// redraw what is there.
-const FASTEST: Duration = Duration::from_millis(33);
-const SLOWEST: Duration = Duration::from_millis(200);
-/// A move lasts until the next sample, but on a slow refresh a graph should
-/// not spend five seconds showing what it already knows.
-const LONGEST: Duration = Duration::from_secs(1);
-const LONGEST_PACE: Duration = Duration::from_secs(2);
-
-/// Where one plot is coming from and going to. Heights are fractions of the
-/// plot, newest first: plots grow to the left, so "samples ago" is what stays
-/// put when one gets wider.
-struct Move {
-    from: Vec<f32>,
-    step: f32,
-    start: Instant,
-    length: Duration,
-    /// The furthest any column has to go, in dots.
-    dots: f32,
-}
 
 struct Plot {
     area: Rect,
-    clip: (u16, u16),
     shape: Shape,
-    motion: Motion,
-    data: Vec<u64>,
-    max: u64,
-    to: Vec<f32>,
-    /// `None` once it has arrived.
-    moving: Option<Move>,
+    /// How it is drawn from a moment on.
+    turn: Option<(Instant, Shape)>,
+    trace: Trace,
+    line: usize,
+    /// The heights last painted, newest first.
+    heights: Vec<f32>,
     /// The area before and after this plot was painted. After [`end`], the
     /// second holds only the cells still showing it.
     under: Vec<ratatui::buffer::Cell>,
     painted: Vec<Option<ratatui::buffer::Cell>>,
 }
 
-/// A height between two slots.
-fn sample(heights: &[f32], at: f32) -> Option<f32> {
-    if at < -0.001 {
-        return None;
-    }
-    let at = at.max(0.0);
-    let i = at as usize;
-    let near = *heights.get(i)?;
-    let far = heights.get(i + 1).copied().unwrap_or(near);
-    Some(near + (far - near) * at.fract())
-}
-
 impl Plot {
-    /// The heights on show at `now`, newest first, or `None` once the plot
-    /// has arrived and its own data is what to draw.
-    fn shown(&self, now: Instant) -> Option<Vec<f32>> {
-        let m = self.moving.as_ref()?;
-        let p = now.saturating_duration_since(m.start).as_secs_f32() / m.length.as_secs_f32();
-        if p >= 1.0 {
-            return None;
-        }
-        // The old picture pushed on and the new one held back, so that the
-        // same sample is in the same place in both, and one fades into the
-        // other only where they disagree.
-        Some(
-            (0..self.shape.slots(self.area))
-                .map_while(|ago| {
-                    let ago = ago as f32;
-                    let old = sample(&m.from, ago - m.step * p);
-                    let new = sample(&self.to, ago + m.step * (1.0 - p));
-                    match (old, new) {
-                        (Some(a), Some(b)) => Some(a + (b - a) * p),
-                        // The record has got longer: its oldest end rises
-                        // into place, as the newest does on the right.
-                        (None, Some(b)) if ago >= m.step * p => Some(b * p),
-                        (a, b) => a.or(b),
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    fn paint(&self, buf: &mut Buffer, now: Instant) {
-        match self.shown(now) {
-            Some(heights) => {
-                let data: Vec<u64> = heights
-                    .iter()
-                    .rev()
-                    .map(|h| (h.clamp(0.0, 1.0) * UNIT as f32).round() as u64)
-                    .collect();
-                self.shape.paint(buf, self.area, &data, UNIT);
+    /// Paint the plot as it stands at `now`, and return the most dots any
+    /// column has moved.
+    fn paint(&mut self, buf: &mut Buffer, now: Instant, smooth: bool) -> f32 {
+        let heights = self.trace.heights(self.line, now, smooth);
+        let moved = heights
+            .iter()
+            .zip(&self.heights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        let data: Vec<u64> = heights
+            .iter()
+            .rev()
+            .map(|h| (h.clamp(0.0, 1.0) * UNIT as f32).round() as u64)
+            .collect();
+        self.heights = heights;
+        self.shape.paint(buf, self.area, &data, UNIT);
+        if let Some((at, shape)) = self.turn.as_ref().filter(|(at, _)| *at <= now) {
+            let mut turned = Buffer::empty(self.area);
+            shape.paint(&mut turned, self.area, &data, UNIT);
+            let from = self.trace.column_at(*at, self.area.width, now).unwrap_or(0);
+            for at in self.area.positions().filter(|p| p.x >= self.area.x + from) {
+                if turned[at].symbol() != " " {
+                    buf[at].fg = turned[at].fg;
+                }
             }
-            None => self.shape.paint(buf, self.area, &self.data, self.max),
         }
-    }
-
-    fn clipped(&self) -> Rect {
-        Rect {
-            x: self.area.x + self.clip.0,
-            width: self.clip.1 - self.clip.0,
-            ..self.area
-        }
-    }
-
-    /// Whether `other` is the same plot a frame later.
-    fn same(&self, other: &Plot) -> bool {
-        self.shape.kind() == other.shape.kind()
-            && self.motion.key == other.motion.key
-            && (self.motion.key != 0
-                || (self.area.right(), self.area.y, self.area.height)
-                    == (other.area.right(), other.area.y, other.area.height))
+        moved * self.shape.levels(self.area.height)
     }
 }
 
-/// How far the data moved between two pictures: `step` slots, or none, when
-/// only the slot being filled has changed.
-///
-/// A source slower than the refresh hands over the same samples several times
-/// before it moves, and a grid whose slots do not divide the refresh moves by
-/// one slot more or less. The pictures say which it was.
-fn travelled(from: &[f32], to: &[f32], step: f32) -> f32 {
-    if step <= 1.0 {
-        return 0.0;
-    }
-    let miss = |by: f32| -> f32 {
-        let (mut sum, mut n) = (0.0, 0u32);
-        for (ago, old) in from.iter().enumerate() {
-            let Some(new) = sample(to, ago as f32 + by) else {
-                break;
-            };
-            sum += (new - old).abs();
-            n += 1;
-        }
-        sum / n.max(1) as f32
-    };
-    [step.floor(), step.ceil(), step, 0.0]
-        .into_iter()
-        .map(|by| (miss(by), by))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or(0.0, |(_, by)| by)
-}
+/// Something that belongs to a moment on a plot, and moves with it.
+type Overlay = Box<dyn Fn(&mut Buffer, Instant)>;
 
 #[derive(Default)]
 struct State {
-    on: bool,
-    /// Whether samples have arrived since the last full draw.
-    sampled: bool,
-    refresh: Duration,
-    now: Option<Instant>,
-    before: Vec<Plot>,
+    pace: Pace,
     plots: Vec<Plot>,
+    overlays: Vec<Overlay>,
     screen: Option<Buffer>,
+    /// When the last frame was, and how long to the next.
+    last: Option<Instant>,
+    wait: Duration,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-/// Start a full draw. `sampled` says whether a refresh has happened since the
-/// last one: a graph that changes without one is showing something else, a new
-/// selection or scale, and is drawn as it is.
-pub fn begin(now: Instant, on: bool, sampled: bool, refresh: Duration) {
+/// Start a full draw.
+pub fn begin(now: Instant, pace: Pace) {
     STATE.with_borrow_mut(|s| {
-        if !on {
-            *s = State::default();
-            return;
-        }
-        s.on = true;
-        s.sampled = sampled;
-        s.refresh = refresh.min(LONGEST);
-        s.now = Some(now);
-        s.before = std::mem::take(&mut s.plots);
-        s.screen = None;
+        let wait = s.wait;
+        *s = State {
+            pace,
+            last: Some(now),
+            wait,
+            ..State::default()
+        };
     });
 }
 
-/// Paint one plot, or the columns `clip` of it.
-pub(super) fn draw(
+/// Paint one series, in `turn`'s shape from its moment on.
+pub(super) fn show(
     buf: &mut Buffer,
     area: Rect,
-    data: &[u64],
-    max: u64,
+    trace: &Trace,
+    line: usize,
     shape: Shape,
-    motion: Motion,
-    clip: Option<(u16, u16)>,
+    turn: Option<(Instant, Shape)>,
 ) {
-    if area.is_empty() || max == 0 {
+    if area.is_empty() {
         return;
     }
-    let clip = clip.map_or((0, area.width), |(a, b)| {
-        (a.min(area.width), b.min(area.width).max(a.min(area.width)))
-    });
-    let state = STATE.with_borrow_mut(|s| match (s.on, s.now) {
-        (true, Some(now)) => Some((now, s.sampled, s.refresh)),
-        _ => None,
-    });
     let mut plot = Plot {
         area,
-        clip,
-        motion,
-        data: Vec::new(),
-        max,
-        to: Vec::new(),
-        moving: None,
-        under: Vec::new(),
-        painted: Vec::new(),
         shape,
+        turn,
+        trace: trace.clone(),
+        line,
+        heights: Vec::new(),
+        under: copy(buf, area),
+        painted: Vec::new(),
     };
-    let Some((now, sampled, refresh)) = state else {
-        if clip == (0, area.width) {
-            return plot.shape.paint(buf, area, data, max);
-        }
-        plot.data = data.to_vec();
-        plot.under = copy(buf, area);
-        plot.paint(buf, Instant::now());
-        restore_outside(buf, &plot);
-        return;
-    };
-
-    plot.data = data.to_vec();
-    plot.to = data
-        .iter()
-        .rev()
-        // What is about to leave on the left is still on show.
-        .take(plot.shape.slots(area) + motion.step.max(0.0).ceil() as usize + 1)
-        .map(|v| (*v).min(max) as f32 / max as f32)
-        .collect();
-    let old = STATE.with_borrow_mut(|s| {
-        let i = s.before.iter().position(|old| old.same(&plot))?;
-        Some(s.before.remove(i))
-    });
-    if let Some(old) = old {
-        if old.to == plot.to {
-            plot.moving = old.moving;
-        } else if sampled {
-            let from = match old.shown(now) {
-                // A refresh a few milliseconds early finds it all but there.
-                Some(shown)
-                    if old.moving.as_ref().is_some_and(|m| {
-                        now.saturating_duration_since(m.start) < m.length.mul_f32(0.9)
-                    }) =>
-                {
-                    shown
-                }
-                _ => old.to,
-            };
-            let step = travelled(&from, &plot.to, motion.step);
-            let levels = plot.shape.levels() * f32::from(area.height);
-            let height = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
-            let far = (0..plot.to.len())
-                .map(|i| {
-                    let change = (height(&plot.to, i) - height(&from, i)).abs();
-                    let slope = (height(&plot.to, i) - height(&plot.to, i + 1)).abs();
-                    change.max(if step > 0.0 { slope * step } else { 0.0 })
-                })
-                .fold(0.0, f32::max);
-            plot.moving = Some(Move {
-                from,
-                step,
-                start: now,
-                length: motion
-                    .pace
-                    .min(LONGEST_PACE)
-                    .max(refresh)
-                    .max(Duration::from_millis(1)),
-                dots: far * levels,
-            })
-            .filter(|m| m.dots > 0.0);
-        }
+    let pace = STATE.with_borrow(|s| s.pace);
+    plot.paint(buf, trace.now(), pace != Pace::Off);
+    if matches!(pace, Pace::Moving(_)) {
+        plot.painted = copy(buf, area).into_iter().map(Some).collect();
+        STATE.with_borrow_mut(|s| s.plots.push(plot));
     }
-
-    plot.under = copy(buf, area);
-    plot.paint(buf, now);
-    restore_outside(buf, &plot);
-    plot.painted = copy(buf, area).into_iter().map(Some).collect();
-    STATE.with_borrow_mut(|s| s.plots.push(plot));
 }
 
 fn copy(buf: &Buffer, area: Rect) -> Vec<ratatui::buffer::Cell> {
     area.positions().map(|at| buf[at].clone()).collect()
 }
 
-/// Undo a plot's painting outside its clip.
-fn restore_outside(buf: &mut Buffer, plot: &Plot) {
-    if plot.clip == (0, plot.area.width) {
-        return;
-    }
-    let keep = plot.clipped();
-    for (at, was) in plot.area.positions().zip(&plot.under) {
-        if !keep.contains(at) {
-            buf[at] = was.clone();
-        }
-    }
+/// Draw something over the plots that moves with them: a mark at a moment, a
+/// line where there is no plot. `paint` is called for every frame, after the
+/// plots, over a screen without it.
+pub fn over(buf: &mut Buffer, now: Instant, paint: impl Fn(&mut Buffer, Instant) + 'static) {
+    STATE.with_borrow_mut(|s| match s.pace {
+        Pace::Moving(_) => s.overlays.push(Box::new(paint)),
+        _ => paint(buf, now),
+    });
 }
 
 /// Finish a full draw: keep the screen, and which cells still show a plot.
-pub fn end(buf: &Buffer) {
+pub fn end(buf: &mut Buffer, now: Instant) {
     STATE.with_borrow_mut(|s| {
-        s.before.clear();
-        if !s.on || s.plots.iter().all(|p| p.moving.is_none()) {
+        if s.plots.is_empty() {
+            s.overlays.iter().for_each(|paint| paint(buf, now));
             return;
         }
         for plot in &mut s.plots {
-            let keep = plot.clipped();
             for (at, painted) in plot.area.positions().zip(&mut plot.painted) {
                 let now = &buf[at];
-                if !keep.contains(at)
-                    || painted
-                        .as_ref()
-                        .is_none_or(|c| c.symbol() != now.symbol() || c.fg != now.fg)
+                if painted
+                    .as_ref()
+                    .is_none_or(|c| c.symbol() != now.symbol() || c.fg != now.fg)
                 {
                     *painted = None;
                 }
             }
         }
         s.screen = Some(buf.clone());
+        s.overlays.iter().for_each(|paint| paint(buf, now));
     });
 }
 
-/// How long until the next frame is worth drawing, or `None` when every graph
-/// is where it is going.
+/// How long until the next frame, or `None` when no graph is moving.
 pub fn next_frame(now: Instant) -> Option<Duration> {
     STATE.with_borrow(|s| {
         s.screen.as_ref()?;
-        s.plots
-            .iter()
-            .filter_map(|p| {
-                let m = p.moving.as_ref()?;
-                let left = (m.start + m.length).saturating_duration_since(now);
-                // Two frames to a dot, so columns do not all move at once.
-                let pace = m.length.div_f32((m.dots * 2.0).max(1.0));
-                Some(pace.clamp(FASTEST, SLOWEST).min(left))
-            })
-            .min()
+        let Pace::Moving(fastest) = s.pace else {
+            return None;
+        };
+        let since = s
+            .last
+            .map_or(IDLE, |last| now.saturating_duration_since(last));
+        Some(s.wait.clamp(fastest, IDLE).saturating_sub(since))
     })
 }
 
-/// Draw the frame between two full ones: the last screen, with its graphs
-/// moved on. `false`, having drawn nothing, when the terminal has changed size
-/// and only a full draw will do.
+/// Draw the frame between two full ones. `false`, having drawn nothing, when
+/// the terminal has changed size and only a full draw will do.
 pub fn repaint(buf: &mut Buffer, now: Instant) -> bool {
     STATE.with_borrow_mut(|s| {
         let Some(screen) = s.screen.as_ref().filter(|b| b.area == buf.area) else {
             return false;
         };
         buf.clone_from(screen);
+        let mut moved = 0f32;
         for plot in &mut s.plots {
-            if plot.moving.is_none() {
-                continue;
-            }
             let mut scratch = Buffer::empty(plot.area);
             for (at, was) in plot.area.positions().zip(&plot.under) {
                 scratch[at] = was.clone();
             }
-            plot.paint(&mut scratch, now);
+            moved = moved.max(plot.paint(&mut scratch, now, true));
             for (at, _) in plot
                 .area
                 .positions()
@@ -473,41 +268,49 @@ pub fn repaint(buf: &mut Buffer, now: Instant) -> bool {
                 cell.set_symbol(scratch[at].symbol());
                 cell.fg = scratch[at].fg;
             }
-            if plot.shown(now).is_none() {
-                plot.moving = None;
-                // It has to stay in the kept screen, or the next frame of a
-                // plot still moving would put this one back.
-                if let Some(screen) = s.screen.as_mut() {
-                    for at in plot.area.positions() {
-                        screen[at] = buf[at].clone();
-                    }
-                }
-            }
         }
+        s.overlays.iter().for_each(|paint| paint(buf, now));
+        // As often as the fastest column needs to move by single dots.
+        let took = s
+            .last
+            .map_or(IDLE, |last| now.saturating_duration_since(last));
+        s.wait = if moved > 0.0 {
+            took.mul_f32((STRIDE / moved).min(4.0))
+        } else {
+            IDLE
+        };
+        s.last = Some(now);
         true
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::trace::{Signal, Stretch};
     use super::*;
 
-    const TICK: Duration = Duration::from_secs(1);
+    const S: Duration = Duration::from_secs(1);
     const AREA: Rect = Rect::new(0, 0, 12, 4);
+    const MOVING: Pace = Pace::Moving(SMOOTHEST);
 
-    fn opts(motion: Motion) -> GraphOpts {
-        GraphOpts {
-            motion,
-            ..GraphOpts::default()
-        }
+    /// Twenty-four slots a second apart, the readings running on past `now`.
+    fn trace(now: Instant, data: Vec<u64>) -> Trace {
+        let span = Stretch::new(now - S * 600, S * 24);
+        let signal = Signal::regular(data, now + S * 8, S);
+        Trace::single(now, span, 24, signal, |v| {
+            v.iter().copied().max().unwrap_or(0)
+        })
     }
 
-    /// One full draw of `data`, as the terminal loop does it.
-    fn full(now: Instant, sampled: bool, data: &[u64], max: u64, motion: Motion) -> Buffer {
-        begin(now, true, sampled, TICK);
+    fn draw(buf: &mut Buffer, trace: &Trace, opts: GraphOpts) {
+        show_trace(buf, AREA, trace, 0, GraphStyle::Dots, Color::Blue, opts);
+    }
+
+    fn full(now: Instant, pace: Pace, trace: &Trace) -> Buffer {
+        begin(now, pace);
         let mut buf = Buffer::empty(AREA);
-        render_dots(&mut buf, AREA, data, max, Color::Blue, opts(motion));
-        end(&buf);
+        draw(&mut buf, trace, GraphOpts::default());
+        end(&mut buf, now);
         buf
     }
 
@@ -518,7 +321,7 @@ mod tests {
     }
 
     /// Dots lit in each sub-column.
-    fn heights(buf: &Buffer) -> Vec<u32> {
+    fn dots(buf: &Buffer) -> Vec<u32> {
         (0..AREA.width)
             .flat_map(|x| {
                 let bits: Vec<u32> = (0..AREA.height)
@@ -536,161 +339,63 @@ mod tests {
             .collect()
     }
 
-    fn still(data: &[u64], max: u64) -> Buffer {
-        let mut buf = Buffer::empty(AREA);
-        Shape::Braille {
-            ramp: Ramp::flat(Color::Blue),
-            flip: false,
-            baseline: true,
-        }
-        .paint(&mut buf, AREA, data, max);
-        buf
+    fn noisy() -> Vec<u64> {
+        (0..60).map(|i| (i * 7919) % 1000 * (i % 3)).collect()
     }
 
-    /// The point of the module: from one sample to the next no column ever
-    /// moves by more than a dot between two frames, goes back on itself, or
-    /// ends anywhere but on the data.
     #[test]
-    fn columns_glide_from_one_sample_to_the_next() {
+    fn columns_move_a_dot_at_a_time() {
         let t0 = Instant::now();
-        let mut data: Vec<u64> = (0..24).map(|i| (i * 37) % 100).collect();
-        full(t0, true, &data, 100, Motion::default());
-        let before = still(&data, 100);
-        data.remove(0);
-        data.push(80);
-        let first = full(t0 + TICK, true, &data, 100, Motion::default());
-        assert_eq!(first, before, "it starts from what was on show");
-
-        let after = heights(&still(&data, 100));
-        let mut last = heights(&before);
-        let start = last.clone();
-        for ms in (0..=1000).step_by(33).chain([1000]) {
-            let now = heights(&between(t0 + TICK + Duration::from_millis(ms)));
-            for i in 0..24 {
-                assert!(
-                    now[i].abs_diff(last[i]) <= 1,
-                    "column {i} jumped at {ms} ms"
-                );
-                let (lo, hi) = (start[i].min(after[i]), start[i].max(after[i]));
-                assert!((lo..=hi).contains(&now[i]), "column {i} overshot");
+        let trace = trace(t0, noisy());
+        let mut last = dots(&full(t0, MOVING, &trace));
+        for ms in (0..5000).step_by(16) {
+            let now = dots(&between(t0 + Duration::from_millis(ms)));
+            for (a, b) in last.iter().zip(&now) {
+                assert!(a.abs_diff(*b) <= 1, "at {ms} ms: {a} to {b}");
             }
             last = now;
         }
-        assert_eq!(last, after);
-        assert_eq!(next_frame(t0 + TICK * 2), None, "and then it rests");
     }
 
-    /// While the record is filling, the plot grows at its old end too, and a
-    /// tall first sample does not appear there in one frame.
+    /// A key press redraws everything, and what it draws is the next frame.
     #[test]
-    fn a_growing_record_rises_into_place() {
+    fn a_full_draw_in_between_does_not_show() {
         let t0 = Instant::now();
-        let mut data = vec![100, 20, 20, 20];
-        full(t0, true, &data, 100, Motion::default());
-        data.push(20);
-        full(t0 + TICK, true, &data, 100, Motion::default());
-        let at = |ms| heights(&between(t0 + TICK + Duration::from_millis(ms)));
-        assert_eq!([at(0)[19], at(500)[19], at(1000)[19]], [1, 8, 16]);
-        assert_eq!([at(0)[18], at(500)[18]], [1, 1], "nothing older than it");
+        full(t0, MOVING, &trace(t0, noisy()));
+        let at = t0 + Duration::from_millis(1370);
+        let frame = between(at);
+        let span = Stretch::new(t0 - S * 600, S * 24);
+        let signal = Signal::regular(noisy(), t0 + S * 8, S);
+        let again = Trace::single(at, span, 24, signal, |v| {
+            v.iter().copied().max().unwrap_or(0)
+        });
+        assert_eq!(dots(&full(at, MOVING, &again)), dots(&frame));
     }
 
-    /// Where a sample crosses several columns, its spike travels across them.
-    /// Fading the old picture into the new would sink it on the left while
-    /// another rose on the right.
     #[test]
-    fn a_spike_travels_when_a_sample_spans_several_columns() {
+    fn frames_come_as_fast_as_the_graph_moves() {
         let t0 = Instant::now();
-        let motion = Motion::default().scrolling(TICK, TICK * 6, 24);
-        assert_eq!(motion.step, 4.0);
-        let spike = |at: usize| {
-            let mut d = vec![10u64; 24];
-            d[at..at + 4].fill(100);
-            d
-        };
-        full(t0, true, &spike(12), 100, motion);
-        full(t0 + TICK, true, &spike(8), 100, motion);
-        for ms in [0, 125, 250, 500, 750, 999] {
-            let h = heights(&between(t0 + TICK + Duration::from_millis(ms)));
-            assert_eq!(h.iter().max(), Some(&16), "full height at {ms} ms: {h:?}");
-            let high: Vec<usize> = (0..24).filter(|i| h[*i] > 8).collect();
-            assert!(high.len() <= 5, "one spike at {ms} ms: {h:?}");
-            assert_eq!(high.len(), high[high.len() - 1] - high[0] + 1);
+        full(t0, MOVING, &trace(t0, noisy()));
+        between(t0 + S / 60);
+        let busy = next_frame(t0 + S / 60).unwrap();
+        assert!(busy < Duration::from_millis(40), "{busy:?}");
+        full(t0, MOVING, &trace(t0, vec![5; 60]));
+        between(t0 + S / 60);
+        assert_eq!(next_frame(t0 + S / 60), Some(IDLE));
+        for pace in [Pace::Off, Pace::Held] {
+            full(t0, pace, &trace(t0, noisy()));
+            assert_eq!(next_frame(t0), None, "{pace:?}");
         }
     }
 
-    /// A slow source gives the same samples for several refreshes, and the
-    /// plot holds still for them.
+    /// With motion off, the newest reading is there in full at once.
     #[test]
-    fn a_sample_that_has_not_moved_is_not_pushed_along() {
-        let mut a = vec![0.1; 24];
-        a[10] = 1.0;
-        let mut b = a.clone();
-        b[0] = 0.5;
-        assert_eq!(travelled(&a, &b, 4.0), 0.0);
-        let mut c = vec![0.1; 24];
-        c[13] = 1.0;
-        assert_eq!(travelled(&a, &c, 3.4), 3.0, "to the whole slot");
-    }
-
-    #[test]
-    fn a_new_scale_is_reached_and_not_cut_to() {
+    fn a_still_graph_shows_its_latest_reading() {
         let t0 = Instant::now();
-        let data = [50u64; 24];
-        full(t0, true, &data, 100, Motion::default());
-        full(t0 + TICK, true, &data, 400, Motion::default());
-        let at = |ms| heights(&between(t0 + TICK + Duration::from_millis(ms)))[12];
-        assert_eq!([at(0), at(500), at(1000)], [8, 5, 2]);
-    }
-
-    /// A different selection or range is a different graph. Morphing one into
-    /// the other would draw readings that were in neither.
-    #[test]
-    fn a_change_without_a_new_sample_is_immediate() {
-        let t0 = Instant::now();
-        full(t0, true, &[10; 24], 100, Motion::default());
-        let buf = full(t0 + TICK / 10, false, &[90; 24], 100, Motion::default());
-        assert_eq!(buf, still(&[90; 24], 100));
-        assert_eq!(next_frame(t0 + TICK / 10), None);
-    }
-
-    /// A key press redraws everything halfway through; the motion goes on.
-    #[test]
-    fn a_redraw_in_between_does_not_restart_the_motion() {
-        let t0 = Instant::now();
-        full(t0, true, &[0; 24], 100, Motion::default());
-        full(t0 + TICK, true, &[100; 24], 100, Motion::default());
-        let half = t0 + TICK + TICK / 2;
-        let was = between(half);
-        assert_eq!(full(half, false, &[100; 24], 100, Motion::default()), was);
-    }
-
-    /// Rows trade places as their traffic changes. The graph goes with its
-    /// subject, and never fades from one program's traffic into another's.
-    #[test]
-    fn a_row_graph_follows_its_subject() {
-        let t0 = Instant::now();
-        let rows = |now, sampled, order: [(&str, u64); 2]| {
-            begin(now, true, sampled, TICK);
-            let mut buf = Buffer::empty(AREA);
-            for (y, (name, v)) in order.into_iter().enumerate() {
-                let row = Rect::new(0, y as u16 * 2, 12, 2);
-                render_dots(
-                    &mut buf,
-                    row,
-                    &[v; 24],
-                    100,
-                    Color::Blue,
-                    opts(Motion::keyed(name)),
-                );
-            }
-            end(&buf);
-            buf
-        };
-        rows(t0, true, [("a", 100), ("b", 0)]);
-        let swapped = rows(t0 + TICK, true, [("b", 0), ("a", 100)]);
-        assert_eq!(next_frame(t0 + TICK), None, "neither series changed");
-        assert_eq!(swapped[(5, 0)].symbol(), " ");
-        assert_eq!(swapped[(5, 3)].symbol(), "⣿");
+        let mut data = vec![10; 60];
+        data[51] = 1000;
+        let h = dots(&full(t0, Pace::Off, &trace(t0, data)));
+        assert_eq!(h[23], 16);
     }
 
     /// A cursor drawn over a graph stays whole, and a row's highlight stays
@@ -698,56 +403,58 @@ mod tests {
     #[test]
     fn what_is_drawn_over_a_graph_is_left_alone() {
         let t0 = Instant::now();
-        full(t0, true, &[0; 24], 100, Motion::default());
-        begin(t0 + TICK, true, true, TICK);
+        begin(t0, MOVING);
         let mut buf = Buffer::empty(AREA);
-        render_dots(
-            &mut buf,
-            AREA,
-            &[100; 24],
-            100,
-            Color::Blue,
-            GraphOpts::default(),
-        );
+        draw(&mut buf, &trace(t0, noisy()), GraphOpts::default());
         for y in 0..4 {
             buf[(6, y)].set_symbol("│");
             buf[(3, y)].bg = Color::Gray;
         }
-        end(&buf);
-        let late = between(t0 + TICK + Duration::from_millis(900));
+        end(&mut buf, t0);
+        let late = between(t0 + S * 2);
         for y in 0..4 {
             assert_eq!(late[(6, y)].symbol(), "│");
             assert_eq!(late[(3, y)].bg, Color::Gray);
         }
-        assert_eq!(late[(3, 2)].symbol(), "⣿");
+        assert_ne!(late, buf, "and the rest has moved");
     }
 
-    /// Two series in one plot, split where the colour changes.
+    /// Two colours in one plot, split where something happened, and a mark
+    /// there. All three move together.
     #[test]
-    fn a_clipped_plot_paints_only_its_columns() {
-        for on in [false, true] {
-            begin(Instant::now(), on, true, TICK);
+    fn a_turn_and_its_mark_move_with_the_plot() {
+        let t0 = Instant::now();
+        let turned = t0 - S * 10;
+        for pace in [Pace::Off, MOVING] {
+            begin(t0, pace);
             let mut buf = Buffer::empty(AREA);
-            for (clip, color) in [((2, 7), Color::Blue), ((7, 12), Color::Red)] {
-                let o = GraphOpts {
-                    clip: Some(clip),
-                    ..GraphOpts::default()
-                };
-                render_dots(&mut buf, AREA, &[50; 24], 100, color, o);
+            let trace = trace(t0, vec![50; 60]);
+            let opts = GraphOpts::default().turning(Some((turned, Color::Red)));
+            draw(&mut buf, &trace, opts);
+            over(&mut buf, t0, move |buf, now| {
+                let x = trace.column_at(turned, 12, now).unwrap();
+                buf[(x, 0)].set_symbol("│");
+            });
+            end(&mut buf, t0);
+            let split = |buf: &Buffer, at: u16| {
+                for x in 0..12 {
+                    let color = if x < at { Color::Blue } else { Color::Red };
+                    assert_eq!(buf[(x, 3)].fg, color, "column {x}, {pace:?}");
+                    assert_eq!(buf[(x, 0)].symbol() == "│", x == at);
+                }
+            };
+            split(&buf, 6);
+            if pace == MOVING {
+                split(&between(t0 + S * 4), 4);
             }
-            let row: Vec<Color> = (0..12).map(|x| buf[(x, 3)].fg).collect();
-            assert_eq!(row[..2], [Color::Reset; 2]);
-            assert_eq!(row[2..7], [Color::Blue; 5]);
-            assert_eq!(row[7..], [Color::Red; 5]);
         }
     }
 
     #[test]
     fn a_resized_terminal_needs_a_full_draw() {
         let t0 = Instant::now();
-        full(t0, true, &[0; 24], 100, Motion::default());
-        full(t0 + TICK, true, &[100; 24], 100, Motion::default());
+        full(t0, MOVING, &trace(t0, noisy()));
         let mut other = Buffer::empty(Rect::new(0, 0, 20, 4));
-        assert!(!repaint(&mut other, t0 + TICK));
+        assert!(!repaint(&mut other, t0));
     }
 }

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::collectors::geo::is_private_ip;
 use crate::collectors::traceroute::{TracerouteHop, TracerouteResult, TracerouteStatus};
+use crate::graph::Trace;
 use crate::theme::Theme;
 use crate::ui::text::{truncate_end, width};
 use crate::ui::widgets::{self, Panel};
@@ -859,10 +860,10 @@ fn render_hops(f: &mut Frame, app: &App, path: &Path, area: Rect) {
         f.render_widget(Paragraph::new(Line::from(spans)), rect);
         if hist_w > 0 {
             // The hops that are also probed all the time; a trace runs once.
-            let series = if h.ip.is_some() && h.ip == path.gateway {
-                &hs.gateway_rtt_history
+            let (series, times) = if h.ip.is_some() && h.ip == path.gateway {
+                (&hs.gateway_rtt_history, &hs.completed.gateway_history)
             } else if h.ip.as_deref() == Some(crate::collectors::health::INTERNET_TARGET) {
-                &hs.internet_rtt_history
+                (&hs.internet_rtt_history, &hs.completed.internet_history)
             } else {
                 continue;
             };
@@ -871,8 +872,15 @@ fn render_hops(f: &mut Frame, app: &App, path: &Path, area: Rect) {
                 width: hist_w as u16,
                 ..rect
             };
-            let samples: Vec<u64> = series.iter().flatten().map(|v| (v * 1e3) as u64).collect();
-            sparkline(f, t, plot, &h.ip, &samples);
+            let trace = Trace::single(
+                app.graph_now(),
+                app.graph_span(GRAPH_SPAN),
+                usize::from(plot.width) * 2,
+                app.probe_signal(series, times),
+                |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
+            );
+            let ramp = crate::graph::Ramp::flat(t.neutral());
+            crate::graph::show_area(f.buffer_mut(), plot, &trace, 0, &ramp, false);
         }
     }
 }
@@ -905,31 +913,6 @@ fn bar_cells(stretch: Option<(f64, f64)>, total: f64, w: usize) -> (usize, usize
     let cell = |v: f64| ((v / total * w as f64).round() as usize).min(w);
     let from = cell(a).min(w - 1);
     (from, cell(b).max(from + 1))
-}
-
-/// The newest samples, two to a column, against the right edge of `area`.
-/// Nothing is drawn where there are none yet.
-fn sparkline(f: &mut Frame, t: &Theme, area: Rect, host: &Option<String>, samples: &[u64]) {
-    let cols = (samples.len() / 2).min(usize::from(area.width));
-    let samples = &samples[samples.len() - cols * 2..];
-    let Some(max) = samples.iter().max().filter(|&&m| m > 0) else {
-        return;
-    };
-    let area = Rect {
-        x: area.right() - cols as u16,
-        width: cols as u16,
-        ..area
-    };
-    let ramp = crate::graph::Ramp::flat(t.neutral());
-    crate::graph::area_graph_moving(
-        f.buffer_mut(),
-        area,
-        samples,
-        crate::graph::settled(*max),
-        &ramp,
-        false,
-        crate::graph::Motion::keyed(host),
-    );
 }
 
 // ── the lists ───────────────────────────────────────────────
@@ -1263,39 +1246,43 @@ fn render_open_conns(f: &mut Frame, app: &App, area: Rect, ip: &str) {
         .filter(|c| crate::app::addr_parts(&c.key.remote_addr).0 == Some(ip))
         .map(|c| (c.first_seen, (!c.is_active).then_some(c.last_seen)))
         .collect();
-    let samples = open_at(&spans, now, GRAPH_SPAN, usize::from(area.width) * 2);
-    let watched = now.saturating_duration_since(app.session_started_at);
-    let known = (watched.as_secs_f64() / GRAPH_SPAN.as_secs_f64()).min(1.0);
-    let cols = (known * f64::from(area.width)).round() as usize;
-    let peak = samples.iter().copied().max().unwrap_or(0);
+    let span = app.graph_span(GRAPH_SPAN);
+    let trace = Trace::single(
+        now,
+        span,
+        usize::from(area.width) * 2,
+        open_at(&spans),
+        |v| v.iter().copied().max().unwrap_or(0),
+    );
+    let peak = trace.ceilings()[0];
 
     let caption = Line::from(vec![
-        Span::styled("open connections, last 5 min", muted),
+        Span::styled(
+            format!("open connections, {}", widgets::last(trace.window())),
+            muted,
+        ),
         Span::styled(format!("  peak {peak}"), muted),
     ]);
     f.render_widget(Paragraph::new(caption), Rect { height: 1, ..area });
     let plot = Rect {
-        x: area.right() - cols as u16,
         y: area.y + 1,
-        width: cols as u16,
-        // Taller says no more than this does.
-        height: (area.height - 2).min(8),
+        height: area.height - 2,
+        ..area
     };
     let ramp = crate::graph::Ramp::flat(t.neutral());
-    crate::graph::area_graph(
-        f.buffer_mut(),
-        plot,
-        &samples[samples.len() - cols * 2..],
-        peak,
-        &ramp,
-        false,
-    );
+    crate::graph::show_area(f.buffer_mut(), plot, &trace, 0, &ramp, false);
     let axis = Rect {
         y: plot.bottom(),
         height: 1,
         ..area
     };
-    f.render_widget(Paragraph::new("-5m").style(muted), axis);
+    let window = trace.window().as_secs();
+    let start = match (window / 60, window % 60) {
+        (0, s) => format!("-{s}s"),
+        (m, 0) => format!("-{m}m"),
+        (m, s) => format!("-{m}m{s:02}s"),
+    };
+    f.render_widget(Paragraph::new(start).style(muted), axis);
     f.render_widget(
         Paragraph::new("now")
             .style(muted)
@@ -1304,35 +1291,22 @@ fn render_open_conns(f: &mut Frame, app: &App, area: Rect, ip: &str) {
     );
 }
 
-/// How many of `spans` (opened, and closed if it has) were open at each of `n`
-/// moments ending at `now`.
-fn open_at(
-    spans: &[(Instant, Option<Instant>)],
-    now: Instant,
-    over: Duration,
-    n: usize,
-) -> Vec<u64> {
-    let mut change = vec![0i64; n + 1];
-    // The first moment at or after an instant.
-    let index = |at: Instant| {
-        let back = now.saturating_duration_since(at).as_secs_f64() / over.as_secs_f64();
-        ((1.0 - back) * n as f64).ceil().clamp(0.0, n as f64) as usize
-    };
-    for (opened, closed) in spans {
-        let from = index(*opened).min(n.saturating_sub(1));
-        let to = closed.map_or(n, index);
-        if to > from {
-            change[from] += 1;
-            change[to] -= 1;
-        }
+/// How many of `spans` (opened, and closed if it has) are open at any moment.
+fn open_at(spans: &[(Instant, Option<Instant>)]) -> crate::graph::Signal {
+    let mut changes: Vec<(Instant, i64)> = Vec::new();
+    for &(opened, closed) in spans {
+        changes.push((opened, 1));
+        changes.extend(closed.map(|at| (at, -1)));
     }
-    change[..n]
-        .iter()
-        .scan(0i64, |open, d| {
-            *open += d;
-            Some(*open as u64)
-        })
-        .collect()
+    // One that closes as another opens is both at once, not neither.
+    changes.sort_by_key(|&(at, d)| (at, -d));
+    let mut open = 0i64;
+    let counts = changes.into_iter().map(|(at, d)| {
+        open += d;
+        (at, Some(open.max(0) as u64))
+    });
+    let forever = Duration::from_secs(1 << 30);
+    crate::graph::Signal::timed(counts, Duration::from_millis(1), forever)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1701,18 +1675,17 @@ mod tests {
         let now = start + Duration::from_secs(400);
         let at = |s| start + Duration::from_secs(s);
         let spans = [
-            (at(0), None),            // before the window, still open
-            (at(200), Some(at(300))), // came and went
-            (at(10), Some(at(50))),   // gone before the window
-            (now, None),              // just opened
+            (at(0), None),            // open all along
+            (at(240), Some(at(290))), // came and went
+            (at(10), Some(at(40))),
         ];
-        let open = open_at(&spans, now, Duration::from_secs(400), 4);
-        // At 0, 100, 200 and 300 seconds; the newest counts as the last.
-        assert_eq!(open, [1, 1, 2, 2]);
-        assert_eq!(
-            open_at(&spans[2..3], now, Duration::from_secs(100), 4),
-            [0; 4]
-        );
+        let open = |spans: &[_], secs| {
+            let span = crate::graph::Stretch::new(start, Duration::from_secs(secs));
+            Trace::single(now, span, 8, open_at(spans), |_| 9).values(0)
+        };
+        // The most at once in each fifty seconds.
+        assert_eq!(open(&spans, 400), [2, 1, 1, 1, 2, 2, 1, 1]);
+        assert_eq!(open(&spans[2..3], 100), [0; 8]);
     }
 
     /// A click lands on the row under it, in either list.

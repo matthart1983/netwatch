@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
 use crate::app::{App, StatsRange, Tab};
+use crate::collectors::pulse::Way;
 use crate::collectors::range_stats::{self, Shares, Window};
+use crate::graph::{Signal, Trace};
 use crate::theme::Theme;
-use crate::ui::dashboard::{active_ifaces, aggregate_rx, aggregate_tx, split_scale};
+use crate::ui::dashboard::{active_ifaces, mirror_ceilings};
 use crate::ui::text::{truncate_end, width};
 use crate::ui::widgets::{self, Panel};
 use ratatui::{prelude::*, widgets::Paragraph};
@@ -439,7 +441,7 @@ fn render_rtt(f: &mut Frame, app: &App, area: Rect) {
         _ => 2,
     };
     let plot_h = inner.height.saturating_sub(notes + 1);
-    let col = (inner.width / shown as u16).min(8);
+    let col = inner.width / shown as u16;
     if plot_h > 0 && col > 0 {
         let peak = counts.iter().copied().max().unwrap_or(1);
         let buf = f.buffer_mut();
@@ -547,13 +549,15 @@ fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: R
     let interfaces = app.traffic.interfaces();
     let actives = active_ifaces(&interfaces, &app.interface_info);
     // Every tick is kept for a few minutes, and each bucket for the rest.
-    let ticks = aggregate_rx(&actives);
     let kept = tick * crate::app::tick_history_len(app.user_config.refresh_rate_ms) as u32;
-    let (rx, tx, each) = if span <= kept {
-        (ticks, aggregate_tx(&actives), tick.as_secs())
+    let [rx, tx] = if span < kept {
+        [Way::Rx, Way::Tx].map(|way| app.traffic_signal(&actives, way))
     } else {
-        app.range_stats.rates(span, now)
+        let (rx, tx, each) = app.range_stats.rates(span, now);
+        let end = app.range_stats.rates_end(span, now);
+        [rx, tx].map(|v| Signal::regular(v, end, Duration::from_secs(each)))
     };
+    let window = app.graph_span(span);
 
     let head = |arrow: &str, name: &str, rate: f64, color: Color| {
         vec![
@@ -585,48 +589,26 @@ fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: R
         return;
     }
 
-    // Only the part of the range that has been watched is drawn: a line
-    // before that would claim there was no traffic.
-    let watched = w.covered.min(span).as_secs_f64() / span.as_secs_f64();
     let gutter = 9;
-    let full = Rect {
+    let plot = Rect {
         x: inner.x + gutter,
         width: inner.width - gutter - 1,
         height: inner.height - 1,
         ..inner
     };
-    let cols = ((f64::from(full.width) * watched).round() as u16).clamp(1, full.width);
-    let plot = Rect {
-        x: full.right() - cols,
-        width: cols,
-        ..full
-    };
-    let slots = usize::from(cols) * crate::graph::samples_per_column(app.graph_style);
-    let secs = ((span.as_secs_f64() * f64::from(cols) / f64::from(full.width)) as u64).max(1);
-    let fit = |v: &[u64]| crate::graph::resample_to_window(v, each, secs, slots);
-    let (rx, tx) = (fit(&rx), fit(&tx));
-    let peak = |v: &[u64]| v.iter().copied().max().unwrap_or(0).max(1);
-    let (mut rx_max, mut tx_max) = (peak(&rx), peak(&tx));
-    if !split_scale(rx_max, tx_max) {
-        rx_max = rx_max.max(tx_max);
-        tx_max = rx_max;
-    }
-    let rx_h = crate::graph::render_mirrored_scaled(
+    let slots = usize::from(plot.width) * crate::graph::samples_per_column(app.graph_style);
+    let trace = Trace::new(now, window, slots, vec![rx, tx], |v| {
+        mirror_ceilings(v).into_iter().map(|m| m.max(1)).collect()
+    });
+    let ceilings = trace.ceilings();
+    let (rx_max, tx_max) = (ceilings[0], ceilings[1]);
+    let rx_h = crate::graph::show_mirrored(
         f.buffer_mut(),
         plot,
-        &rx,
-        &tx,
-        rx_max,
-        tx_max,
+        &trace,
         app.graph_style,
-        t.rx_rate,
-        t.tx_rate,
-        app.graph_opts()
-            .moving(crate::graph::Motion::default().scrolling(
-                Duration::from_secs(each),
-                Duration::from_secs(secs),
-                slots,
-            )),
+        (t.rx_rate, t.tx_rate),
+        app.graph_opts(),
     );
     let label = |f: &mut Frame, y: u16, text: String| {
         f.render_widget(
@@ -645,11 +627,11 @@ fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: R
         f,
         t,
         Rect {
-            y: full.bottom(),
+            y: plot.bottom(),
             height: 1,
-            ..full
+            ..plot
         },
-        span,
+        trace.window(),
     );
 }
 

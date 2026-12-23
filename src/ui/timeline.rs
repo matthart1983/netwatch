@@ -6,13 +6,13 @@ use crate::ui::text::truncate_end as truncate;
 use crate::ui::{timeline_tracks, widgets};
 use ratatui::{prelude::*, widgets::Paragraph};
 
-fn layout_chunks(area: Rect) -> std::rc::Rc<[Rect]> {
+fn layout_chunks(area: Rect, events: usize) -> std::rc::Rc<[Rect]> {
     Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // header
             Constraint::Length(1), // filter chips
-            Constraint::Length(timeline_tracks::panel_height(area.height)),
+            Constraint::Length(timeline_tracks::panel_height(area.height, events)),
             Constraint::Min(6),    // events log
             Constraint::Length(3), // footer
         ])
@@ -25,9 +25,9 @@ const AT_WIDTH: u16 = 46;
 const AT_FROM: u16 = 116;
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let chunks = layout_chunks(area);
     let now = app.graph_now();
     let events = build_events(app);
+    let chunks = layout_chunks(area, filtered(app, &events).len());
     let tracks = timeline_tracks::tracks(app, now);
     let cursor = app.ui.scroll.timeline_cursor.map(|c| c.at);
 
@@ -140,9 +140,9 @@ pub fn move_cursor(app: &mut App, forward: bool) {
 
 /// Put the cursor on the event drawn at terminal row `row`, if there is one.
 pub fn click(app: &mut App, area: Rect, row: u16) {
-    let list = layout_chunks(area)[3];
     let events = build_events(app);
     let shown = filtered(app, &events);
+    let list = layout_chunks(area, shown.len())[3];
     // The border and the column header.
     let Some(line) = row.checked_sub(list.y + 2) else {
         return;
@@ -844,10 +844,11 @@ mod tests {
     fn the_range_key_changes_the_axis() {
         let mut app =
             crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.session_started_at -= Duration::from_secs(4000);
         app.ui.timeline_window = TimelineWindow::Min5;
-        assert!(screen(&app).contains("last 5m"));
+        assert!(screen(&app).contains("last 5 min"));
         app.ui.timeline_window = TimelineWindow::Hour1;
-        assert!(screen(&app).contains("last 1h · metrics kept 10m"));
+        assert!(screen(&app).contains("last 60 min"));
     }
 
     /// `←` opens the comparison, `→` past now and `esc` close it.

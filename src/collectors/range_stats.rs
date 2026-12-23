@@ -334,6 +334,17 @@ impl RangeStats {
         }
     }
 
+    /// When the last bucket [`RangeStats::rates`] returns was full.
+    pub fn rates_end(&self, over: Duration, now: Instant) -> Instant {
+        let tier = if over <= self.fine.len * (FINE_KEPT as u32 - 1) {
+            &self.fine
+        } else {
+            &self.coarse
+        };
+        let end = tier.index(now.saturating_duration_since(self.start));
+        self.start + tier.len * end as u32
+    }
+
     /// Received and sent bytes a second, a sample a bucket, over the last
     /// `over`, and how many seconds a sample stands for.
     pub fn rates(&self, over: Duration, now: Instant) -> (Vec<u64>, Vec<u64>, u64) {
