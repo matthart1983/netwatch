@@ -323,7 +323,7 @@ fn dwell(count: u64) -> String {
     }
 }
 
-/// How long since a process last sent anything, and whether that is recent
+/// How long since a process or destination was last seen, and whether that is recent
 /// enough to call it live.
 ///
 /// Profiles are a learned baseline and persist across restarts, so the tab
@@ -331,8 +331,8 @@ fn dwell(count: u64) -> String {
 /// something that ran once last week looked exactly like the row for the
 /// browser sending right now — same name, same destinations, same totals,
 /// and an empty Active column on both.
-fn last_seen_age(profile: &EgressProfile, now: SystemTime) -> (String, bool) {
-    let Ok(age) = now.duration_since(profile.last_seen) else {
+fn last_seen_age(last_seen: SystemTime, now: SystemTime) -> (String, bool) {
+    let Ok(age) = now.duration_since(last_seen) else {
         // Clock went backwards; "now" is the honest answer, not a negative age.
         return ("now".into(), true);
     };
@@ -469,7 +469,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 
     let mut extra = vec![
         Span::raw("  "),
-        Span::styled("egress", Style::default().fg(t.brand).bold()),
+        Span::styled("egress", Style::default().fg(t.title()).bold()),
         Span::raw(format!("  {procs} processes · {dests} destinations")),
     ];
     // Note: on a narrow terminal the tab bar consumes this row entirely, so
@@ -625,7 +625,7 @@ fn summary_line(app: &App, rows: &[EgressRow<'_>]) -> Line<'static> {
     } = tally(rows);
 
     let mut spans = vec![
-        Span::styled(" egress ", Style::default().fg(t.brand).bold()),
+        Span::styled(" egress ", Style::default().fg(t.title()).bold()),
         Span::styled(
             format!("· {procs} processes · {dests} destinations"),
             Style::default().fg(t.text_muted),
@@ -733,6 +733,7 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
         .min(rows.len().saturating_sub(1));
     let start = (selected + 1).saturating_sub(body.max(1));
     let spark_w = 7usize;
+    let now = SystemTime::now();
 
     let mut lines: Vec<Row> = Vec::new();
     for (i, row) in rows.iter().enumerate().skip(start).take(body) {
@@ -750,12 +751,12 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
             } => {
                 let chevron = if *collapsed { "▶" } else { "▼" };
                 let (vcol, vtext) = verdict_style(t, worst, true);
-                let (age, live) = last_seen_age(profile, SystemTime::now());
+                let (age, live) = last_seen_age(profile.last_seen, now);
                 // A process nobody has heard from is still worth listing —
                 // its baseline is what drift is measured against — but it is
                 // not what someone scanning this page is looking for.
                 let name_style = Style::default()
-                    .fg(if live { t.brand } else { t.text_muted })
+                    .fg(if live { t.text_primary } else { t.text_muted })
                     .bg(bg)
                     .add_modifier(if live {
                         Modifier::BOLD
@@ -775,7 +776,7 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
                         .style(Style::default().fg(t.text_secondary).bg(bg)),
                     Cell::from(age).style(
                         Style::default()
-                            .fg(if live { t.status_good } else { t.text_muted })
+                            .fg(if live { t.neutral() } else { t.text_muted })
                             .bg(bg),
                     ),
                     Cell::from(vtext).style(Style::default().fg(vcol).bg(bg)),
@@ -792,6 +793,7 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
                 // a name rather than the address itself.
                 let endpoint = format!("    {}:{}", label, dest.port);
                 let (vcol, vtext) = verdict_style(t, verdict, false);
+                let (age, live) = last_seen_age(dest.last_seen, now);
                 Row::new(vec![
                     Cell::from(endpoint).style(Style::default().fg(t.text_primary).bg(bg)),
                     Cell::from(if dest.last_ip == *label {
@@ -807,8 +809,11 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
                         spark_w,
                     ))
                     .style(Style::default().fg(t.text_secondary).bg(bg)),
-                    Cell::from(dwell(dest.count))
-                        .style(Style::default().fg(t.text_secondary).bg(bg)),
+                    Cell::from(age).style(
+                        Style::default()
+                            .fg(if live { t.neutral() } else { t.text_muted })
+                            .bg(bg),
+                    ),
                     Cell::from(vtext).style(Style::default().fg(vcol).bg(bg)),
                 ])
             }
@@ -821,10 +826,10 @@ fn render_tree(f: &mut Frame, app: &App, area: Rect) {
         "out",
         "in",
         "activity",
-        "active",
+        "seen",
         "policy",
     ])
-    .style(Style::default().fg(t.key_hint).bold());
+    .style(Style::default().fg(t.text_muted));
 
     let shown = lines.len();
     let right = format!(
@@ -1246,22 +1251,22 @@ mod tests {
         // like the browser sending right now.
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         assert_eq!(
-            last_seen_age(&profile_last_seen(0), now),
+            last_seen_age(profile_last_seen(0).last_seen, now),
             ("now".into(), true)
         );
         assert_eq!(
-            last_seen_age(&profile_last_seen(30), now),
+            last_seen_age(profile_last_seen(30).last_seen, now),
             ("30s".into(), true)
         );
         assert_eq!(
-            last_seen_age(&profile_last_seen(LIVE_WITHIN_SECS), now),
+            last_seen_age(profile_last_seen(LIVE_WITHIN_SECS).last_seen, now),
             ("2m".into(), true),
             "a process between bursts is still live"
         );
-        let (label, live) = last_seen_age(&profile_last_seen(3600), now);
+        let (label, live) = last_seen_age(profile_last_seen(3600).last_seen, now);
         assert_eq!(label, "1h");
         assert!(!live, "an hour of silence is not live");
-        let (label, live) = last_seen_age(&profile_last_seen(86_400 * 3), now);
+        let (label, live) = last_seen_age(profile_last_seen(86_400 * 3).last_seen, now);
         assert_eq!(label, "3d");
         assert!(!live);
     }
@@ -1274,7 +1279,7 @@ mod tests {
             dests: Default::default(),
             last_seen: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
         };
-        assert_eq!(last_seen_age(&future, now), ("now".into(), true));
+        assert_eq!(last_seen_age(future.last_seen, now), ("now".into(), true));
     }
 
     /// A drift row must be counted by the summary.
@@ -1442,5 +1447,15 @@ mod tests {
     fn truncate_marks_elision() {
         assert_eq!(truncate("short", 9), "short");
         assert_eq!(truncate("Microsoft Corporation", 9), "Microsof…");
+    }
+
+    /// Process rows said "last seen" and destination rows said "seconds
+    /// connected" in one column, so `now` sat above `11.2d` for one program.
+    #[test]
+    fn a_destination_and_its_process_age_the_same_way() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let seen = now - std::time::Duration::from_secs(300);
+        assert_eq!(last_seen_age(seen, now), ("5m".into(), false));
+        assert_eq!(last_seen_age(now, now), ("now".into(), true));
     }
 }

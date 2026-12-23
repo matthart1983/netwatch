@@ -393,11 +393,11 @@ fn render_activity_strip(f: &mut Frame, app: &App, events: &[Event], area: Rect)
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " activity  session ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(Span::styled(
-                " density per second  cyan = now ",
+                " events per second ",
                 Style::default().fg(t.text_muted),
             ))
             .alignment(Alignment::Right),
@@ -496,7 +496,7 @@ fn render_activity_strip(f: &mut Frame, app: &App, events: &[Event], area: Rect)
         &green_data,
         global_max,
         app.graph_style,
-        t.status_good,
+        t.neutral(),
         app.graph_opts().without_baseline(),
     );
     crate::graph::render_bucketed_with_max(
@@ -518,7 +518,7 @@ fn render_activity_strip(f: &mut Frame, app: &App, events: &[Event], area: Rect)
         app.graph_opts().without_baseline(),
     );
 
-    // "cyan = now": tint the newest column rather than drawing over it.
+    // Mark now: tint the newest column rather than drawing over it.
     //
     // This used to paint a `│` in that column. Two things were wrong with
     // that: the column holds the most recent sample, so the cursor destroyed
@@ -573,14 +573,11 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " events ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(t.brand).bold(),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(title_right, Style::default().fg(t.text_muted)))
+                .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -652,7 +649,7 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
                 } else {
                     String::new()
                 },
-                Style::default().fg(t.brand),
+                Style::default().fg(t.text_muted),
             ),
             Span::raw("  "),
             Span::styled(truncate(&ev.detail, 50), Style::default().fg(t.text_muted)),

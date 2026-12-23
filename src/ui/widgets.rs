@@ -71,8 +71,8 @@ impl Panel {
         }
     }
 
-    /// The digit that opens the tab this panel summarises, drawn as an
-    /// inverse chip before the title.
+    /// The digit that opens the tab this panel summarises, drawn in
+    /// the key colour before the title.
     ///
     /// A badge is a promise that pressing that key does something. It used to
     /// be a per-screen ordinal — `1`, `2`, `3` in reading order — which read
@@ -131,9 +131,9 @@ impl Panel {
         let badge = self
             .badge
             .as_ref()
-            .map(|n| crate::ui::text::width(n) + 3)
+            .map(|n| crate::ui::text::width(n) + 1)
             .unwrap_or(0);
-        // A leading space, the badge chip, then the title, then a space.
+        // A leading space, the badge and its gap, then the title, then a space.
         if text == 0 && badge == 0 {
             0
         } else {
@@ -187,12 +187,12 @@ impl Panel {
             let mut spans = vec![Span::raw(" ")];
             if let Some(n) = &self.badge {
                 spans.push(Span::styled(
-                    format!(" {n} "),
-                    Style::default().fg(t.text_inverse).bg(t.brand).bold(),
+                    n.clone(),
+                    Style::default().fg(t.key_hint).bold(),
                 ));
                 spans.push(Span::raw(" "));
             }
-            let default = Style::default().fg(t.brand).bold();
+            let default = Style::default().fg(t.title()).bold();
             for span in self.title {
                 let style = if span.style == Style::default() {
                     default
@@ -1964,7 +1964,7 @@ mod tests {
     }
 
     /// A badge is a promise that the digit key does something. It is drawn
-    /// inverse so it reads as a key rather than as part of the title.
+    /// in the key colour so it reads as a key rather than as part of the title.
     #[test]
     fn a_badged_panel_draws_its_number_before_the_title() {
         use ratatui::backend::TestBackend;
@@ -1989,10 +1989,10 @@ mod tests {
             top.concat()
         );
 
-        // Inverse, so it is legible as a chip rather than reading as text.
         let cell = &buf[(badge_at as u16, 0)];
-        assert_eq!(cell.bg, t.brand, "the badge sits on the accent");
-        assert_ne!(cell.fg, t.brand, "and its digit is not the same colour");
+        assert_eq!(cell.fg, t.key_hint, "the badge is a key");
+        let title = &buf[(title_at as u16, 0)];
+        assert_ne!(title.fg, t.key_hint, "and the title is not");
     }
 
     /// The chrome is one decision, and this is where it is written down.
@@ -2044,9 +2044,9 @@ mod tests {
         let meta_x = col_of(&top_cols, "meta");
         assert!(title_x < meta_x, "title left, meta right");
 
-        // The title reads in the accent, the metadata stays dim: a heading
-        // and its context must not look like the same thing.
-        assert_eq!(buf[(title_x, 0)].fg, theme.brand);
+        // The title reads as text, the metadata stays dim: a heading and its
+        // context must not look like the same thing.
+        assert_eq!(buf[(title_x, 0)].fg, theme.title());
         assert_eq!(buf[(meta_x, 0)].fg, theme.text_muted);
     }
 

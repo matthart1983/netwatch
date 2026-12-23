@@ -585,7 +585,8 @@ pub fn footer_hints(view: &View) -> Vec<crate::ui::widgets::Hint> {
         .map(|i| has_applicable_step(i, view.capability, view.is_demo()))
         .unwrap_or(false)
     {
-        hints.push(hint("↵", "apply fix"));
+        // Only the demo reaches this, and it simulates the step.
+        hints.push(hint("↵", "simulate fix"));
     }
     if let Some(issue) = view.current() {
         if view.running_tests.is_empty()
@@ -688,7 +689,7 @@ pub fn render_body(f: &mut Frame, view: &View, area: Rect) {
 
 // ─────────────────────────────────────────────────── verdict
 
-fn severity_color(sev: Severity, t: &Theme) -> Color {
+pub(crate) fn severity_color(sev: Severity, t: &Theme) -> Color {
     match sev {
         Severity::Critical | Severity::High => t.status_error,
         Severity::Medium => t.status_warn,
@@ -697,10 +698,41 @@ fn severity_color(sev: Severity, t: &Theme) -> Color {
 }
 
 fn render_verdict(f: &mut Frame, view: &View, area: Rect) {
-    let spans = verdict_spans(view.engine, view.baselines, view.theme);
-    let mut lines = vec![Line::from(spans)];
-    lines.extend(cleartext_insights_line(view));
-    f.render_widget(Paragraph::new(lines), inset(area));
+    let area = inset(area);
+    let mut spans = verdict_spans(view.engine, view.baselines, view.theme);
+    let cleartext = cleartext_insights_line(view);
+    let note = view.engine.verdict(view.baselines).clear_note();
+    let second = match (note, &cleartext) {
+        (Some(note), None) => note_on_its_own_row(&mut spans, note, area.width),
+        _ => None,
+    };
+    let lines: Vec<Line> = std::iter::once(Line::from(spans))
+        .chain(second)
+        .chain(cleartext)
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Move `note` off a verdict row too short for it and onto the row below.
+///
+/// It says what was not judged, and it comes last, so it was the clause a
+/// 150-column terminal cut mid-word.
+fn note_on_its_own_row(
+    spans: &mut Vec<Span<'static>>,
+    note: &str,
+    width: u16,
+) -> Option<Line<'static>> {
+    let taken: usize = spans
+        .iter()
+        .map(|s| crate::ui::text::width(&s.content))
+        .sum();
+    if taken <= usize::from(width) {
+        return None;
+    }
+    let clause = format!(" · {note}");
+    let at = spans.iter().position(|s| s.content == clause)?;
+    let style = spans.remove(at).style;
+    Some(Line::from(Span::styled(format!("  {note}"), style)))
 }
 
 /// The verdict row: a glyph, then the words, then how many issues it leaves
@@ -2078,6 +2110,21 @@ mod tests {
         });
         assert!(s.contains("1 switch this session's resolver"), "{s}");
         assert!(!s.contains("hidden:"), "{s}");
+    }
+
+    /// The clause that says what was not judged is whole at every width: on
+    /// the verdict row when it fits, on the row below when it does not.
+    #[test]
+    fn a_note_that_does_not_fit_takes_the_next_row() {
+        let row = || vec![Span::raw("● no issues found"), Span::raw(" · not judged")];
+        let mut wide = row();
+        assert!(note_on_its_own_row(&mut wide, "not judged", 30).is_none());
+        assert_eq!(wide.len(), 2);
+
+        let mut narrow = row();
+        let below = note_on_its_own_row(&mut narrow, "not judged", 29).expect("moved");
+        assert_eq!(below.to_string(), "  not judged");
+        assert_eq!(narrow.len(), 1);
     }
 
     /// Live, `↵` writes nothing, so neither the footer nor the step offers a

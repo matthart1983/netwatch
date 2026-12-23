@@ -163,7 +163,7 @@ fn render_topology_graph(f: &mut Frame, app: &App, area: Rect) {
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " topology ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(legend);
     let inner = block.inner(area);
@@ -218,7 +218,7 @@ fn render_topology_graph(f: &mut Frame, app: &App, area: Rect) {
     let self_block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " self ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         // Emphasis is the accent border, not a second border weight — one
         // box in double lines next to nine in rounded ones reads as a
@@ -255,7 +255,7 @@ fn render_topology_graph(f: &mut Frame, app: &App, area: Rect) {
     let router_block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " router ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .border_type(BorderType::Rounded);
     let router_rect = Rect::new(router_x, router_y, router_w, router_h);
@@ -314,7 +314,7 @@ fn render_topology_graph(f: &mut Frame, app: &App, area: Rect) {
     let isp_block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " isp gateway ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .border_type(BorderType::Rounded);
     let isp_rect = Rect::new(isp_x, isp_y, isp_w, isp_h);
@@ -544,7 +544,7 @@ fn render_side_column(
             Some(r) if r < 50.0 => t.status_good,
             Some(r) if r < 200.0 => t.status_warn,
             Some(_) => t.status_error,
-            None if remote.has_established => t.status_good,
+            None if remote.has_established => t.neutral(),
             None => t.text_muted,
         };
 
@@ -641,7 +641,7 @@ fn render_connection_uptime(f: &mut Frame, app: &App, rect: Rect, inner: Rect) {
         let block = widgets::panel_block(t)
             .title(Line::from(Span::styled(
                 " connection ",
-                Style::default().fg(t.brand).bold(),
+                Style::default().fg(t.title()).bold(),
             )))
             .border_type(BorderType::Rounded);
         let body = block.inner(rect);
@@ -753,7 +753,7 @@ fn render_hop_detail(f: &mut Frame, app: &App, area: Rect, graph_hidden: bool) {
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             title_left,
-            Style::default().fg(t.status_warn).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(Span::styled(

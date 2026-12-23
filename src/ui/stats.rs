@@ -278,7 +278,7 @@ fn render_kpi_tile(
     let t = &app.theme;
     let block = widgets::panel_block(t).title(Line::from(Span::styled(
         format!(" {} ", label),
-        Style::default().fg(t.brand).bold(),
+        Style::default().fg(t.title()).bold(),
     )));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -364,7 +364,7 @@ fn render_breakdown_panel(
     let t = &app.theme;
     let block = widgets::panel_block(t).title(Line::from(Span::styled(
         format!(" {} ", title),
-        Style::default().fg(t.brand).bold(),
+        Style::default().fg(t.title()).bold(),
     )));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -469,7 +469,7 @@ fn render_protocol_breakdown(f: &mut Frame, app: &App, packets: &[CapturedPacket
     let mut items: Vec<BreakdownItem> = ranked
         .iter()
         .take(5)
-        .map(|&(label, bytes)| item(label.to_string(), bytes, protocol_palette(label, t)))
+        .map(|&(label, bytes)| item(label.to_string(), bytes, t.neutral()))
         .collect();
     let rest: u64 = ranked.iter().skip(5).map(|r| r.1).sum();
     if rest > 0 {
@@ -496,18 +496,6 @@ fn protocol_label(p: &str) -> &str {
     }
 }
 
-fn protocol_palette(label: &str, t: &crate::theme::Theme) -> Color {
-    match label {
-        "TCP" => t.status_info,
-        "UDP" => t.proto_udp(),
-        "DNS" => t.status_good,
-        "ICMP" => t.status_warn,
-        "ARP" => t.brand,
-        "HTTPS" | "TLS" | "QUIC" | "HTTP" => t.rx_rate,
-        _ => t.text_secondary,
-    }
-}
-
 fn render_processes_breakdown(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     // process_bandwidth.ranked() is sorted by RX+TX combined for the
@@ -527,17 +515,15 @@ fn render_processes_breakdown(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let palette = process_palette(t);
     let mut items: Vec<BreakdownItem> = by_rx
         .iter()
         .take(5)
-        .enumerate()
-        .map(|(i, p)| BreakdownItem {
+        .map(|p| BreakdownItem {
             label: p.process_name.clone(),
             magnitude: p.rx_bytes as f64,
             value: bytes_to_unit_value(p.rx_bytes),
             unit: bytes_to_unit_str(p.rx_bytes),
-            color: palette[i % palette.len()],
+            color: t.neutral(),
         })
         .collect();
 
@@ -580,12 +566,10 @@ fn render_remotes_breakdown(f: &mut Frame, app: &App, packets: &[CapturedPacket]
     let mut sorted: Vec<(String, u64)> = totals.into_iter().collect();
     sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
 
-    let palette = remote_palette(t);
     let mut items: Vec<BreakdownItem> = sorted
         .iter()
         .take(5)
-        .enumerate()
-        .map(|(i, (label, bytes))| {
+        .map(|(label, bytes)| {
             let display = app
                 .packet_collector
                 .dns_cache
@@ -596,7 +580,7 @@ fn render_remotes_breakdown(f: &mut Frame, app: &App, packets: &[CapturedPacket]
                 magnitude: *bytes as f64,
                 value: bytes_to_unit_value(*bytes),
                 unit: bytes_to_unit_str(*bytes),
-                color: palette[i % palette.len()],
+                color: t.neutral(),
             }
         })
         .collect();
@@ -627,26 +611,6 @@ fn local_ip_set(app: &App) -> std::collections::HashSet<String> {
     }
     set.insert("127.0.0.1".to_string());
     set
-}
-
-fn process_palette(t: &crate::theme::Theme) -> Vec<Color> {
-    vec![
-        t.status_good,
-        t.rx_rate,
-        t.status_info,
-        t.brand,
-        t.text_muted,
-    ]
-}
-
-fn remote_palette(t: &crate::theme::Theme) -> Vec<Color> {
-    vec![
-        t.status_good,
-        t.rx_rate,
-        t.status_info,
-        t.brand,
-        t.proto_udp(),
-    ]
 }
 
 fn bytes_to_unit_value(bytes: u64) -> f64 {
@@ -728,7 +692,7 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " throughput  session ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(Span::styled(

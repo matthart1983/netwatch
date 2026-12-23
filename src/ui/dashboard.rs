@@ -470,12 +470,17 @@ fn render_kpi_tile(
     // A tile only takes a coloured border when it is actually saying
     // something. Bordering every tile green makes the amber one no louder.
     let alarmed = reading.severity == t.status_warn || reading.severity == t.status_error;
+    let (title, trend) = if alarmed {
+        (reading.severity, reading.severity)
+    } else {
+        (t.title(), t.neutral())
+    };
     // The title rides in the border, like every other box in the tool. It used
     // to sit on the first content row, which spent a row on a heading and made
     // the hero tiles the one panel shape that did not match the rest.
     let inner = widgets::Panel::styled(vec![Span::styled(
         label.to_string(),
-        Style::default().fg(reading.severity).bold(),
+        Style::default().fg(title).bold(),
     )])
     .border(if alarmed { reading.severity } else { t.border })
     .fit(area.width)
@@ -529,7 +534,7 @@ fn render_kpi_tile(
                 &data,
                 max,
                 app.graph_style,
-                reading.severity,
+                trend,
                 app.graph_opts(),
             );
         }
@@ -767,7 +772,7 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled("t", Style::default().fg(t.key_hint).bold()),
         Span::styled(
-            format!(" scale {}", if log { "linear" } else { "log" }),
+            format!(" scale: {}", if log { "log" } else { "linear" }),
             Style::default().fg(t.text_muted),
         ),
     ];
@@ -775,7 +780,7 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
     // The interface's own tab is where this graph's detail lives — driver,
     // queues, qdisc, per-direction counters — so `3` is what the badge means.
     let inner = widgets::Panel::styled(vec![
-        Span::styled("throughput", Style::default().fg(t.brand).bold()),
+        Span::styled("throughput", Style::default().fg(t.title()).bold()),
         Span::styled(
             format!(" {primary_name}"),
             Style::default().fg(t.text_muted),
@@ -1507,7 +1512,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 window_ms,
                 slots,
             ),
-            t.status_warn,
+            track_color(app, "dns."),
         ),
         (
             "gateway rtt",
@@ -1519,7 +1524,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 window_ms,
                 slots,
             ),
-            t.status_warn,
+            track_color(app, "gateway."),
         ),
     ];
 
@@ -1823,6 +1828,20 @@ fn render_interfaces(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// An rtt track is plain until a Diagnose rule for that metric is open. Both
+/// were amber all the time, which read as two warnings on a healthy screen.
+fn track_color(app: &App, rules: &str) -> Color {
+    let t = &app.theme;
+    app.diagnose
+        .engine
+        .issues()
+        .iter()
+        .filter(|i| i.state.is_open() && i.rule.starts_with(rules))
+        .map(|i| i.severity)
+        .max()
+        .map_or(t.neutral(), |s| crate::ui::diagnose::severity_color(s, t))
+}
+
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = vec![
         // `↵ drill` lived here for a release with nothing bound behind it.
@@ -1831,11 +1850,9 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         widgets::hint("9", "diagnose"),
         widgets::hint(
             "t",
-            if app.ui.dashboard_log_scale {
-                "scale linear"
-            } else {
-                "scale log"
-            },
+            // The panel says which scale is on. Naming the other one here
+            // read as the current state.
+            "scale",
         ),
         widgets::hint("p", "pause"),
         widgets::hint(",", "settings"),

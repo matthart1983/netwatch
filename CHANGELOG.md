@@ -2,6 +2,26 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Green, amber and red now mean health and nothing else, in all eight themes.** Received
+  traffic was drawn in the green that means healthy, and keys and the active tab in the amber
+  that means warning. Received is now blue and sent violet; keys and the active tab take the
+  accent. Protocol names, share bars and packet dumps no longer borrow the status colours, and
+  the dashboard's DNS and gateway tracks turn amber or red only while an issue is open on them.
+- Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
+  accent marks what can be pressed.
+
+### Fixed
+- Egress: the last-activity column showed "last seen" for a process and "seconds connected" for
+  its destinations. It is now `seen` and means last seen on both.
+- Dashboard: the throughput panel names the scale in use instead of the one `t` switches to.
+- Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
+  on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says
+  `simulate fix`.
+- Processes: "1 sockets" is now "1 socket".
+
 ## [1.0.2] - 2026-12-06
 
 1.0.1 was tagged but never published: the release stopped at its SBOM check, because

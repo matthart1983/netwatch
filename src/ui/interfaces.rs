@@ -225,14 +225,11 @@ fn render_interfaces_table(f: &mut Frame, app: &App, interfaces: &[InterfaceTraf
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " interfaces ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(t.brand).bold(),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(title_right, Style::default().fg(t.text_muted)))
+                .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -342,7 +339,7 @@ fn render_interface_row(
                 " {:<11}",
                 role_for(&iface.name, info.and_then(|inf| inf.is_wireless))
             ),
-            Style::default().fg(if active { t.brand } else { t.text_muted }),
+            Style::default().fg(if active { t.neutral() } else { t.text_muted }),
         ),
         Span::styled(
             format!(" {:>10}", widgets::format_bytes_rate(iface.rx_rate)),
@@ -431,14 +428,11 @@ fn render_detail_panel(f: &mut Frame, app: &App, interfaces: &[InterfaceTraffic]
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             title_left,
-            Style::default().fg(t.status_warn).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(t.brand).bold(),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(title_right, Style::default().fg(t.text_muted)))
+                .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
     f.render_widget(block, area);

@@ -136,14 +136,15 @@ is one too many to learn.
 
 - Rounded corners, one-cell border, dim border colour throughout.
 - **Badge**: a panel that summarises another tab carries **that tab's key** in
-  an inverse chip at the start of the title — so the dashboard's connections
+  the key colour at the start of the title — so the dashboard's connections
   box wears `2`, its health box `9`, its timeline box `7`. The number is a
   promise about what pressing it does, and it is read from the tab bar's own
   labels so a renumbered tab renumbers every badge pointing at it.
   A panel with nowhere to go carries no badge. Per-screen ordinals are not
   allowed: `1`, `2`, `3` in reading order looks like a shortcut and is not one
   — pressing `3` on the third box jumped to Topology.
-- Title in accent, bold, lowercase.
+- Title in primary text, bold, lowercase. The accent is kept for keys, badges
+  and the cursor, so it always means "press this" or "you are here".
 - Right-aligned metadata in the same border row, muted: counts, windows,
   units, provenance. Context, never a heading.
 - The focused panel takes the accent on its border. That is the only
@@ -187,14 +188,16 @@ Three vocabularies. Nothing borrows across them.
 | Role | Use | Never |
 |---|---|---|
 | **status** green / amber / red | health only — a value against its threshold | a row dot, a series, an accent |
-| **series** rx cyan / tx violet | direction of data | status |
-| **ui** accent cyan, key-hint blue, muted slate | chrome, keys, labels | status |
+| **series** rx blue / tx violet | direction of data | status |
+| **ui** accent and key-hint cyan, muted slate | chrome, keys, labels | status |
 
 Rules that follow from it:
 
 - Nothing is green unless it is healthy. `0%` loss is green; `0 B` transferred
   is muted.
-- The active tab is a raised ground with accent text, not amber.
+- The active tab is a chip in the accent, not amber.
+- A protocol, a process or a share bar has no health, so it takes the neutral
+  text colour. So does an rtt track until a Diagnose rule for it opens.
 - Hotkeys are the key-hint colour, which is not the warning colour.
 - Red means *abnormal against a baseline*. `out of order 438` in red with no
   baseline, as v0.29 drew it, means nothing.

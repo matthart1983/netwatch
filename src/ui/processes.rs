@@ -284,7 +284,7 @@ fn render_process_table(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], a
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " processes ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(Span::styled(
@@ -376,7 +376,7 @@ fn render_process_row(
     } else {
         t.text_muted
     };
-    let dot_color = if active { t.status_good } else { muted };
+    let dot_color = if active { t.neutral() } else { muted };
     // A process with no traffic this second is still a row to read, as a
     // connection is in the Connections table: its name is primary text and
     // its counts secondary. Only a value that is zero or unmeasured is muted.
@@ -493,10 +493,10 @@ fn render_drill_in(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: 
     };
     let no_rates = rates_unavailable(app, ranked);
     let title_right = match selected {
-        Some(p) if no_rates => format!(" {} sockets  ↑↓ to switch ", p.connection_count),
+        Some(p) if no_rates => format!(" {}  ↑↓ to switch ", sockets(p.connection_count)),
         Some(p) => format!(
-            " {} sockets  {} rx  ↑↓ to switch ",
-            p.connection_count,
+            " {}  {} rx  ↑↓ to switch ",
+            sockets(p.connection_count),
             widgets::format_bytes_total(p.rx_bytes)
         ),
         None => " ↑↓ to switch ".to_string(),
@@ -505,14 +505,11 @@ fn render_drill_in(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: 
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             title_left,
-            Style::default().fg(t.status_warn).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(t.brand).bold(),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(title_right, Style::default().fg(t.text_muted)))
+                .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -912,6 +909,10 @@ fn host_only(addr: &str) -> String {
     } else {
         addr.to_string()
     }
+}
+
+fn sockets(n: u32) -> String {
+    format!("{n} socket{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

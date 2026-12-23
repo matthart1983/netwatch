@@ -397,17 +397,17 @@ fn render_header(f: &mut Frame, app: &App, view: &ConnView, area: Rect) {
     if filter.is_some() {
         extra.push(Span::styled(
             format!("{shown}/{total} connections"),
-            Style::default().fg(app.theme.status_warn),
+            Style::default().fg(app.theme.text_primary),
         ));
         extra.push(Span::raw("  "));
         extra.push(Span::styled(
             format!("filter: {}", filter.unwrap_or("")),
-            Style::default().fg(app.theme.key_hint),
+            Style::default().fg(app.theme.text_primary),
         ));
     } else {
         extra.push(Span::styled(
             format!("{total} connections"),
-            Style::default().fg(app.theme.status_good),
+            Style::default().fg(app.theme.text_muted),
         ));
     }
 
@@ -661,19 +661,16 @@ fn app_protocol_host(p: &Option<crate::dpi::AppProtocol>) -> Option<&str> {
     }
 }
 
+/// Named or not named. A protocol is not a health reading, so it takes no
+/// status colour.
 fn app_protocol_color(
     p: &Option<crate::dpi::AppProtocol>,
     t: &crate::theme::Theme,
 ) -> ratatui::style::Color {
-    use crate::dpi::AppProtocol::*;
-    match p {
-        None => t.text_muted,
-        Some(Tls { .. }) | Some(Quic { .. }) | Some(Mqtt { .. }) => t.status_info, // cyan-ish
-        Some(Http { .. }) | Some(Ftp { .. }) => t.status_good,                     // green
-        Some(Dns { .. }) | Some(Llmnr { .. }) | Some(Snmp { .. }) => t.brand,      // brand accent
-        Some(Ssh { .. }) | Some(Ssdp { .. }) | Some(NetBios { .. }) => t.status_warn, // yellow
-        Some(Stun { .. }) | Some(BitTorrent { .. }) => t.text_muted, // muted (transport-level)
-        Some(Dhcp { .. }) | Some(Ntp { .. }) => t.status_warn,       // infra services
+    if p.is_some() {
+        t.neutral()
+    } else {
+        t.text_muted
     }
 }
 
@@ -1273,15 +1270,15 @@ fn table_block(
     widgets::panel_block(t)
         .title(Line::from(Span::styled(
             TITLE,
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(
                 warning
                     .map(|w| Span::styled(w, Style::default().fg(t.status_warn).bold()))
                     .into_iter()
-                    .chain(rates.map(|r| Span::styled(r, Style::default().fg(t.status_warn))))
-                    .chain([Span::styled(counts, Style::default().fg(t.brand).bold())])
+                    .chain(rates.map(|r| Span::styled(r, Style::default().fg(t.text_muted))))
+                    .chain([Span::styled(counts, Style::default().fg(t.text_muted))])
                     .collect::<Vec<_>>(),
             )
             .alignment(Alignment::Right),
@@ -1495,7 +1492,7 @@ fn render_conn_row(
     ) || matches!(conn.tx_rate, Some(r) if r > 0.0);
     // Lit when the flow is carrying traffic, dim otherwise. An idle row's dot
     // used to be cyan, so the gutter was a column of colour that said nothing.
-    let dot_color = if active { t.status_good } else { t.text_muted };
+    let dot_color = if active { t.neutral() } else { t.text_muted };
 
     let pid_str = conn
         .pid
@@ -1511,11 +1508,7 @@ fn render_conn_row(
         _ => format!("{:<14} {:>5}", truncate(process, 14), pid_str),
     };
 
-    let proto_color = if conn.protocol.eq_ignore_ascii_case("UDP") {
-        t.proto_udp()
-    } else {
-        t.status_info
-    };
+    let proto_color = t.neutral();
 
     // Measured and idle is `0`; not measured is `—`. The idle case was `-`,
     // one stroke shorter than the other and in the same column.
@@ -1751,7 +1744,7 @@ fn render_detail_strip(f: &mut Frame, app: &App, view: &ConnView, rows: &[ConnRo
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             title_left,
-            Style::default().fg(t.status_warn).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
             Line::from(Span::styled(

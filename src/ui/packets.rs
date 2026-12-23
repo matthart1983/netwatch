@@ -689,7 +689,7 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
         .take(visible_height)
         .enumerate()
         .map(|(row_idx, pkt)| {
-            let proto_style = protocol_color(&pkt.protocol, &app.theme);
+            let proto_style = Style::default().fg(app.theme.neutral());
             let selected = app.ui.scroll.packet_selected == Some(pkt.id);
             // Distinguish packets where netwatch successfully decrypted the
             // TLS application data — operators scanning a long list want to
@@ -729,7 +729,7 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
 
             let is_bookmarked = app.caches.bookmarks.contains(&pkt.id);
             let (expert_icon, expert_style) = if is_bookmarked {
-                ("★", Style::default().fg(app.theme.status_warn).bold())
+                ("★", Style::default().fg(app.theme.text_primary).bold())
             } else {
                 expert_indicator(pkt.expert, &app.theme)
             };
@@ -851,40 +851,9 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
                 Some(label) => format!("{info_text} ({label})"),
                 None => info_text,
             };
-            // Color the INFO column by L7 app protocol so the eye can
-            // group rows at a glance: HTTPS/QUIC cyan, HTTP green, DNS
-            // brand, SSH yellow. Falls through to default when no DPI
-            // result is attached.
-            let info_style = match &pkt.app_protocol {
-                Some(crate::dpi::AppProtocol::Tls { .. })
-                | Some(crate::dpi::AppProtocol::Quic { .. })
-                | Some(crate::dpi::AppProtocol::Mqtt { .. }) => {
-                    Style::default().fg(app.theme.status_info)
-                }
-                Some(crate::dpi::AppProtocol::Http { .. })
-                | Some(crate::dpi::AppProtocol::Ftp { .. }) => {
-                    Style::default().fg(app.theme.status_good)
-                }
-                Some(crate::dpi::AppProtocol::Dns { .. })
-                | Some(crate::dpi::AppProtocol::Llmnr { .. })
-                | Some(crate::dpi::AppProtocol::Snmp { .. }) => {
-                    Style::default().fg(app.theme.brand)
-                }
-                Some(crate::dpi::AppProtocol::Ssh { .. })
-                | Some(crate::dpi::AppProtocol::Ssdp { .. })
-                | Some(crate::dpi::AppProtocol::NetBios { .. }) => {
-                    Style::default().fg(app.theme.status_warn)
-                }
-                Some(crate::dpi::AppProtocol::Stun { .. })
-                | Some(crate::dpi::AppProtocol::BitTorrent { .. }) => {
-                    Style::default().fg(app.theme.text_muted)
-                }
-                Some(crate::dpi::AppProtocol::Dhcp { .. })
-                | Some(crate::dpi::AppProtocol::Ntp { .. }) => {
-                    Style::default().fg(app.theme.status_warn)
-                }
-                None => Style::default(),
-            };
+            // One colour for every protocol. Tinting each by family used the
+            // status colours, so an SSH row looked like a warning.
+            let info_style = Style::default();
 
             // For cells that previously didn't set an explicit fg, set
             // one to text_primary so fade actually has a color to dim.
@@ -1068,18 +1037,21 @@ fn render_detail(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rec
                 .details
                 .iter()
                 .map(|line| {
-                    let color = if line.starts_with("Frame:") {
+                    let layer = [
+                        "Frame:",
+                        "Ethernet:",
+                        "IPv4:",
+                        "IPv6:",
+                        "TCP:",
+                        "UDP:",
+                        "ICMP",
+                    ]
+                    .iter()
+                    .any(|l| line.starts_with(l));
+                    let color = if layer {
                         app.theme.text_primary
-                    } else if line.starts_with("Ethernet:") {
-                        app.theme.brand
-                    } else if line.starts_with("IPv4:") || line.starts_with("IPv6:") {
-                        app.theme.status_good
-                    } else if line.starts_with("TCP:") || line.starts_with("UDP:") {
-                        Color::Magenta
-                    } else if line.starts_with("ICMP") {
-                        app.theme.status_warn
                     } else {
-                        Color::LightYellow
+                        app.theme.neutral()
                     };
                     Line::from(Span::styled(
                         format!("  {line}"),
@@ -1267,7 +1239,7 @@ fn render_detail(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rec
                     if !hs_parts.is_empty() {
                         detail_lines.push(Line::from(Span::styled(
                             format!("  ⏱ Handshake: {}", hs_parts.join("  │  ")),
-                            Style::default().fg(app.theme.status_good),
+                            Style::default().fg(app.theme.neutral()),
                         )));
                     }
                 }
@@ -1425,12 +1397,12 @@ fn render_dumps(
     theme: &crate::theme::Theme,
 ) {
     let hex = Paragraph::new(hex)
-        .style(Style::default().fg(theme.status_good))
+        .style(Style::default().fg(theme.neutral()))
         .block(
             widgets::panel_block(theme)
                 .title(Line::from(Span::styled(
                     " hex ",
-                    Style::default().fg(theme.brand).bold(),
+                    Style::default().fg(theme.title()).bold(),
                 )))
                 .border_style(Style::default().fg(theme.border)),
         )
@@ -1438,12 +1410,12 @@ fn render_dumps(
     f.render_widget(hex, chunks[0]);
 
     let ascii = Paragraph::new(ascii)
-        .style(Style::default().fg(theme.status_warn))
+        .style(Style::default().fg(theme.neutral()))
         .block(
             widgets::panel_block(theme)
                 .title(Line::from(Span::styled(
                     " ascii ",
-                    Style::default().fg(theme.brand).bold(),
+                    Style::default().fg(theme.title()).bold(),
                 )))
                 .border_style(Style::default().fg(theme.border)),
         )
@@ -1489,8 +1461,8 @@ pub fn build_stream_lines(
             StreamDirection::BtoA => "←",
         };
         let arrow_color = match seg.direction {
-            StreamDirection::AtoB => theme.status_good,
-            StreamDirection::BtoA => Color::Magenta,
+            StreamDirection::AtoB => theme.tx_rate,
+            StreamDirection::BtoA => theme.rx_rate,
         };
         let bytes = seg.decrypted.as_deref().unwrap_or(&seg.payload);
         // Dim raw (handshake / undecrypted) segments once a decrypted
@@ -1503,7 +1475,7 @@ pub fn build_stream_lines(
             let (hex_color, ascii_color) = if dim {
                 (theme.text_muted, theme.text_muted)
             } else {
-                (theme.status_good, theme.status_warn)
+                (theme.neutral(), theme.text_primary)
             };
             for chunk in bytes.chunks(16) {
                 let hex: String = chunk.iter().map(|b| format!("{b:02x} ")).collect();
@@ -1634,7 +1606,7 @@ fn render_stream_view(f: &mut Frame, app: &App, area: Rect) {
             format_endpoint(a_ip, a_port),
             format_endpoint(b_ip, b_port)
         )),
-        Span::styled(dir_label, Style::default().fg(app.theme.key_hint)),
+        Span::styled(dir_label, Style::default().fg(app.theme.text_primary)),
         Span::raw("  "),
         Span::styled(
             format!("[h] {mode_label}"),
@@ -1714,10 +1686,10 @@ fn render_stream_view(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(format!(", {} segments", shown_segments)),
         Span::raw(" │ "),
-        Span::styled("A→B: ", Style::default().fg(app.theme.status_good)),
+        Span::styled("A→B: ", Style::default().fg(app.theme.tx_rate)),
         Span::raw(format_bytes(stream.total_bytes_a_to_b)),
         Span::raw(" │ "),
-        Span::styled("B→A: ", Style::default().fg(Color::Magenta)),
+        Span::styled("B→A: ", Style::default().fg(app.theme.rx_rate)),
         Span::raw(format_bytes(stream.total_bytes_b_to_a)),
     ];
     if let Some(ref hs) = stream.handshake {
@@ -1811,7 +1783,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         v.push(hint(
             "f",
             if app.ui.packet_follow {
-                "follow stream"
+                "stop following"
             } else {
                 "follow"
             },
@@ -2102,7 +2074,7 @@ fn render_stream_summary(f: &mut Frame, app: &App, packets: &[CapturedPacket], a
     let title = vec![
         Span::styled(
             format!("stream #{idx}"),
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         ),
         Span::styled(
             match (&convo.initiator, &convo.peer) {
@@ -2308,17 +2280,6 @@ pub fn dns_reply_latency(reply: &CapturedPacket, packets: &[CapturedPacket]) -> 
         query_time: query.timestamp.clone(),
         ms: ns as f64 / 1_000_000.0,
     })
-}
-
-fn protocol_color(proto: &str, theme: &crate::theme::Theme) -> Style {
-    match proto {
-        "TCP" => Style::default().fg(Color::Magenta),
-        "UDP" => Style::default().fg(Color::Blue),
-        "ICMP" | "ICMPv6" => Style::default().fg(theme.status_warn),
-        "ARP" => Style::default().fg(theme.brand),
-        "DNS" => Style::default().fg(theme.status_good),
-        _ => Style::default().fg(theme.text_primary),
-    }
 }
 
 fn expert_indicator(
