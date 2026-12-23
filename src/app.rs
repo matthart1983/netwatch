@@ -502,6 +502,13 @@ pub struct App {
     pub uptime: crate::uptime::Monitor,
     pub packet_collector: PacketCollector,
     pub session_started_at: std::time::Instant,
+    /// The same on the wall clock. An `Instant` does not count the time a
+    /// machine sleeps, so one cannot be worked out from the other.
+    pub started_clock: jiff::ZonedDateTime,
+    /// When this machine last woke up, if it has slept.
+    woke_at: Option<std::time::Instant>,
+    /// Both clocks at the latest refresh.
+    clocks: (std::time::Instant, std::time::SystemTime),
     /// Interface traffic ten times a second, for the graphs.
     pub pulse: crate::collectors::pulse::Pulse,
     /// When the latest refresh was due. Its readings are placed there and not
@@ -707,6 +714,9 @@ impl App {
             uptime: crate::uptime::Monitor::new(None),
             packet_collector,
             session_started_at: std::time::Instant::now(),
+            started_clock: jiff::ZonedDateTime::now(),
+            woke_at: None,
+            clocks: (std::time::Instant::now(), std::time::SystemTime::now()),
             pulse: Default::default(),
             graph_clock: std::time::Instant::now(),
             graph_origin: std::time::Instant::now(),
@@ -929,10 +939,29 @@ impl App {
         let ticks = self.traffic.interfaces();
         let ticks = ticks.iter().map(|i| i.rx_history.len()).max().unwrap_or(0) as u32;
         let known = self.graph_origin.min(self.session_started_at);
-        match self.graph_clock.checked_sub(every * ticks) {
+        let from = match self.graph_clock.checked_sub(every * ticks) {
             Some(first) if first + every * 3 < known => first,
             _ => known,
+        };
+        // What came before a sleep is hours old, and would be drawn as if it
+        // led straight up to now.
+        self.woke_at.map_or(from, |woke| from.max(woke))
+    }
+
+    /// How far back the histories go.
+    pub fn history_kept(&self) -> std::time::Duration {
+        self.refresh_interval() * TOP_PROC_HISTORY_LEN as u32
+    }
+
+    /// Notice a sleep: the wall clock went on and the other did not.
+    fn notice_sleep(&mut self, now: std::time::Instant, wall: std::time::SystemTime) {
+        const SLEPT: std::time::Duration = std::time::Duration::from_secs(30);
+        let awake = now.saturating_duration_since(self.clocks.0);
+        let passed = wall.duration_since(self.clocks.1).unwrap_or_default();
+        if passed > awake + SLEPT {
+            self.woke_at = Some(now);
         }
+        self.clocks = (now, wall);
     }
 
     /// The window of a graph that shows up to `full` of one program or radio,
@@ -943,7 +972,7 @@ impl App {
         from: std::time::Instant,
         full: std::time::Duration,
     ) -> crate::graph::Stretch {
-        let kept = self.refresh_interval() * TOP_PROC_HISTORY_LEN as u32;
+        let kept = self.history_kept();
         crate::graph::Stretch::new(from.max(self.graph_from()), full.min(kept)).from_first()
     }
 
@@ -1047,6 +1076,7 @@ impl App {
 
     fn advance_graph_clock(&mut self) {
         let now = std::time::Instant::now();
+        self.notice_sleep(now, std::time::SystemTime::now());
         let every = self.refresh_interval();
         let next = self.graph_clock + every;
         let out = now
@@ -5061,6 +5091,26 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+    }
+
+    /// Traffic from before a sleep was drawn as if it led straight up to now.
+    #[test]
+    fn graphs_start_again_after_a_sleep() {
+        use std::time::Duration;
+        let mut app = App::prepare_with_config(NetwatchConfig::default());
+        let t0 = app.clocks.0;
+        let wall = app.clocks.1;
+        let full = Duration::from_secs(300);
+        app.session_started_at = t0;
+        app.graph_origin = t0;
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        app.notice_sleep(later(200), wall + Duration::from_secs(201));
+        assert_eq!(app.graph_span(full).at(later(200)).as_secs(), 200);
+        app.notice_sleep(later(201), wall + Duration::from_secs(45_000));
+        assert_eq!(app.graph_span(full).at(later(231)).as_secs(), 30);
+        // The clock being put back is not a sleep.
+        app.notice_sleep(later(232), wall);
+        assert_eq!(app.graph_span(full).at(later(241)).as_secs(), 40);
     }
 
     /// `p` stopped the refreshes and left the capture filling the list.

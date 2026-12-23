@@ -107,7 +107,8 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         timeline_under_interfaces,
     );
     if timeline_full_width {
-        render_timeline(f, app, chunks[3]);
+        let graph = area.width.saturating_sub(iface_width(area.width));
+        render_timeline(f, app, chunks[3], throughput_span(app, graph));
     }
     render_footer(f, app, chunks[chunks.len() - 1]);
 }
@@ -221,10 +222,17 @@ fn fmt_ms(v: f64) -> String {
     }
 }
 
-/// Wall-clock span covered by `samples` taken one per health probe.
-fn probe_window_secs(app: &App, samples: usize) -> u64 {
-    let tick_secs = (app.user_config.refresh_rate_ms / 1000).max(1);
-    samples as u64 * tick_secs * crate::app::HEALTH_PROBE_TICKS as u64
+/// The window of the strip's graphs. A fast refresh keeps less than
+/// [`KPI_WINDOW`], and the rest of the plot would be blank for good.
+fn kpi_span(app: &App) -> crate::graph::Stretch {
+    app.graph_span(KPI_WINDOW.min(app.history_kept()))
+}
+
+/// The window of the throughput graph in an area `width` wide, which the
+/// timeline shares: the same burst is then at the same place in both.
+fn throughput_span(app: &App, width: u16) -> crate::graph::Stretch {
+    let plot = usize::from(width.saturating_sub(8).max(1));
+    app.graph_span_for(plot * crate::graph::samples_per_column(app.graph_style))
 }
 
 /// A cell of the strip, before it is drawn.
@@ -234,6 +242,7 @@ struct HealthCell {
     unit: &'static str,
     reading: Reading,
     history: Signal,
+    ceiling: fn(&[u64]) -> u64,
     /// Diagnose rules that would explain an alarm here, if one fired.
     rules: &'static [&'static str],
 }
@@ -255,6 +264,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             unit: "ms",
             reading: Reading::baselined(app, subject, metric, value),
             history,
+            ceiling: |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
             rules,
         };
 
@@ -280,9 +290,8 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             } else {
                 ("heavy", t.status_error)
             };
-            // Clamped to the graph beside it: the label names the window the
-            // reader is looking at, not everything retained behind it.
-            let secs = probe_window_secs(app, hs.gateway_rtt_history.len()).min(KPI_WINDOW_SECS);
+            // The window of the graph beside it.
+            let secs = kpi_span(app).at(app.graph_now()).as_secs();
             Reading::plain(word, format!("{} window", fmt_window(secs)), color)
         }
         None => match hs.gateway_loss.note().or(hs.dns_loss.note()) {
@@ -310,6 +319,21 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             },
         ),
         None => Reading::plain("none", "open sockets", t.status_good),
+    };
+
+    // The subject the figure is about: the worse of the two, and never one
+    // that cannot be measured, whose every probe would count as lost.
+    let (gw, name) = (hs.gateway_loss.pct(), hs.dns_loss.pct());
+    let loss_history = match (gw, name) {
+        (None, None) => Signal::default(),
+        (gw, name) if name > gw => app.probe_signal(
+            &rtt_history_to_loss(&hs.dns_rtt_history),
+            &hs.completed.dns_history,
+        ),
+        _ => app.probe_signal(
+            &rtt_history_to_loss(&hs.gateway_rtt_history),
+            &hs.completed.gateway_history,
+        ),
     };
 
     vec![
@@ -342,10 +366,10 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             value: measured.map(|pct| format!("{pct:.0}")),
             unit: "%",
             reading: loss,
-            history: app.probe_signal(
-                &rtt_history_to_loss(&hs.gateway_rtt_history),
-                &hs.completed.gateway_history,
-            ),
+            history: loss_history,
+            // A percentage has a top of its own. Scaled to what is on show, no
+            // loss at all stood half way up.
+            ceiling: |_| LOST,
             rules: &["path.high_loss", "gateway.unreachable"],
         },
         HealthCell {
@@ -354,6 +378,7 @@ fn health_cells(app: &App) -> Vec<HealthCell> {
             unit: "/min",
             reading: retrans,
             history: Signal::default(),
+            ceiling: |_| 1,
             rules: &["tcp.retrans_burst"],
         },
     ]
@@ -371,7 +396,7 @@ fn render_health(f: &mut Frame, app: &App, area: Rect) {
     let inner = widgets::Panel::new("health")
         .meta(format!(
             "last {} against each baseline",
-            fmt_window(app.graph_span(KPI_WINDOW).at(app.graph_now()).as_secs())
+            fmt_window(kpi_span(app).at(app.graph_now()).as_secs())
         ))
         .fit(area.width)
         .render(f, t, area);
@@ -465,10 +490,10 @@ fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, area: Rect) {
     let plot = Rect::new(area.x, area.y + 1, spark_w, 1);
     let trace = Trace::single(
         app.graph_now(),
-        app.graph_span(KPI_WINDOW),
+        kpi_span(app),
         usize::from(spark_w) * crate::graph::samples_per_column(app.graph_style),
         cell.history.clone(),
-        |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
+        cell.ceiling,
     );
     let color = if alarmed { r.severity } else { t.neutral() };
     crate::graph::show_trace(
@@ -618,7 +643,7 @@ fn render_bottom_section(
         ])
         .split(cols[1]);
     render_interfaces(f, app, rows[0]);
-    render_timeline(f, app, rows[1]);
+    render_timeline(f, app, rows[1], throughput_span(app, area.width));
 }
 
 /// Rows the interfaces panel needs: a border pair, the header, one row per
@@ -746,7 +771,9 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
     let (rx_peak, tx_peak) = (ceilings[0], ceilings[1]);
     let peak = rx_peak.max(tx_peak);
     let split = rx_peak != tx_peak;
-    let mean = (trace.mean(0) + trace.mean(1)) / 2;
+    // Of the direction the peak is in: the mean of both together read as half
+    // of what a download was doing.
+    let mean = trace.mean(usize::from(tx_peak > rx_peak));
 
     let meta = vec![
         Span::styled("▲ rx ", Style::default().fg(t.rx_rate)),
@@ -798,7 +825,8 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
         return;
     }
     let axis_label = widgets::format_bytes_total(peak.max(1));
-    let gutter = (axis_label.chars().count() as u16 + 1).max(4);
+    let widest = [rx_peak, tx_peak].map(|v| widgets::format_bytes_total(v.max(1)).len());
+    let gutter = (widest[0].max(widest[1]) as u16 + 1).max(4);
     let plot = Rect {
         x: inner.x + gutter,
         y: inner.y,
@@ -1746,7 +1774,7 @@ fn log_scale(v: u64) -> u64 {
 /// Its whole value is the shared axis. Three separate sparklines elsewhere on
 /// the screen cannot show that the dns rise began four minutes after the path
 /// change, and that ordering is the argument every cause ranking rests on.
-fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
+fn render_timeline(f: &mut Frame, app: &App, area: Rect, span: crate::graph::Stretch) {
     let t = &app.theme;
     let hs = app.health_prober.status();
     let interfaces = app.traffic.interfaces();
@@ -1755,11 +1783,11 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     // One row per track plus one for the events. Below that there is nothing
     // useful to draw, so the panel stays empty rather than drawing a track
     // with no label or a label with no track.
-    const GUTTER: u16 = 12;
+    const GUTTER: u16 = 13;
     const READING: u16 = 10;
     let plot_w = area.width.saturating_sub(2 + GUTTER + READING);
     let slots = plot_w as usize * crate::graph::samples_per_column(app.graph_style);
-    let (now, span) = (app.graph_now(), app.graph_span_for(slots));
+    let now = app.graph_now();
     let window_secs = span.at(now).as_secs();
 
     let inner = widgets::Panel::new("timeline")
@@ -1831,9 +1859,21 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
         // throughput. A ceiling one outlier cannot own — see
         // `graph::robust_max`. With a raw max, a single rtt excursion scaled
         // every other sample to the floor and the track read as a flat line.
-        let trace = Trace::single(now, span, slots, data, |v| {
-            crate::graph::settled(crate::graph::robust_max(v, 0.95))
-        });
+        // Throughput is scaled as in the graph above it, to its peak.
+        let trace = if i == 0 {
+            let trace = Trace::single(now, span, slots, data, |v| {
+                v.iter().copied().max().unwrap_or(0).max(1)
+            });
+            if app.ui.dashboard_log_scale {
+                trace.mapped(log_scale)
+            } else {
+                trace
+            }
+        } else {
+            Trace::single(now, span, slots, data, |v| {
+                crate::graph::settled(crate::graph::robust_max(v, 0.95))
+            })
+        };
         crate::graph::show_trace(
             f.buffer_mut(),
             Rect {
@@ -1917,12 +1957,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
 
     // What is left lists them: newest first, down to netwatch's own start.
     let left = inner.bottom().saturating_sub(events_y + 1);
-    let started = jiff::ZonedDateTime::now()
-        .checked_sub(jiff::SignedDuration::from_secs(
-            app.session_started_at.elapsed().as_secs() as i64,
-        ))
-        .map(|z| z.strftime("%H:%M:%S").to_string())
-        .unwrap_or_default();
+    let started = app.started_clock.strftime("%H:%M:%S").to_string();
     let mut events: Vec<(String, String, Color)> = app
         .diagnose
         .engine
@@ -2255,6 +2290,9 @@ where
     }
     acc
 }
+
+/// A lost probe in [`rtt_history_to_loss`], as `App::probe_signal` scales it.
+const LOST: u64 = 100_000;
 
 fn rtt_history_to_loss(
     history: &std::collections::VecDeque<Option<f64>>,

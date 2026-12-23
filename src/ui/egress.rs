@@ -115,13 +115,10 @@ fn verdict_rank(v: &Verdict) -> u8 {
 /// When this netwatch run began, on the wall clock profiles are stamped with.
 ///
 /// Profiles persist, so "seen since we started" is what separates the traffic
-/// this session is watching from the baseline it inherited. A duration rather
-/// than a stored timestamp, because the session's own start is already
-/// recorded as an `Instant`.
+/// this session is watching from the baseline it inherited.
 fn session_start(app: &App) -> SystemTime {
-    SystemTime::now()
-        .checked_sub(app.session_started_at.elapsed())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+    let ms = app.started_clock.timestamp().as_millisecond();
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64)
 }
 
 /// Whether a profile has been seen since this run started.

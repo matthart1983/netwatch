@@ -1101,7 +1101,6 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
     if inner.height < 3 || inner.width < GRAPH_LABEL + GRAPH_VALUE + 10 {
         return;
     }
-    let plot_w = inner.width - GRAPH_LABEL - GRAPH_VALUE;
     let tick = app.user_config.refresh_rate_ms.max(1);
     let mut tracks: Vec<(&str, Vec<u64>, u64, String, Color)> = Vec::new();
     if !no_rates {
@@ -1150,19 +1149,21 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
         );
         return;
     }
-    let slots = usize::from(plot_w) * crate::graph::samples_per_column(app.graph_style);
     let count = tracks.len() as u16;
+    // With the rows for it, name and reading sit on a line of their own and
+    // the plot has the width of the panel. Otherwise they are beside it.
+    let above = u16::from((inner.height - 1) / count >= 4);
+    let (left_w, right_w) = match above {
+        1 => (0, 0),
+        _ => (GRAPH_LABEL, GRAPH_VALUE),
+    };
+    let plot_w = inner.width - left_w - right_w;
+    let slots = usize::from(plot_w) * crate::graph::samples_per_column(app.graph_style);
     let mut y = inner.y;
     for (i, (name, data, every, value, color)) in tracks.into_iter().enumerate() {
-        // An even part of what is left, so that no row goes spare. A blank
-        // between two, once they are tall enough to give one up.
-        let left = count - i as u16;
-        let rows = (inner.bottom() - 1 - y) / left;
-        let h = if rows >= 4 && left > 1 {
-            rows - 1
-        } else {
-            rows
-        };
+        // An even part of what is left, so that no row goes spare.
+        let rows = (inner.bottom() - 1 - y) / (count - i as u16);
+        let h = rows.saturating_sub(above);
         if h == 0 {
             break;
         }
@@ -1172,7 +1173,7 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
         let end = app.caches.proc_tcp_at.filter(|_| steady);
         let signal = crate::graph::Signal::regular(data, end.unwrap_or(app.graph_tick()), every)
             .read_every(app.refresh_interval());
-        let plot = Rect::new(inner.x + GRAPH_LABEL, y, plot_w, h);
+        let plot = Rect::new(inner.x + left_w, y + above, plot_w, h);
         let trace = crate::graph::Trace::single(app.graph_now(), span, slots, signal, move |v| {
             let max = if steady {
                 rtt_ceiling(v)
@@ -1196,23 +1197,26 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
             Paragraph::new(name).style(muted),
             Rect::new(inner.x, y, GRAPH_LABEL, 1),
         );
-        let at_right = |f: &mut Frame, dy: u16, text: &str, style| {
+        let at_right = |f: &mut Frame, right: u16, y: u16, text: &str, style| {
             f.render_widget(
                 Paragraph::new(text)
                     .style(style)
                     .alignment(Alignment::Right),
-                Rect::new(plot.right(), y + dy, GRAPH_VALUE, 1),
+                Rect::new(right - GRAPH_VALUE, y, GRAPH_VALUE, 1),
             );
         };
-        at_right(f, 0, &value, Style::default().fg(t.text_primary).bold());
-        if clipped && h > 1 {
-            at_right(f, 1, "spike cut", muted);
+        let bold = Style::default().fg(t.text_primary).bold();
+        at_right(f, inner.right(), y, &value, bold);
+        if clipped && above == 1 {
+            at_right(f, inner.right() - GRAPH_VALUE, y, "spike cut", muted);
+        } else if clipped && h > 1 {
+            at_right(f, inner.right(), y + 1, "spike cut", muted);
         }
         y += rows;
     }
     f.render_widget(
         Paragraph::new(crate::graph::time_axis(plot_w, window.as_secs())).style(muted),
-        Rect::new(inner.x + GRAPH_LABEL, y.min(inner.bottom() - 1), plot_w, 1),
+        Rect::new(inner.x + left_w, y.min(inner.bottom() - 1), plot_w, 1),
     );
 }
 

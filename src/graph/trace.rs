@@ -142,6 +142,15 @@ impl Signal {
     /// Use `feed` for as much of the time as it covers.
     pub fn fed(mut self, feed: Option<Feed>) -> Self {
         if let Some(feed) = feed {
+            // The refresh's first reading is over a moment, and netwatch's own
+            // start is in it: a spike at the very edge of the plot.
+            if let (Some(from), Some(&(at, _))) = (feed.start(), self.points.first()) {
+                if from - at <= 2000 {
+                    let mut first = [0];
+                    feed.read_into(from.div_euclid(GRID_MS), GRID_MS, &mut first);
+                    self.points = vec![(at, Some(first[0]))];
+                }
+            }
             // A feed's readings are means over a second.
             self.every = crate::collectors::pulse::MEAN_MS;
             self.late = 2 * GRID_MS;
@@ -339,8 +348,13 @@ impl Trace {
             Some(cell) if stepped => cell,
             _ => GRID_MS,
         };
-        while (cell * 10) as f64 <= slot {
-            cell *= 2;
+        // Coarser where a slot is long, and still a whole number to a reading.
+        let fits = |c: i64| {
+            let whole = !stepped || every % c == 0 || c % every == 0;
+            whole && (c * 5) as f64 <= slot
+        };
+        while let Some(by) = [2, 5].into_iter().find(|by| fits(cell * by)) {
+            cell *= by;
         }
         let blend = (slot as i64).clamp(1000, 2000);
         let signals: Vec<Signal> = signals
@@ -348,6 +362,14 @@ impl Trace {
             .map(|mut s| {
                 if stepped {
                     s.points.retain(|p| p.0 <= at);
+                    // A reading is of the time that ended at it, and stands
+                    // still until the next. Drawn from its own moment on, the
+                    // newest was a sliver at the edge, and the graph a reading
+                    // behind the figure beside it.
+                    if s.hold.is_none() {
+                        let back = (s.every - cell).max(0);
+                        s.points.iter_mut().for_each(|p| p.0 -= back);
+                    }
                 }
                 s.back_to(span.from)
             })
@@ -646,8 +668,8 @@ mod tests {
         let now = t0 + S * 100;
         let late = Signal::regular(vec![5; 26], now, S);
         let trace = Trace::single(now, span, 200, late, peak);
-        // Twenty-five seconds of a hundred, and the reading just taken.
-        assert_eq!(trace.values(0).len(), 51);
+        // Twenty-six readings of a second each, of a hundred.
+        assert_eq!(trace.values(0).len(), 52);
     }
 
     /// Tracks drawn one above the other are read down as well as along: the
@@ -707,6 +729,23 @@ mod tests {
             for tick in 0..40 {
                 assert_eq!(at(tick), data[40 + tick..100 + tick], "{ms} ms, {tick}");
             }
+        }
+    }
+
+    /// With several slots to a reading, the newest has as many as the others.
+    #[test]
+    fn a_step_draws_the_newest_reading_in_full() {
+        let t0 = Instant::now();
+        for ms in [100, 250, 1000, 5000] {
+            let every = Duration::from_millis(ms);
+            let signal = Signal::regular((1..=40).collect::<Vec<_>>(), t0, every);
+            let span = Stretch::new(t0 - every * 100, every * 30);
+            // A slot is a cell of the time grid here, or more.
+            let each = if ms == 100 { 1 } else { 2 };
+            let v = Trace::single(t0, span, 30 * each, signal, peak).values(0);
+            let newest = v.iter().filter(|v| **v == 40).count();
+            assert_eq!(newest, each, "{ms} ms: {v:?}");
+            assert_eq!(v.iter().filter(|v| **v == 39).count(), each, "{ms} ms");
         }
     }
 

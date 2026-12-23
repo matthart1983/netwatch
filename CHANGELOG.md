@@ -94,6 +94,13 @@ All notable changes to NetWatch will be documented in this file.
 - `p` pauses the packet capture too. It stopped the refreshes, and packets went on filling the list.
 - The graphs of the selected process fill their panel. They start when the process was first
   measured, not with the session.
+- Dashboard: the timeline covers the same time as the throughput graph and is scaled like it, so a
+  burst is at the same place in both. `avg` is of the direction the peak is in; it averaged
+  received with sent, and halved a download. No packet loss is a flat line, not a raised one, and
+  a probe that cannot be sent is not drawn as lost. The axis label for sent is no longer cut short.
+- The newest reading fills its columns at once. It was a sliver at the right edge until the next.
+- After the machine sleeps, graphs start again. They joined what came before the sleep to now, and
+  the time netwatch started was wrong by as long as it slept.
 - Refreshes keep an even pace. Each one's lateness used to be added to the next, and one that was
   due waited for a gap in the input.
 - A graph with more columns than seconds in its range, such as Stats at `1m`, was drawn with gaps
