@@ -599,7 +599,7 @@ The format is experimental: it can change in any release.
 
 ### Uptime report
 
-The Topology tab's *connection* box shows the live state: how long the connection has been up
+The last line of the Topology tab's path panel shows the live state: how long the connection has been up
 (since netwatch started, or since the last outage it saw, with the hop and how long it lasted),
 or how long it has been down and which hop is not answering. It follows the rules below and
 works with `record_uptime = false`.
@@ -871,9 +871,14 @@ start, so there is nothing to validate.
 ### Topology
 | Key | Action |
 |-----|--------|
-| `T` | Traceroute to selected host |
-| `Enter` | Jump to Connections for host |
-| `Esc` | Close traceroute overlay |
+| `↑` `↓` | Select a host: remotes, then LAN peers |
+| `T` | Trace the path to the selected host |
+| `Enter` | Open Connections, filtered to the host |
+| `Esc` | Clear the trace |
+
+The path panel splits the round trip by hop: a box's `+9.6 ms` and the filled part of its bar
+are what that stretch adds. Hop times come from one trace, so they are a snapshot; `recent rtt`
+is drawn for the hops netwatch also probes continuously, the router and `1.1.1.1`.
 
 ### Timeline
 | Key | Action |

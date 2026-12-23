@@ -370,10 +370,10 @@ const FULL_HELP: &[Section] = &[
         title: "TOPOLOGY (Tab 6)",
         scope: Scope::Tab(Tab::Topology),
         keys: &[
-            ("↑↓ / j/k", "Scroll topology view"),
-            ("Enter", "Jump to Connections tab"),
-            ("T (shift)", "Traceroute to selected remote host"),
-            ("Esc", "Close traceroute overlay"),
+            ("↑↓ / j/k", "Select a host: remotes, then LAN peers"),
+            ("Enter", "Open Connections on the selected host"),
+            ("T (shift)", "Trace the path to the selected host"),
+            ("Esc", "Clear the trace"),
         ],
     },
     Section {

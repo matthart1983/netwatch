@@ -27,6 +27,11 @@ All notable changes to NetWatch will be documented in this file.
   `←` `→` move a cursor that compares each metric in the minute before that moment with the ten
   seconds after, and `↑` `↓` put it on an event. The tab opens on `notable` events, which now
   include Diagnose issues, and folds routine connections into a count; `f` shows them.
+- **Topology shows where the round trip goes.** The path is one panel: this machine, the router,
+  the first hop off site and the target, with the time each stretch adds, over a hop table that
+  draws the same split and says in words which stretch is widest. Under it are the remotes with
+  their process, state and age, the LAN peers, and the selected host with its open connections
+  over the last five minutes. A long round trip is no longer coloured as a fault.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -42,6 +47,9 @@ All notable changes to NetWatch will be documented in this file.
 - Timeline: `t` changed the time range and nothing on the tab read it; it now sets the axis.
   A click selects the event under the pointer, and the selection stays on its event as new ones
   arrive.
+- `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
+  filter instead, so Connections showed everything and Packets was left filtered.
+- Topology: a click selects the host under the pointer.
 - Processes: "1 sockets" is now "1 socket".
 
 ## [1.0.2] - 2026-12-06

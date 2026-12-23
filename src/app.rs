@@ -2613,14 +2613,7 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                         }
                     }
                     Tab::Topology if !app.ui.traceroute_view_open => {
-                        if clicked_row > 0 {
-                            app.ui.scroll.topology_scroll = app
-                                .ui
-                                .scroll
-                                .topology_scroll
-                                .saturating_sub(0)
-                                .max(clicked_row - 1);
-                        }
+                        crate::ui::topology::click(app, area, col, row);
                     }
                     Tab::Timeline => {
                         crate::ui::timeline::click(app, area, row);
@@ -2987,6 +2980,9 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             if app.ui.current_tab == Tab::Packets {
                 app.ui.packet_filter_active = None;
                 app.ui.packet_filter_text.clear();
+            } else if app.ui.current_tab == Tab::Connections {
+                app.ui.connection_filter_active = None;
+                app.ui.connection_filter_text.clear();
             }
             app.ui.current_tab = back;
             return false;
@@ -3005,6 +3001,17 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         }
     }
     quit
+}
+
+/// Open Connections on one host. The filter is Connections' own: `↵` on
+/// Topology and Timeline used to set the Packets one, so it opened the whole
+/// list and left Packets filtered.
+fn open_connections_to(app: &mut App, ip: &str) {
+    app.ui.connection_filter_text = ip.to_string();
+    app.ui.connection_filter_active = Some(ip.to_string());
+    app.ui.connection_filter_input = false;
+    app.ui.scroll.connection_scroll = 0;
+    app.ui.current_tab = Tab::Connections;
 }
 
 /// Whether `esc` is free to mean "back one drill level": there is a level to
@@ -4073,13 +4080,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             // with the table's cursor, so `↵` opened whichever connection
             // happened to share the row number.
             if let Some(host) = crate::ui::timeline::selected_remote(app) {
-                let ip = host.trim_matches(|c| c == '[' || c == ']').to_string();
-                app.ui.packet_filter_text = ip.clone();
-                app.ui.packet_filter_active = Some(ip);
-                app.ui.packet_filter_input = false;
-                app.ui.scroll.packet_scroll = 0;
-                app.ui.packet_follow = false;
-                app.ui.current_tab = Tab::Connections;
+                open_connections_to(app, host.trim_matches(|c| c == '[' || c == ']'));
             }
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Dashboard => {
@@ -4103,20 +4104,13 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Topology && !app.ui.traceroute_view_open => {
-            let peers = crate::ui::topology::selectable_peers(app);
-            if let Some(ip) = peers.get(app.ui.scroll.topology_scroll) {
-                app.ui.packet_filter_text = ip.clone();
-                app.ui.packet_filter_active = Some(ip.clone());
-                app.ui.packet_filter_input = false;
-                app.ui.scroll.packet_scroll = 0;
-                app.ui.packet_follow = false;
-                app.ui.current_tab = Tab::Connections;
+            if let Some(ip) = crate::ui::topology::selected_peer(app) {
+                open_connections_to(app, &ip);
             }
         }
         KeyCode::Char('T') if app.ui.current_tab == Tab::Topology => {
-            let peers = crate::ui::topology::selectable_peers(app);
-            if let Some(ip) = peers.get(app.ui.scroll.topology_scroll) {
-                app.traceroute_runner.run(ip);
+            if let Some(ip) = crate::ui::topology::selected_peer(app) {
+                app.traceroute_runner.run(&ip);
                 app.ui.scroll.traceroute_scroll = 0;
             }
         }
@@ -4984,27 +4978,28 @@ mod tests {
             let screen: Vec<String> = (0..buf.area.height)
                 .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
                 .collect();
-            // The LAN column marks its cursor `▸ label`, the internet column
-            // `label ◂`.
             let peer = screen
                 .iter()
-                .find_map(|line| {
-                    if let Some((_, after)) = line.split_once("▸ ") {
-                        after.split_whitespace().next()
-                    } else {
-                        let (before, _) = line.split_once(" ◂")?;
-                        before.split_whitespace().last()
-                    }
-                })
+                .find_map(|line| line.split_once("▸ ")?.1.split_whitespace().next())
                 .unwrap_or_else(|| panic!("no cursor:\n{}", screen.join("\n")))
                 .to_string();
             let key = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             handle_key(&mut app, key);
-            assert_eq!(app.ui.packet_filter_text, peer, "cursor {cursor}");
+            assert_eq!(app.ui.current_tab, Tab::Connections);
+            assert_eq!(
+                app.ui.connection_filter_active.as_deref(),
+                Some(peer.as_str()),
+                "cursor {cursor}"
+            );
+            assert!(app.ui.packet_filter_active.is_none());
             highlighted.push(peer);
         }
         // The link-local peer is a LAN peer, drawn under its whole address.
-        assert_eq!(highlighted, ["192.168.1.1", link_local, "203.0.113.5"]);
+        assert_eq!(highlighted, ["203.0.113.5", "192.168.1.1", link_local]);
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key(&mut app, esc);
+        assert_eq!(app.ui.current_tab, Tab::Topology);
+        assert!(app.ui.connection_filter_active.is_none());
     }
 
     #[test]

@@ -466,8 +466,14 @@ key and runs it through the ordinary key handler. `src/layout_tests.rs` draws
 every tab at 80×24 through 200×55 and asserts the tab digits, `? help`, whole
 table headers and a non-empty dashboard.
 
+**Built after 1.0 (2026-12).** 7 timeline as §7 has it. 6 topology with one path
+rather than a row per target: the chain and the hop table in one panel, the time
+each stretch adds, and the conclusion in prose, over the remotes, the LAN peers
+and the selected host. netwatch keeps one trace at a time, so there is no
+superseded hop, and percentiles would be of three probes.
+
 **Not built.** Per-column selection chips (§3.2). The mirrored/labelled graph contract on
-tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3, 5, 6,
-7, 8 and 0. Expert analysis for retransmission ordinals, SACK ranges, DNS
+tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3, 5, 8
+and 0. Expert analysis for retransmission ordinals, SACK ranges, DNS
 truncation and RTO (§7, `4 packets`) — the column and its navigation exist, the
 classifier does not yet produce those four findings.
