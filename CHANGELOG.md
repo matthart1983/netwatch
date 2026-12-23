@@ -116,9 +116,6 @@ All notable changes to NetWatch will be documented in this file.
 - Processes: `↵` did nothing, though the footer offered it. It lists the program's connections.
   The `cpu` column is filled in when netwatch is sandboxed, as it is by default on Linux.
   The history behind the graph left out UDP, which is where a browser's QUIC traffic is.
-- Graphs drew a line at zero for the time before netwatch started, which said there was no traffic.
-  That time is blank now on every tab, and the Dashboard's throughput chart says when the record
-  begins.
 - Diagnose called `resolvectl dns` permanent. It lasts until the link reconnects, and the step now
   says so.
 - Stats: `t` changed the range and nothing read it. Stats and Interfaces no longer list an

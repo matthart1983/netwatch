@@ -302,7 +302,7 @@ ramp: the series colour itself, at full strength.
 **Timeline tracks** stack one metric per row against a single time axis, with
 event markers under it (`▲ path change`) and a cursor. A track is neutral until
 a Diagnose issue on it opens and takes that issue's colour from there on. The
-columns before the first sample are blank: a line there would claim a zero.
+zero line runs the whole width, before the first sample too.
 
 ---
 
@@ -344,7 +344,7 @@ Each entry lists the panels in badge order.
 **1 dashboard** — `health`, one strip of five cells (gateway, dns, internet,
 loss, retrans): the reading and a word for it on one row, a graph and the
 baseline under them. Below 27 columns a cell stacks. Then `3 throughput`, the
-mirrored graph, blank before netwatch started and marked where the worst open
+mirrored graph, marked where the worst open
 issue began. Then `2 connections`, grouped by process with a row per remote:
 trouble first with a line that explains it, groups opened while there are rows
 to fill, and closing, unowned and loopback sockets folded last. Beside it
@@ -434,7 +434,7 @@ No render exists. Derived from §1–§6 and `netwatch-diagnose-v2.html`.
   command`), and **closes itself when**, with how long that has held. Metric
   names, the rule and its version come last, under **measured**.
   Consequences of this issue follow under `explained by this issue`.
-- Time before the first reading is blank on the graph, never zero.
+- Time before the first reading is the zero line, one dot high, like a zero.
 - The rule catalogue is reference, not a finding. It belongs behind `?`, or in
   the space the issue list genuinely does not need — never larger than the
   issue list, and never with every line ellipsised.

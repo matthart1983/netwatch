@@ -531,12 +531,6 @@ impl Trace {
         u64::from(width).checked_sub(back + 1).map(|x| x as u16)
     }
 
-    /// The first column with a reading in it.
-    pub fn first_column(&self, width: u16) -> u16 {
-        let drawn = self.recorded(millis(self.now)) * usize::from(width);
-        width - (drawn.div_ceil(self.slots) as u16).min(width)
-    }
-
     fn ceilings_at(&self, at: i64, smooth: bool) -> Vec<u64> {
         let known = |inner: &Inner| {
             let hit = inner.ceilings.iter().find(|c| c.0 == (at, smooth))?;
@@ -567,7 +561,10 @@ impl Trace {
         } else {
             self.latest(now)
         };
-        let mut out = vec![0f32; self.recorded(ms)];
+        // From before the record too: the zero line runs the whole width. A
+        // graph of nothing at all has none.
+        let slots = self.start.map_or(0, |_| self.slots);
+        let mut out = vec![0f32; slots];
         let from = if smooth {
             (ms - self.blend).div_euclid(self.cell)
         } else {

@@ -844,7 +844,6 @@ pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Thr
         app.graph_opts(),
     );
     let tx_h = plot.height - rx_h;
-    widgets::render_record_start(f, app, plot, plot.y + rx_h.max(1) - 1, &trace);
 
     // y-axis: peak at the top, zero on the shared line, peak again at the
     // bottom — the bottom half is tx growing downward, not a negative rate.

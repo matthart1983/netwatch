@@ -592,7 +592,7 @@ mod tests {
             .expect("the cursor");
         assert!((65..=68).contains(&(cursor - left)), "{cursor}");
         assert_eq!(at(cursor, 2).symbol(), "▲");
-        assert_eq!(at(left + 5, 1).symbol(), " ", "not measured yet");
+        assert_eq!(at(left + 5, 1).symbol(), "⣀", "the zero line");
         assert_eq!(at(cursor - 5, 1).fg, Color::White);
         assert_eq!(at(cursor + 5, 1).fg, Color::Red);
         assert_eq!(at(2, 1).fg, Color::Red, "the name, at the cursor");
