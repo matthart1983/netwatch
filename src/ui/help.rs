@@ -421,6 +421,7 @@ const FULL_HELP: &[Section] = &[
             ("o", "Toggle the report preview"),
             ("e", "Export report.md + report.json"),
             ("y", "Copy the one-line summary"),
+            ("Y", "Copy the fix's command"),
             ("i", "Regenerate the AI narrative (when enabled)"),
         ],
     },

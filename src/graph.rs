@@ -20,7 +20,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GraphStyle {
     /// Solid-color stacked blocks. Kept for terminals whose font has no
     /// braille coverage, where [`GraphStyle::Dots`] renders as empty boxes.
@@ -28,6 +28,7 @@ pub enum GraphStyle {
     /// The braille area plot: two samples per cell column and 4× the vertical
     /// resolution of `Bars`. The default, and what every other graph in the
     /// tool draws.
+    #[default]
     Dots,
 }
 

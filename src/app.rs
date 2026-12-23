@@ -3684,6 +3684,19 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 Err(e) => app.diagnose.set_status(format!("copy failed: {e}")),
             }
         }
+        KeyCode::Char('Y') if app.ui.current_tab == Tab::Diagnose => {
+            let issues = app.diagnose.engine.primary();
+            let at = app.diagnose.selected.min(issues.len().saturating_sub(1));
+            let command = issues.get(at).and_then(|issue| {
+                crate::ui::diagnose::copyable(issue, app.diagnose.capability).map(str::to_string)
+            });
+            let status = match command.map(|c| crate::clipboard::copy(&c)) {
+                Some(Ok(via)) => format!("command copied ({via})"),
+                Some(Err(e)) => format!("copy failed: {e}"),
+                None => "this issue has no command to copy".into(),
+            };
+            app.diagnose.set_status(status);
+        }
         KeyCode::Char('e') if app.ui.current_tab == Tab::Diagnose => {
             export_diagnose_report(app);
         }

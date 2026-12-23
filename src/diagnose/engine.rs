@@ -505,6 +505,17 @@ impl Engine {
         self.primary().iter().map(|i| i.severity).max()
     }
 
+    /// Seconds an issue's closing condition has held so far, of the
+    /// `hold_secs` it needs. `None` while it does not hold.
+    pub fn held_secs(&self, id: &str) -> Option<u64> {
+        // Live, only measurements count: the clock runs on between probes.
+        if let Some((first, last)) = self.verification_samples.get(id) {
+            return Some(last.duration_since(*first).as_secs());
+        }
+        let since = self.verifying_since.get(id)?;
+        u64::try_from(self.clock.now().duration_since(since).as_secs()).ok()
+    }
+
     pub fn get(&self, id: &str) -> Option<&Issue> {
         self.issues.iter().find(|i| i.id == id)
     }

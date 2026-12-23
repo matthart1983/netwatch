@@ -37,6 +37,12 @@ All notable changes to NetWatch will be documented in this file.
   change against the same length of time before. They were totals since boot beside counts of
   whatever the capture ring held. A new panel draws the kernel's round trip to every open
   connection, which needs no capture, and names the slowest. The tab opens on `5m`.
+- **Diagnose opens on what an issue means for you.** The pane starts with a sentence, "Every new
+  hostname waits 40 ms. It normally takes 1.2 ms.", then the readings against the line the issue
+  closes on, the likely cause, the fix, and how long the closing condition has held. A fix that is
+  one command has it on its own row, and `Y` copies it; it is `command` in the JSON of
+  `diagnose run`. Metric and rule names are at the end. The demo's banner is now a label on the
+  verdict row, and both columns reach the footer.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -54,6 +60,8 @@ All notable changes to NetWatch will be documented in this file.
   arrive.
 - `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
   filter instead, so Connections showed everything and Packets was left filtered.
+- Diagnose called `resolvectl dns` permanent. It lasts until the link reconnects, and the step now
+  says so.
 - Stats: `t` changed the range and nothing read it. Stats and Interfaces no longer list an
   `a analyze` key that did nothing.
 - Topology: a click selects the host under the pointer.

@@ -407,16 +407,20 @@ No render exists. Derived from §1–§6 and `netwatch-diagnose-v2.html`.
   "in what order", which is the argument the cause ranking rests on. The close
   of a remediated issue lands here, so the log does not stop one beat before
   the payoff.
-- `2 <issue title>` — the detail pane, badge and severity-tinted border, four
-  headings in the order the report uses: **issue** (evidence, samples, window,
-  scope), **probable cause** (ranked, each with its passed checks written out),
-  **recommended remediation** (numbered apply steps with their keys, then
-  instruct steps, then escalate), **verify** (the condition that closes it).
-  Consequences of this issue are listed last under `explained by this issue`.
+- `2 <issue title>` — the detail pane, badge and severity-tinted border. It
+  reads top to bottom as the questions a reader has: **what it means** (one
+  sentence, then the scope), the readings against the line the issue closes on
+  with the moment it opened, **likely cause** and what counts against the
+  others, **fix** (numbered, a command on a row of its own with `Y copy
+  command`), and **closes itself when**, with how long that has held. Metric
+  names, the rule and its version come last, under **measured**.
+  Consequences of this issue follow under `explained by this issue`.
+- Time before the first reading is blank on the graph, never zero.
 - The rule catalogue is reference, not a finding. It belongs behind `?`, or in
   the space the issue list genuinely does not need — never larger than the
   issue list, and never with every line ellipsised.
-- Footer: `↑↓ issue  ↵ apply  a ack  m mute  o report  e export  y copy`.
+- Footer: `↑↓ issue  ↵ apply  a ack  m mute  o report  e export  y copy`. `Y`
+  copies the command and is named beside it, not here.
 
 ---
 
