@@ -60,6 +60,9 @@ All notable changes to NetWatch will be documented in this file.
   arrive.
 - `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
   filter instead, so Connections showed everything and Packets was left filtered.
+- Graphs drew a line at zero for the time before netwatch started, which said there was no traffic.
+  That time is blank now on every tab, and the Dashboard's throughput chart says when the record
+  begins.
 - Diagnose called `resolvectl dns` permanent. It lasts until the link reconnects, and the step now
   says so.
 - Stats: `t` changed the range and nothing read it. Stats and Interfaces no longer list an

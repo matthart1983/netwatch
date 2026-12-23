@@ -762,6 +762,61 @@ pub fn capture_failure(app: &App) -> Option<String> {
         .filter(|_| !app.diagnose.is_demo())
 }
 
+/// Why the left of a plot is blank: when its `samples`, one a tick, began. On
+/// the row `y` of the plot's zero line, where the reader sees the line stop.
+pub fn render_record_start(f: &mut Frame, app: &App, plot: Rect, y: u16, samples: usize) {
+    let per_column = crate::graph::samples_per_column(app.graph_style);
+    let drawn = samples.div_ceil(per_column).min(usize::from(plot.width)) as u16;
+    let blank = plot.width - drawn;
+    if samples == 0 || blank < 2 {
+        return;
+    }
+    let t = &app.theme;
+    let kept = app.user_config.refresh_rate_ms.max(1) * samples as u64 / 1000;
+    let up = app.session_started_at.elapsed().as_secs();
+    let clock = |back: u64| {
+        jiff::ZonedDateTime::now()
+            .checked_sub(jiff::SignedDuration::from_secs(back as i64))
+            .map(|z| z.strftime("%H:%M:%S").to_string())
+            .unwrap_or_default()
+    };
+    // An interface that came up later has a shorter record than the session.
+    let full = if up.saturating_sub(kept) <= 5 {
+        format!(
+            "netwatch started {}, nothing recorded before this",
+            clock(up)
+        )
+    } else {
+        format!("nothing recorded before {}", clock(kept))
+    };
+    let short = format!(
+        "since {}",
+        clock(if up.saturating_sub(kept) <= 5 {
+            up
+        } else {
+            kept
+        })
+    );
+    let room = usize::from(blank - 1).saturating_sub(1);
+    let text = [full, short]
+        .into_iter()
+        .find(|s| crate::ui::text::width(s) <= room);
+    if let Some(text) = text {
+        f.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(t.text_muted))
+                .alignment(Alignment::Right),
+            Rect::new(plot.x, y, blank - 2, 1),
+        );
+    }
+    let buf = f.buffer_mut();
+    for y in plot.y..plot.bottom() {
+        buf[(plot.x + blank - 1, y)]
+            .set_symbol("│")
+            .set_style(Style::default().fg(t.border));
+    }
+}
+
 /// `rows` off the top of `area`, and what is left. Taken before a [`Layout`]
 /// runs, so that rows the content depends on are rows the solver cannot shrink.
 pub fn take_top(area: Rect, rows: u16) -> (Rect, Rect) {

@@ -835,6 +835,7 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
         app.graph_opts(),
     );
     let tx_h = plot.height - rx_h;
+    widgets::render_record_start(f, app, plot, plot.y + rx_h.max(1) - 1, agg_rx.len());
 
     // y-axis: peak at the top, zero on the shared line, peak again at the
     // bottom — the bottom half is tx growing downward, not a negative rate.
@@ -1499,7 +1500,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     let tracks = [
         (
             "throughput",
-            crate::graph::resample_to_window(&throughput, tick_ms, window_ms, slots),
+            crate::graph::resample_recorded(&throughput, tick_ms, window_ms, slots),
             t.rx_rate,
         ),
         (
@@ -1549,6 +1550,9 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
         // raw max, a single rtt excursion scaled every other sample to the
         // floor and the track read as a dead flat line.
         let max = crate::graph::robust_max(&data, 0.95);
+        // Blank before the first reading; a missed probe after it is not.
+        let first = data.iter().position(|v| *v > 0).unwrap_or(data.len());
+        let data = if i == 0 { &data[..] } else { &data[first..] };
         // Through the same entry point as the throughput chart, so a braille
         // column carries two consecutive samples here as it does there,
         // rather than one value doubled.
@@ -1560,7 +1564,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 width: plot_w,
                 height: 1,
             },
-            &data,
+            data,
             max,
             app.graph_style,
             color,

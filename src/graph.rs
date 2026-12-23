@@ -389,6 +389,23 @@ pub fn resample_to_window(
     out
 }
 
+/// [`resample_to_window`], without the slots older than the first sample. The
+/// renderers right-align, so what is left out is drawn blank.
+pub fn resample_recorded(
+    data: &[u64],
+    secs_per_sample: u64,
+    window_secs: u64,
+    slots: usize,
+) -> Vec<u64> {
+    let mut out = resample_to_window(data, secs_per_sample, window_secs, slots);
+    let covered = data.len() as u128 * u128::from(secs_per_sample.max(1));
+    if covered < u128::from(window_secs) {
+        let kept = (covered * slots as u128).div_ceil(u128::from(window_secs)) as usize;
+        out.drain(..slots.saturating_sub(kept));
+    }
+    out
+}
+
 /// A plotting ceiling that a single outlier cannot dominate.
 ///
 /// A raw `max()` is right for a series whose peak *is* the story. It is wrong
@@ -821,6 +838,7 @@ fn render_half(
         (GraphStyle::Bars, true) => render_bars_flipped(buf, area, data, max, color, opts),
         (GraphStyle::Dots, _) => {
             let ramp = fade_ramp(color, opts).unwrap_or_else(|| Ramp::flat(color));
+            let area = recorded(area, data.len());
             area_graph_with(
                 buf,
                 area,
@@ -831,6 +849,19 @@ fn render_half(
                 opts.baseline,
             );
         }
+    }
+}
+
+/// The right-hand part of `area` that `len` samples reach.
+///
+/// Columns older than the first sample stay blank. Drawn on the zero line,
+/// they said "no traffic" about minutes netwatch was not running.
+fn recorded(area: Rect, len: usize) -> Rect {
+    let width = len.div_ceil(2).min(usize::from(area.width)) as u16;
+    Rect {
+        x: area.right() - width,
+        width,
+        ..area
     }
 }
 
@@ -998,6 +1029,7 @@ fn render_dots(
         return;
     }
     let ramp = fade_ramp(color, opts).unwrap_or_else(|| Ramp::flat(color));
+    let area = recorded(area, data.len());
     area_graph_with(
         buf,
         area,
@@ -1851,7 +1883,7 @@ mod tests {
             let mut buf = Buffer::empty(area);
             match style {
                 GraphStyle::Bars => render_bars(&mut buf, area, &[10, 10, 10, 10], 10, base, opts),
-                GraphStyle::Dots => render_dots(&mut buf, area, &[10, 10, 10, 10], 10, base, opts),
+                GraphStyle::Dots => render_dots(&mut buf, area, &[10; 8], 10, base, opts),
             }
             assert_eq!(buf[(0, 0)].fg, base, "{style:?} dimmed a one-row sparkline");
         }
@@ -1879,7 +1911,7 @@ mod tests {
                 GraphStyle::Dots => render_dots(
                     &mut buf,
                     area,
-                    &[0, 0],
+                    &[0; 4],
                     100,
                     Color::Green,
                     GraphOpts::default(),
@@ -1958,6 +1990,39 @@ mod tests {
         let out = resample_to_window(&[7, 7, 7], 1, 60, 6);
         assert_eq!(out[..5], [0, 0, 0, 0, 0], "{out:?}");
         assert_eq!(out[5], 7, "{out:?}");
+    }
+
+    /// Time before the first sample is blank in both styles; a quiet second
+    /// after it is on the zero line.
+    #[test]
+    fn a_plot_starts_at_its_first_sample() {
+        let area = Rect::new(0, 0, 10, 4);
+        for style in [GraphStyle::Dots, GraphStyle::Bars] {
+            let data = vec![0u64; 3 * samples_per_column(style)];
+            let mut buf = Buffer::empty(area);
+            let rx_h = render_mirrored_with_max(
+                &mut buf,
+                area,
+                &data,
+                &data,
+                1,
+                style,
+                Color::Green,
+                Color::Blue,
+                GraphOpts::default(),
+            );
+            let line: Vec<bool> = (0..10)
+                .map(|x| buf[(x, rx_h - 1)].symbol() != " ")
+                .collect();
+            assert_eq!(
+                line,
+                [[false; 7].as_slice(), &[true; 3]].concat(),
+                "{style:?}"
+            );
+        }
+        assert_eq!(resample_recorded(&[0, 7, 0], 1, 60, 60), [0, 7, 0]);
+        assert_eq!(resample_recorded(&[7; 90], 1, 60, 60).len(), 60);
+        assert!(resample_recorded(&[], 1, 60, 60).is_empty());
     }
 
     /// The x-axis names the window the plot covers. It assumed braille
