@@ -1004,8 +1004,32 @@ fn upload_zeros(
     }
 }
 
+/// Bytes the kernel may hold for the load upload before the connection is
+/// ready to send them.
+#[cfg(target_os = "linux")]
+const UNSENT_LIMIT: u32 = 128 * 1024;
+
+/// Keep the load upload from running far ahead of the link.
+///
+/// Linux grows a socket's send buffer to 4 MB, which a 2 Mbit/s uplink needs
+/// 16 s to drain. Everything written before `stop_sending` has to arrive
+/// before the server answers, so the slowest uplinks, where bufferbloat is
+/// worst, ran out of `UPLOAD_BUDGET` and measured nothing. This bounds only
+/// the bytes not yet sent. The ones in flight are still up to congestion
+/// control, so a fast uplink fills as before, which a smaller SO_SNDBUF would
+/// prevent. Best effort: without it the test works as it used to.
+fn limit_unsent(tcp: &std::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(UNSENT_LIMIT) {
+        tracing::debug!("TCP_NOTSENT_LOWAT: {e}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tcp;
+}
+
 /// Connect to the first of `addrs` that answers, trying at most four and
-/// giving each at most 3 s of what is left before `deadline`.
+/// giving each at most 3 s of what is left before `deadline`. The connection
+/// comes back set up for the upload, by [`limit_unsent`].
 fn connect_first(
     addrs: &[SocketAddr],
     deadline: Instant,
@@ -1018,7 +1042,10 @@ fn connect_first(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(3));
         match std::net::TcpStream::connect_timeout(addr, wait) {
-            Ok(tcp) => return Ok(tcp),
+            Ok(tcp) => {
+                limit_unsent(&tcp);
+                return Ok(tcp);
+            }
             Err(e) => last = e,
         }
     }
@@ -1745,6 +1772,18 @@ mod tests {
         );
         assert!(head.contains(&format!("\r\nHost: {addr}\r\n")), "{head}");
         assert_eq!(body, 200_000);
+    }
+
+    /// Linux only: elsewhere the option is not set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_load_upload_keeps_little_unsent_data_in_the_kernel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addrs = [listener.local_addr().unwrap()];
+        let cancel = super::super::probe_io::Cancel::default();
+        let tcp = connect_first(&addrs, far(), &cancel).unwrap();
+        let limit = socket2::SockRef::from(&tcp).tcp_notsent_lowat().unwrap();
+        assert_eq!(limit, UNSENT_LIMIT);
     }
 
     #[test]

@@ -2,6 +2,14 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **The bufferbloat test now finishes on slow uplinks** (Linux). It uploads for 10 seconds,
+  but Linux could queue up to 4 MB more, which a 2 Mbit/s uplink takes 16 seconds to send. The
+  test then ended with "upload did not complete" and kept no reading. It now lets the kernel
+  hold at most 128 KB that is not yet on its way; fast uplinks are loaded as before.
+
 ## [1.0.2] - 2026-12-06
 
 1.0.1 was tagged but never published: the release stopped at its SBOM check, because
