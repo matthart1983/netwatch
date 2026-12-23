@@ -102,11 +102,13 @@ pub struct LiteState {
 /// job is "what left this machine", the biggest talker is the story.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EgressSort {
-    #[default]
     Volume,
     Active,
     Process,
     LastSeen,
+    /// What the policy has something to say about, then volume. With no
+    /// policy every row ranks alike, so this is volume.
+    #[default]
     Risk,
 }
 
@@ -193,6 +195,8 @@ pub struct AppUiState {
     /// name or remote host), so the fold survives re-sorting and the list
     /// churning between ticks.
     pub connection_collapsed: crate::ui::tree::FoldState,
+    /// Which programs' pids are folded on the Processes tab.
+    pub process_collapsed: crate::ui::tree::FoldState,
     /// Which process groups are folded in the *dashboard's* connections
     /// panel. Separate from `connection_collapsed`: that one is keyed by
     /// whatever the Connections tab is grouping by, which is a remote host
@@ -301,6 +305,7 @@ impl AppUiState {
             egress_show_history: false,
             egress_detail: false,
             connection_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
+            process_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             // Folded by default whatever the preference says: the panel is
             // eight rows tall and its question is "is anything wrong", which
             // the rollups answer. Expanding is one key away.

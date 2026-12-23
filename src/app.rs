@@ -1034,6 +1034,33 @@ impl App {
         }
     }
 
+    /// Collapse or expand the program under the cursor on Processes, from one
+    /// of its pids as well as its own row.
+    fn toggle_process_fold(&mut self) {
+        use crate::ui::processes::rows;
+        let at = self.ui.scroll.process_scroll;
+        let listed = rows(self);
+        let Some(name) = listed
+            .get(at.min(listed.len().saturating_sub(1)))
+            .map(|r| r.proc.process_name.clone())
+        else {
+            return;
+        };
+        let head = |rows: &[crate::ui::processes::ProcRow]| {
+            rows.iter()
+                .position(|r| r.collapsed.is_some() && r.proc.process_name == name)
+        };
+        // One pid folds nothing, so the key changes nothing.
+        if head(&listed).is_none() {
+            return;
+        }
+        if self.ui.process_collapsed.toggle(&name) {
+            if let Some(i) = head(&rows(self)) {
+                self.ui.scroll.process_scroll = i;
+            }
+        }
+    }
+
     /// Collapse or expand the Dense conns group under the cursor — from a
     /// child row as well as the header, like every other tree in netwatch.
     fn toggle_dense_fold(&mut self) {
@@ -2586,23 +2613,23 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                     Tab::Processes => {
                         let inner = crate::ui::processes::table_inner_area(
                             area,
-                            app.process_bandwidth.ranked().len(),
+                            crate::ui::processes::rows(app).len(),
                         );
                         if mouse.row > inner.y && mouse.row < inner.bottom() {
-                            let total = app.process_bandwidth.ranked().len();
+                            let rows = crate::ui::processes::rows(app);
+                            let total = rows.len();
                             let visible = inner.height.saturating_sub(1) as usize;
                             let selected =
                                 app.ui.scroll.process_scroll.min(total.saturating_sub(1));
-                            let top = if selected < visible {
-                                0
-                            } else {
-                                selected
-                                    .saturating_sub(visible / 2)
-                                    .min(total.saturating_sub(visible))
-                            };
+                            let top = crate::ui::processes::window_top(selected, total, visible);
                             let index = top + (mouse.row - inner.y - 1) as usize;
-                            if index < total {
+                            if let Some(row) = rows.get(index) {
                                 app.ui.scroll.process_scroll = index;
+                                // Clicking a program folds it, as on
+                                // Connections and Egress.
+                                if row.collapsed.is_some() {
+                                    app.ui.process_collapsed.toggle(&row.proc.process_name);
+                                }
                             }
                         }
                     }
@@ -2725,7 +2752,7 @@ fn scroll_tab(app: &mut App, delta: isize) {
                 clamp_scroll(app.ui.scroll.timeline_scroll, delta, usize::MAX);
         }
         Tab::Processes => {
-            let max = app.process_bandwidth.ranked().len().saturating_sub(1);
+            let max = crate::ui::processes::rows(app).len().saturating_sub(1);
             app.ui.scroll.process_scroll = clamp_scroll(app.ui.scroll.process_scroll, delta, max);
         }
         Tab::Diagnose if app.diagnose.show_coverage => {
@@ -3193,10 +3220,12 @@ fn handle_settings_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 if app.user_config.groups_start_collapsed {
                     app.ui.egress_collapsed.collapse_all();
                     app.ui.connection_collapsed.collapse_all();
+                    app.ui.process_collapsed.collapse_all();
                     app.ui.dense_collapsed.collapse_all();
                 } else {
                     app.ui.egress_collapsed.expand_all();
                     app.ui.connection_collapsed.expand_all();
+                    app.ui.process_collapsed.expand_all();
                     app.ui.dense_collapsed.expand_all();
                 }
                 app.ui.settings_status = Some(format!(
@@ -3957,6 +3986,9 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Connections => {
             app.toggle_connection_fold();
         }
+        KeyCode::Char(' ') if app.ui.current_tab == Tab::Processes => {
+            app.toggle_process_fold();
+        }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Dashboard => {
             app.toggle_dashboard_fold();
         }
@@ -3977,6 +4009,10 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         KeyCode::Char('z') if app.ui.current_tab == Tab::Connections => {
             app.ui.connection_collapsed.toggle_all();
             app.ui.scroll.connection_scroll = 0;
+        }
+        KeyCode::Char('z') if app.ui.current_tab == Tab::Processes => {
+            app.ui.process_collapsed.toggle_all();
+            app.ui.scroll.process_scroll = 0;
         }
         KeyCode::Char('z') if app.ui.current_tab == Tab::Dashboard => {
             app.ui.dashboard_collapsed.toggle_all();
@@ -4994,6 +5030,9 @@ mod tests {
                     state.column, 3,
                     "Interfaces default column should be 3 (RX/s)"
                 ),
+                Tab::Egress => {
+                    assert_eq!(state.column, 4, "Egress default column should be 4 (Risk)")
+                }
                 _ => assert_eq!(state.column, 0, "{:?} default column should be 0", tab),
             }
         }
@@ -6241,7 +6280,7 @@ mod conn_view_tests {
                     "{} {collapsed} {} {}",
                     group.key, group.rollup.conns, group.rollup.rx_rate
                 ),
-                ConnRow::Conn { conn } => {
+                ConnRow::Conn { conn, .. } => {
                     format!(
                         "{} {} {:?}",
                         conn.local_addr, conn.remote_addr, conn.rx_rate
@@ -6310,7 +6349,7 @@ mod conn_view_tests {
                     "{step}: no {title}"
                 );
             }
-            ConnRow::Conn { conn } => {
+            ConnRow::Conn { conn, .. } => {
                 let chosen = selected_connection(app).expect("the cursor is on a connection");
                 assert_eq!(chosen.local_addr, conn.local_addr, "{step}");
                 assert_eq!(chosen.remote_addr, conn.remote_addr, "{step}");

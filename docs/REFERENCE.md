@@ -885,6 +885,8 @@ start, so there is nothing to validate.
 | Key | Action |
 |-----|--------|
 | `↑` `↓` | Navigate |
+| `Space` | Fold or open the pids of the program under the cursor |
+| `z` | Fold or open every program |
 | `e` | Export connections to JSON + CSV |
 
 ### Egress

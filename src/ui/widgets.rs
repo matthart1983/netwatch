@@ -1362,6 +1362,14 @@ pub fn socket_verdict_concern(v: crate::diagnose::detectors::SocketVerdict) -> u
     }
 }
 
+/// A verdict worth moving a row for: the ones [`socket_verdict_chip`] colours
+/// as a warning or an error. A receiver-limited socket is a fact about the
+/// peer, and ranking it over busier rows would bury them for nothing.
+pub fn needs_attention(v: crate::diagnose::detectors::SocketVerdict) -> bool {
+    use crate::diagnose::detectors::SocketVerdict as V;
+    socket_verdict_concern(v) >= socket_verdict_concern(V::Congestion)
+}
+
 /// Columns [`hint_spans`] will occupy for `hints`.
 fn hint_width(hints: &[Hint]) -> usize {
     hints

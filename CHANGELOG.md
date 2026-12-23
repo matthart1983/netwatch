@@ -10,6 +10,14 @@ All notable changes to NetWatch will be documented in this file.
   that means warning. Received is now blue and sent violet; keys and the active tab take the
   accent. Protocol names, share bars and packet dumps no longer borrow the status colours, and
   the dashboard's DNS and gateway tracks turn amber or red only while an issue is open on them.
+- **Rows that need attention come first.** Connections and Processes put a socket with a
+  bufferbloat, congestion, retransmit-burst or zero-window verdict at the top and name the
+  verdict. Egress opens on the `risk` order, so a destination the policy did not expect is
+  above the busy ones; with no policy that is still volume. Picking a sort order overrides it
+  on Processes and Egress.
+- **Identical rows fold.** Under `group: process` and `group: remote`, sockets to one address and
+  port in one state are one `×N` row with their rates added up; `group: none` still lists each.
+  On Processes a program's pids are one row, opened with `space` or a click, and `z` opens all.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
   accent marks what can be pressed.
 

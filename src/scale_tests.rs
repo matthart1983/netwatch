@@ -504,7 +504,7 @@ fn ten_thousand_rows_render_true_count() {
     let listed: Vec<RowKey> = rows
         .iter()
         .map(|r| match r {
-            ConnRow::Conn { conn } => row_key(conn),
+            ConnRow::Conn { conn, .. } => row_key(conn),
             ConnRow::Parent { .. } => panic!("a group header under group: none"),
         })
         .collect();

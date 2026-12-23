@@ -2,6 +2,7 @@ use crate::app::{App, AttributionStatus, ConnectionGroup, ConnectionStateFilter}
 use crate::collectors::connections::AttributionSource;
 use crate::collectors::connections::{has_stream_key, Connection};
 use crate::collectors::traceroute::TracerouteStatus;
+use crate::diagnose::detectors::SocketVerdict;
 use crate::sort::{case_insensitive_key, ip_sort_key, SortColumn, TabSortState, TotalF64};
 use crate::ui::text::truncate_end as truncate;
 use crate::ui::widgets;
@@ -706,10 +707,125 @@ pub struct ConnRollup {
     /// True when every member was attributed by the kernel (PKTAP / eBPF),
     /// so the parent can carry the same `◉` the children would.
     pub kernel_attributed: bool,
+    /// The worst socket verdict inside that asks to be looked at.
+    pub attention: Option<SocketVerdict>,
 }
 
-/// A group's children are indices into the view's table.
-pub type ConnGroup = crate::ui::tree::Group<ConnRollup, usize>;
+/// The sockets one child row stands for: the same program talking to the same
+/// address and port, in the same state.
+///
+/// Drawn one row each they were identical lines, since the only thing telling
+/// them apart is a local port the table does not show. `group: none` still
+/// lists every socket.
+pub struct ConnFold {
+    /// The socket the row's actions act on, as an index into the view's
+    /// table: the one with the worst verdict, then the lowest local address,
+    /// so the choice holds still while rates move.
+    lead: usize,
+    /// Every socket in the row, the lead included.
+    members: Vec<usize>,
+    /// Summed over the members that have one.
+    rx_rate: Option<f64>,
+    tx_rate: Option<f64>,
+    /// The best handshake round trip, as a group's is.
+    rtt_us: Option<f64>,
+    /// Summed, so a socket losing packets shows whichever one leads.
+    retransmits: u64,
+    out_of_order: u64,
+    /// Distinct owning processes.
+    pids: usize,
+    attention: Option<SocketVerdict>,
+}
+
+impl ConnFold {
+    fn new(conns: &[Connection], verdicts: &[Option<SocketVerdict>], members: Vec<usize>) -> Self {
+        let sum = |of: fn(&Connection) -> Option<f64>| {
+            members
+                .iter()
+                .filter_map(|&i| of(&conns[i]))
+                .reduce(|a, b| a + b)
+        };
+        let concern = |i: usize| verdicts[i].map_or(0, widgets::socket_verdict_concern);
+        let lead = members
+            .iter()
+            .copied()
+            .min_by_key(|&i| (Reverse(concern(i)), conns[i].local_addr.as_str(), i))
+            .expect("a row stands for at least one socket");
+        Self {
+            lead,
+            rx_rate: sum(|c| c.rx_rate),
+            tx_rate: sum(|c| c.tx_rate),
+            rtt_us: members
+                .iter()
+                .filter_map(|&i| conns[i].handshake_rtt_us)
+                .min_by(f64::total_cmp),
+            retransmits: members
+                .iter()
+                .map(|&i| u64::from(conns[i].retransmits))
+                .sum(),
+            out_of_order: members
+                .iter()
+                .map(|&i| u64::from(conns[i].out_of_order))
+                .sum(),
+            pids: members
+                .iter()
+                .filter_map(|&i| conns[i].pid)
+                .collect::<BTreeSet<u32>>()
+                .len(),
+            attention: verdicts[lead],
+            members,
+        }
+    }
+}
+
+/// Fold a group's sockets into rows, the ones that need attention first and
+/// otherwise in the order they came. `by_rate` is for a caller whose order is
+/// busiest-first: a row's rate is a sum its first socket does not predict.
+///
+/// A socket with no peer is left alone: two listeners read the same here and
+/// are different ports.
+fn fold_sockets(
+    conns: &[Connection],
+    verdicts: &[Option<SocketVerdict>],
+    children: Vec<usize>,
+    by_rate: bool,
+) -> Vec<ConnFold> {
+    let mut index: std::collections::HashMap<(&str, &str, &str, &str), usize> =
+        std::collections::HashMap::new();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for i in children {
+        let c = &conns[i];
+        if is_wildcard(&c.remote_addr) {
+            rows.push(vec![i]);
+            continue;
+        }
+        let key = (
+            c.process_name.as_deref().unwrap_or(""),
+            c.remote_addr.as_str(),
+            c.protocol.as_str(),
+            c.state.as_str(),
+        );
+        let at = *index.entry(key).or_insert_with(|| {
+            rows.push(Vec::new());
+            rows.len() - 1
+        });
+        rows[at].push(i);
+    }
+    let mut folds: Vec<ConnFold> = rows
+        .into_iter()
+        .map(|members| ConnFold::new(conns, verdicts, members))
+        .collect();
+    folds.sort_by_key(|f| {
+        (
+            Reverse(f.attention.map_or(0, widgets::socket_verdict_concern)),
+            by_rate.then(|| Reverse(TotalF64(f.rx_rate.unwrap_or(0.0)))),
+        )
+    });
+    folds
+}
+
+/// A group's children are the rows its sockets fold into.
+pub type ConnGroup = crate::ui::tree::Group<ConnRollup, ConnFold>;
 
 /// One line of the Connections table.
 pub enum ConnRow<'a> {
@@ -719,6 +835,9 @@ pub enum ConnRow<'a> {
     },
     Conn {
         conn: &'a Connection,
+        /// What else the row stands for. `None` under `group: none`, where a
+        /// row is one socket.
+        fold: Option<&'a ConnFold>,
     },
 }
 
@@ -767,7 +886,11 @@ fn dominant_state(conns: &[&Connection]) -> (String, usize) {
         .unwrap_or_else(|| ("—".to_string(), conns.len()))
 }
 
-fn rollup(key_is_process: bool, conns: &[&Connection]) -> ConnRollup {
+fn rollup(
+    key_is_process: bool,
+    conns: &[&Connection],
+    attention: Option<SocketVerdict>,
+) -> ConnRollup {
     let facets = if key_is_process {
         let pids: BTreeSet<u32> = conns.iter().filter_map(|c| c.pid).collect();
         pids.len()
@@ -798,6 +921,7 @@ fn rollup(key_is_process: bool, conns: &[&Connection]) -> ConnRollup {
                     AttributionSource::Pktap | AttributionSource::Ebpf
                 )
             }),
+        attention,
     }
 }
 
@@ -878,7 +1002,12 @@ impl ConnView {
         let (groups, flat) = if matches!(group, ConnectionGroup::None) {
             (Vec::new(), order)
         } else {
-            (group_rows(&conns, order, group), Vec::new())
+            let sockets = app.diagnose.sampler.socket_verdicts(&conns);
+            let verdicts: Vec<Option<SocketVerdict>> = conns
+                .iter()
+                .map(|c| sockets.for_row(c).filter(|v| widgets::needs_attention(*v)))
+                .collect();
+            (group_rows(&conns, &verdicts, order, group), Vec::new())
         };
 
         let capturing = app.packet_collector.is_capturing();
@@ -909,6 +1038,7 @@ impl ConnView {
                 .iter()
                 .map(|&i| ConnRow::Conn {
                     conn: &self.conns[i],
+                    fold: None,
                 })
                 .collect();
         }
@@ -919,7 +1049,8 @@ impl ConnView {
                     ConnRow::Parent { group, collapsed }
                 }
                 crate::ui::tree::Row::Child { item, .. } => ConnRow::Conn {
-                    conn: &self.conns[*item],
+                    conn: &self.conns[item.lead],
+                    fold: Some(item),
                 },
             })
             .collect()
@@ -966,9 +1097,14 @@ fn connections_sort(app: &App) -> Option<TabSortState> {
 
 /// `order`'s rows bucketed by process or remote host. `order` is sorted by
 /// the group key then by rate, so first-seen bucket order is the order the user
-/// asked for; only the rollup-level ranking is left, and busiest-first is what
-/// a rate column is for.
-fn group_rows(conns: &[Connection], order: Vec<usize>, mode: ConnectionGroup) -> Vec<ConnGroup> {
+/// asked for; only the rollup-level ranking is left: groups with a socket that
+/// needs attention, then busiest-first, which is what a rate column is for.
+fn group_rows(
+    conns: &[Connection],
+    verdicts: &[Option<SocketVerdict>],
+    order: Vec<usize>,
+    mode: ConnectionGroup,
+) -> Vec<ConnGroup> {
     let key_is_process = matches!(mode, ConnectionGroup::Process);
     let buckets = crate::ui::tree::group_by_str(order, |&i| {
         let c = &conns[i];
@@ -984,9 +1120,12 @@ fn group_rows(conns: &[Connection], order: Vec<usize>, mode: ConnectionGroup) ->
         .map(|(key, children)| {
             members.clear();
             members.extend(children.iter().map(|&i| &conns[i]));
+            let children = fold_sockets(conns, verdicts, children, key_is_process);
+            // Sorted worst first, so the first row's is the group's.
+            let attention = children.first().and_then(|f| f.attention);
             ConnGroup {
                 key: key.to_string(),
-                rollup: rollup(key_is_process, &members),
+                rollup: rollup(key_is_process, &members, attention),
                 children,
             }
         })
@@ -994,6 +1133,11 @@ fn group_rows(conns: &[Connection], order: Vec<usize>, mode: ConnectionGroup) ->
     groups.sort_by_cached_key(|g| {
         let (lowered, key) = case_insensitive_key(&g.key);
         (
+            Reverse(
+                g.rollup
+                    .attention
+                    .map_or(0, widgets::socket_verdict_concern),
+            ),
             Reverse(TotalF64(g.rollup.rx_rate + g.rollup.tx_rate)),
             lowered,
             key.to_string(),
@@ -1021,7 +1165,7 @@ pub fn selected_connection(app: &App) -> Option<Connection> {
     let view = current_view(app);
     let rows = view.rows(&app.ui.connection_collapsed);
     match selected_row(app, &rows)? {
-        ConnRow::Conn { conn } => Some((*conn).clone()),
+        ConnRow::Conn { conn, .. } => Some((*conn).clone()),
         ConnRow::Parent { .. } => None,
     }
 }
@@ -1124,7 +1268,10 @@ fn render_connection_table(
     let no_rates = widgets::capture_failure(app).is_some()
         && view.rate_coverage.is_none_or(|(rated, _)| rated == 0)
         && rows.iter().all(|r| match r {
-            ConnRow::Conn { conn } => {
+            ConnRow::Conn {
+                fold: Some(fold), ..
+            } => fold.rx_rate.is_none() && fold.tx_rate.is_none() && fold.rtt_us.is_none(),
+            ConnRow::Conn { conn, fold: None } => {
                 conn.rx_rate.is_none() && conn.tx_rate.is_none() && conn.handshake_rtt_us.is_none()
             }
             ConnRow::Parent { .. } => true,
@@ -1204,9 +1351,17 @@ fn render_connection_table(
             1.0
         };
         match row {
-            ConnRow::Conn { conn } => {
-                render_conn_row(f, app, inner, row_y, conn, is_selected, row_alpha, cols)
-            }
+            ConnRow::Conn { conn, fold } => render_conn_row(
+                f,
+                app,
+                inner,
+                row_y,
+                conn,
+                fold.as_deref(),
+                is_selected,
+                row_alpha,
+                cols,
+            ),
             ConnRow::Parent { group, collapsed } => render_group_row(
                 f,
                 app,
@@ -1372,6 +1527,19 @@ fn render_group_row(
         })
         .unwrap_or_else(|| "—".into());
 
+    // Why the group is where it is. A verdict first, since that is what moved
+    // it to the top.
+    let (reason, reason_style) = match r.attention {
+        Some(v) => {
+            let chip = widgets::socket_verdict_chip(t, v);
+            (v.label(), chip.style.bold())
+        }
+        // Amber, not red: a retransmit count with no baseline to compare
+        // against is something to look at, not something known to be wrong.
+        None if r.degraded => ("retransmits", Style::default().fg(t.status_warn)),
+        None => ("", Style::default()),
+    };
+
     let mut spans: Vec<Span> = vec![
         // The chevron stays on the selected row: fold state is information
         // the selection highlight already conveys separately, and swapping it
@@ -1407,18 +1575,8 @@ fn render_group_row(
         ),
         Span::raw(" "),
         Span::styled(
-            format!(
-                "{:<width$}",
-                cell(if r.degraded { "retransmits" } else { "" }, cols.app),
-                width = cols.app
-            ),
-            // Amber, not red: a retransmit count with no baseline to compare
-            // against is something to look at, not something known to be wrong.
-            Style::default().fg(if r.degraded {
-                t.status_warn
-            } else {
-                t.text_muted
-            }),
+            format!("{:<width$}", cell(reason, cols.app), width = cols.app),
+            reason_style,
         ),
     ];
 
@@ -1480,24 +1638,32 @@ fn render_conn_row(
     inner: Rect,
     row_y: u16,
     conn: &Connection,
+    fold: Option<&ConnFold>,
     is_selected: bool,
     row_alpha: f32,
     cols: ConnCols,
 ) {
     let t = &app.theme;
     let state_color = conn_state_color(&conn.state, t);
-    let active = matches!(
-        (conn.rx_rate, conn.tx_rate),
-        (Some(r), _) if r > 0.0
-    ) || matches!(conn.tx_rate, Some(r) if r > 0.0);
+    let (rx_rate, tx_rate, rtt_us) = fold
+        .map_or((conn.rx_rate, conn.tx_rate, conn.handshake_rtt_us), |f| {
+            (f.rx_rate, f.tx_rate, f.rtt_us)
+        });
+    let same = fold.map_or(1, |f| f.members.len());
+    let (retransmits, out_of_order) = fold.map_or(
+        (u64::from(conn.retransmits), u64::from(conn.out_of_order)),
+        |f| (f.retransmits, f.out_of_order),
+    );
+    let active = rx_rate.unwrap_or(0.0) > 0.0 || tx_rate.unwrap_or(0.0) > 0.0;
     // Lit when the flow is carrying traffic, dim otherwise. An idle row's dot
     // used to be cyan, so the gutter was a column of colour that said nothing.
     let dot_color = if active { t.neutral() } else { t.text_muted };
 
-    let pid_str = conn
-        .pid
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "—".into());
+    let pid_str = match (fold.map_or(1, |f| f.pids), conn.pid) {
+        (n, _) if n > 1 => format!("{n} pids"),
+        (_, Some(p)) => p.to_string(),
+        (_, None) => "—".into(),
+    };
     let process = conn.process_name.as_deref().unwrap_or("—");
     // Under a tree, the parent row already names the group. Restating it on
     // every child is what made the flat table unreadable — `claude` eleven
@@ -1517,11 +1683,10 @@ fn render_conn_row(
         Some(r) => crate::ui::widgets::format_bytes_rate(r),
         None => crate::ui::widgets::NO_VALUE.to_string(),
     };
-    let rx_str = rate(conn.rx_rate);
-    let tx_str = rate(conn.tx_rate);
+    let rx_str = rate(rx_rate);
+    let tx_str = rate(tx_rate);
 
-    let rtt_str = conn
-        .handshake_rtt_us
+    let rtt_str = rtt_us
         .map(|us| {
             let ms = us / 1000.0;
             if ms < 1.0 {
@@ -1579,18 +1744,14 @@ fn render_conn_row(
                         .map(|(_, p)| p.to_string())
                         .unwrap_or_default();
                     let w = cols.remote.saturating_sub(4);
-                    if port.is_empty() {
-                        format!("    {:<w$}", truncate(host, w))
+                    let name = if port.is_empty() {
+                        host.to_string()
                     } else {
-                        let port = truncate(&format!(":{port}"), w);
-                        format!("    {port:<w$}")
-                    }
+                        format!(":{port}")
+                    };
+                    format!("    {}", counted(&name, same, w))
                 }
-                _ => format!(
-                    "{:<w$}",
-                    truncate(&conn.remote_addr, cols.remote),
-                    w = cols.remote
-                ),
+                _ => counted(&conn.remote_addr, same, cols.remote),
             },
             Style::default().fg(t.text_primary),
         ),
@@ -1622,24 +1783,34 @@ fn render_conn_row(
     // its fixed 12-char width when one is present. "↻N" tells operators
     // at a glance that the flow has TCP retransmits without widening
     // the row layout. OOO without retransmits gets "↹N" in muted color.
-    let state_cell = if conn.retransmits > 0 {
+    let attention = fold.and_then(|f| f.attention);
+    let state_cell = if let Some(v) = attention {
+        // Only an established socket has a verdict, so the state says less
+        // than the verdict that put the row first.
+        cell(v.label(), STATE_COL)
+    } else if retransmits > 0 {
         format!(
             "{} ↻{}",
             crate::ui::widgets::state_label(&conn.state),
-            conn.retransmits
+            retransmits
         )
-    } else if conn.out_of_order > 0 {
+    } else if out_of_order > 0 {
         format!(
             "{} ↹{}",
             crate::ui::widgets::state_label(&conn.state),
-            conn.out_of_order
+            out_of_order
         )
     } else {
         // The same word the group row above it uses. This arm alone printed
         // the kernel's `ESTABLISHED` under a parent reading `estab`.
         crate::ui::widgets::state_label(&conn.state)
     };
-    let state_span_color = if conn.retransmits > 0 || conn.out_of_order > 0 {
+    let state_span_color = if let Some(v) = attention {
+        widgets::socket_verdict_chip(t, v)
+            .style
+            .fg
+            .unwrap_or(t.status_warn)
+    } else if retransmits > 0 || out_of_order > 0 {
         t.status_warn
     } else {
         state_color
@@ -1689,6 +1860,18 @@ fn render_conn_row(
     f.render_widget(para, row_area);
 }
 
+/// `name` in `w` columns, with `×N` after it when the row stands for several
+/// sockets. The name gives way, never the count.
+fn counted(name: &str, n: usize, w: usize) -> String {
+    let count = if n > 1 {
+        format!(" ×{n}")
+    } else {
+        String::new()
+    };
+    let room = w.saturating_sub(crate::ui::text::width(&count));
+    format!("{:<w$}", format!("{}{count}", truncate(name, room)))
+}
+
 fn connection_age(app: &App, conn: &Connection) -> String {
     use crate::collectors::connections::ConnectionKey;
     let key = ConnectionKey {
@@ -1721,14 +1904,19 @@ fn render_detail_strip(f: &mut Frame, app: &App, view: &ConnView, rows: &[ConnRo
     let selected = selected_row(app, rows);
 
     let title_left = match selected {
-        Some(ConnRow::Conn { conn: c }) => {
+        Some(ConnRow::Conn { conn: c, fold }) => {
             let proc = c.process_name.as_deref().unwrap_or("—");
             let host = host_only(&c.remote_addr);
             format!(
-                " detail  {}  pid {}  → {} ",
+                " detail  {}  pid {}  → {}{} ",
                 proc,
                 c.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
                 host,
+                // The pane is one socket's; say so when the row is several.
+                match fold.map_or(1, |f| f.members.len()) {
+                    1 => String::new(),
+                    n => format!("  1 of {n} sockets"),
+                }
             )
         }
         // A group header has no single flow to detail, so the title carries
@@ -1776,7 +1964,7 @@ fn render_detail_strip(f: &mut Frame, app: &App, view: &ConnView, rows: &[ConnRo
         );
     };
     let conn = match selected {
-        Some(ConnRow::Conn { conn }) => conn,
+        Some(ConnRow::Conn { conn, .. }) => conn,
         Some(ConnRow::Parent { group, collapsed }) => {
             render_group_detail(f, app, view, group, *collapsed, inner);
             return;
@@ -1823,7 +2011,7 @@ fn group_members<'a>(
     by_remote: bool,
 ) -> Vec<GroupMember<'a>> {
     let mut members: Vec<GroupMember<'a>> = Vec::new();
-    for &i in &group.children {
+    for &i in group.children.iter().flat_map(|f| &f.members) {
         let c = &view.conns[i];
         let key = if by_remote {
             c.remote_addr.clone()
@@ -2534,13 +2722,18 @@ mod tests {
             .into_iter()
             .map(|(key, children)| {
                 let refs: Vec<&Connection> = children.iter().collect();
-                let rollup = rollup(true, &refs);
+                let rollup = rollup(true, &refs, None);
                 let start = conns.len();
                 conns.extend(children);
                 ConnGroup {
                     key: key.into(),
                     rollup,
-                    children: (start..conns.len()).collect(),
+                    children: fold_sockets(
+                        &conns,
+                        &vec![None; conns.len()],
+                        (start..conns.len()).collect(),
+                        true,
+                    ),
                 }
             })
             .collect();
@@ -2573,7 +2766,7 @@ mod tests {
         b.pid = Some(11);
         b.rx_rate = Some(50.0);
         b.handshake_rtt_us = Some(2000.0);
-        let r = rollup(true, &[&a, &b]);
+        let r = rollup(true, &[&a, &b], None);
         assert_eq!(r.conns, 2);
         assert_eq!(r.facets, 2, "two distinct pids");
         assert_eq!(r.rx_rate, 150.0);
@@ -2590,7 +2783,7 @@ mod tests {
         let a = conn("curl", "ESTABLISHED", "1.2.3.4:443");
         let mut b = conn("curl", "ESTABLISHED", "5.6.7.8:443");
         b.retransmits = 3;
-        assert!(rollup(true, &[&a, &b]).degraded);
+        assert!(rollup(true, &[&a, &b], None).degraded);
     }
 
     /// UDP rows carry an empty state. Counting them would make "" the winner
@@ -2607,6 +2800,80 @@ mod tests {
         let (state, n) = dominant_state(&[&udp, &udp]);
         assert_eq!(state, "—");
         assert_eq!(n, 2);
+    }
+
+    fn folds_of(conns: &[Connection], verdicts: &[Option<SocketVerdict>]) -> Vec<ConnFold> {
+        fold_sockets(conns, verdicts, (0..conns.len()).collect(), true)
+    }
+
+    /// `claude` filled eleven rows with one address. Sockets a reader cannot
+    /// tell apart are one row, and that row adds them up.
+    #[test]
+    fn sockets_that_read_the_same_are_one_row() {
+        let mut table: Vec<Connection> = (0..3)
+            .map(|i| {
+                let mut c = conn("claude", "ESTABLISHED", "1.2.3.4:443");
+                c.local_addr = format!("10.0.0.2:5000{i}");
+                c.pid = Some(10 + i);
+                c.rx_rate = Some(100.0);
+                c.retransmits = i;
+                c
+            })
+            .collect();
+        table.push(conn("claude", "TIME_WAIT", "1.2.3.4:443"));
+        table.push(conn("claude", "ESTABLISHED", "1.2.3.4:80"));
+        let folds = folds_of(&table, &[None; 5]);
+        let sizes: Vec<usize> = folds.iter().map(|f| f.members.len()).collect();
+        assert_eq!(sizes, [3, 1, 1], "another state or port is another row");
+        assert_eq!(folds[0].rx_rate, Some(300.0));
+        assert_eq!(folds[0].retransmits, 3, "not only the lead's");
+        assert_eq!(folds[0].pids, 3);
+        assert_eq!(folds[0].tx_rate, None, "unmeasured is not zero");
+    }
+
+    /// Two listeners read `0.0.0.0:*` here and are different ports.
+    #[test]
+    fn sockets_with_no_peer_do_not_fold() {
+        let table = vec![
+            conn("nginx", "LISTEN", "0.0.0.0:*"),
+            conn("nginx", "LISTEN", "0.0.0.0:*"),
+        ];
+        assert_eq!(folds_of(&table, &[None; 2]).len(), 2);
+    }
+
+    /// A row that needs attention leads its group, its group leads the table
+    /// whatever the rates say, and the row's actions act on the bad socket.
+    #[test]
+    fn a_socket_in_trouble_comes_first() {
+        let mut busy = conn("firefox", "ESTABLISHED", "9.9.9.9:443");
+        busy.rx_rate = Some(1e9);
+        let quiet = conn("ncat", "ESTABLISHED", "1.1.1.1:22");
+        let mut fine = conn("ncat", "ESTABLISHED", "10.88.0.3:9000");
+        fine.local_addr = "10.0.0.2:1".into();
+        let mut bad = fine.clone();
+        bad.local_addr = "10.0.0.2:2".into();
+        let table = vec![busy, quiet, fine, bad];
+        let verdicts = [None, None, None, Some(SocketVerdict::Bufferbloat)];
+        let groups = group_rows(
+            &table,
+            &verdicts,
+            (0..table.len()).collect(),
+            ConnectionGroup::Process,
+        );
+        assert_eq!(groups[0].key, "ncat");
+        assert_eq!(groups[0].rollup.attention, Some(SocketVerdict::Bufferbloat));
+        assert_eq!(groups[0].children[0].lead, 3);
+        assert_eq!(groups[0].children[0].members, [2, 3]);
+        assert_eq!(groups[1].rollup.attention, None);
+    }
+
+    /// The count is what makes the row true, so a long address gives way.
+    #[test]
+    fn a_long_name_is_cut_before_its_count() {
+        assert_eq!(counted("1.2.3.4:443", 1, 14), "1.2.3.4:443   ");
+        let cut = counted("[2001:db8::1:2:3]:443", 12, 14);
+        assert!(cut.ends_with(" ×12"), "{cut:?}");
+        assert_eq!(crate::ui::text::width(&cut), 14);
     }
 
     #[test]
@@ -2672,7 +2939,7 @@ mod tests {
             "row 0 is the header, not the connection beneath it"
         );
         match &rows[1] {
-            ConnRow::Conn { conn } => assert_eq!(conn.remote_addr, "1.2.3.4:443"),
+            ConnRow::Conn { conn, .. } => assert_eq!(conn.remote_addr, "1.2.3.4:443"),
             ConnRow::Parent { .. } => panic!("row 1 should be the connection"),
         }
     }
@@ -2790,7 +3057,33 @@ mod tests {
         groups
             .into_iter()
             .map(|(key, children)| {
-                let locals = children.iter().map(|c| c.local_addr.clone()).collect();
+                // Sockets that read the same are one row, where the first of
+                // them stood, or by the sum when the order is by rate.
+                let mut rows = crate::ui::tree::group_by(children, |c: &&Connection| {
+                    let alone = if is_wildcard(&c.remote_addr) {
+                        c.local_addr.as_str()
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{:?} {} {} {} {alone}",
+                        c.process_name, c.remote_addr, c.protocol, c.state
+                    )
+                });
+                if by_process {
+                    rows.sort_by(|a, b| {
+                        // `fold`, since an empty `sum` is -0.0 and sorts
+                        // below a measured zero.
+                        let rx = |r: &(String, Vec<&Connection>)| -> f64 {
+                            r.1.iter().filter_map(|c| c.rx_rate).fold(0.0, |a, b| a + b)
+                        };
+                        cmp_f64(rx(a), rx(b)).reverse()
+                    });
+                }
+                let locals = rows
+                    .iter()
+                    .flat_map(|(_, sockets)| sockets.iter().map(|c| c.local_addr.clone()))
+                    .collect();
                 (key, locals)
             })
             .collect()
@@ -2815,6 +3108,7 @@ mod tests {
                     let locals = g
                         .children
                         .iter()
+                        .flat_map(|f| &f.members)
                         .map(|&i| view.conns[i].local_addr.clone())
                         .collect();
                     (g.key.clone(), locals)

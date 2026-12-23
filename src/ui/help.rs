@@ -394,6 +394,11 @@ const FULL_HELP: &[Section] = &[
         scope: Scope::Tab(Tab::Processes),
         keys: &[
             ("↑↓ / j/k", "Scroll process list"),
+            (
+                "space",
+                "Fold/expand the pids of the program under the cursor (or click it)",
+            ),
+            ("z", "Fold/expand every program"),
             ("e", "Export connections to JSON + CSV"),
         ],
     },

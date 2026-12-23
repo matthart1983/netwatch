@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use crate::app::App;
+use crate::collectors::connections::Connection;
 use crate::collectors::process_bandwidth::ProcessBandwidth;
+use crate::diagnose::detectors::SocketVerdict;
 use crate::sort::{apply_direction, cmp_case_insensitive, cmp_f64, SortColumn, TabSortState};
 use crate::ui::text::truncate_end as truncate;
 use crate::ui::widgets;
@@ -26,32 +28,205 @@ pub const DEFAULT_SORT: TabSortState = TabSortState {
 };
 
 pub fn sort(procs: &mut [ProcessBandwidth], column: usize, ascending: bool) {
+    procs.sort_by(|a, b| compare(a, b, column, ascending));
+}
+
+fn compare(
+    a: &ProcessBandwidth,
+    b: &ProcessBandwidth,
+    column: usize,
+    ascending: bool,
+) -> std::cmp::Ordering {
     let col_name = COLUMNS.get(column).map(|c| c.name).unwrap_or("");
-    procs.sort_by(|a, b| {
-        let ord = match col_name {
-            "Process" => cmp_case_insensitive(&a.process_name, &b.process_name),
-            "PID" => a.pid.cmp(&b.pid),
-            "Conns" => a.connection_count.cmp(&b.connection_count),
-            "Rx Rate" => cmp_f64(a.rx_rate, b.rx_rate),
-            "Tx Rate" => cmp_f64(a.tx_rate, b.tx_rate),
-            "Total Rate" => cmp_f64(a.rx_rate + a.tx_rate, b.rx_rate + b.tx_rate),
-            "Rx Total" => a.rx_bytes.cmp(&b.rx_bytes),
-            "Tx Total" => a.tx_bytes.cmp(&b.tx_bytes),
-            "RTT" => cmp_f64(
-                a.rtt_ms.unwrap_or(f64::INFINITY),
-                b.rtt_ms.unwrap_or(f64::INFINITY),
-            ),
-            "CPU%" => cmp_f64(a.cpu_percent.unwrap_or(0.0), b.cpu_percent.unwrap_or(0.0)),
-            _ => std::cmp::Ordering::Equal,
+    let ord = match col_name {
+        "Process" => cmp_case_insensitive(&a.process_name, &b.process_name),
+        "PID" => a.pid.cmp(&b.pid),
+        "Conns" => a.connection_count.cmp(&b.connection_count),
+        "Rx Rate" => cmp_f64(a.rx_rate, b.rx_rate),
+        "Tx Rate" => cmp_f64(a.tx_rate, b.tx_rate),
+        "Total Rate" => cmp_f64(a.rx_rate + a.tx_rate, b.rx_rate + b.tx_rate),
+        "Rx Total" => a.rx_bytes.cmp(&b.rx_bytes),
+        "Tx Total" => a.tx_bytes.cmp(&b.tx_bytes),
+        "RTT" => cmp_f64(
+            a.rtt_ms.unwrap_or(f64::INFINITY),
+            b.rtt_ms.unwrap_or(f64::INFINITY),
+        ),
+        "CPU%" => cmp_f64(a.cpu_percent.unwrap_or(0.0), b.cpu_percent.unwrap_or(0.0)),
+        _ => std::cmp::Ordering::Equal,
+    };
+    // Ties keep one order from tick to tick. An idle machine is all
+    // ties — every rate is zero — and the collector's map order under
+    // them reshuffled the table once a second with the cursor on a
+    // different process each time.
+    apply_direction(ord, ascending)
+        .then_with(|| cmp_case_insensitive(&a.process_name, &b.process_name))
+        .then_with(|| a.pid.cmp(&b.pid))
+}
+
+/// One row of the table: a program, or one of its pids.
+///
+/// A program with several pids used to take a row for each, so seven copies
+/// of one name pushed the next program off the list. They fold under one row
+/// that adds them up, and `space` opens it.
+pub struct ProcRow {
+    /// The figures the row draws. Summed when it stands for several pids, and
+    /// `pid` is then the lowest of them.
+    pub proc: ProcessBandwidth,
+    pids: Vec<Option<u32>>,
+    /// The worst socket verdict that asks to be looked at.
+    attention: Option<SocketVerdict>,
+    /// `Some` on a row that opens.
+    pub collapsed: Option<bool>,
+    /// Indented under the program above it.
+    child: bool,
+}
+
+impl ProcRow {
+    fn one(proc: ProcessBandwidth, attention: Option<SocketVerdict>, child: bool) -> Self {
+        Self {
+            pids: vec![proc.pid],
+            proc,
+            attention,
+            collapsed: None,
+            child,
+        }
+    }
+
+    fn owns(&self, c: &Connection) -> bool {
+        self.pids.contains(&c.pid)
+            && crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid)
+                == self.proc.process_name
+    }
+
+    fn pid_cell(&self) -> String {
+        match (self.pids.len(), self.proc.pid) {
+            (n, _) if n > 1 => format!("{n} pids"),
+            (_, Some(pid)) => pid.to_string(),
+            (_, None) => widgets::NO_VALUE.into(),
+        }
+    }
+
+    fn concern(&self) -> u8 {
+        self.attention.map_or(0, widgets::socket_verdict_concern)
+    }
+}
+
+fn sum_of(pids: &[ProcessBandwidth]) -> ProcessBandwidth {
+    let first = &pids[0];
+    ProcessBandwidth {
+        process_name: first.process_name.clone(),
+        pid: pids.iter().filter_map(|p| p.pid).min(),
+        rx_bytes: pids.iter().map(|p| p.rx_bytes).sum(),
+        tx_bytes: pids.iter().map(|p| p.tx_bytes).sum(),
+        rx_rate: pids.iter().map(|p| p.rx_rate).sum(),
+        tx_rate: pids.iter().map(|p| p.tx_rate).sum(),
+        connection_count: pids.iter().map(|p| p.connection_count).sum(),
+        rtt_ms: pids.iter().filter_map(|p| p.rtt_ms).min_by(f64::total_cmp),
+        cpu_percent: pids
+            .iter()
+            .filter_map(|p| p.cpu_percent)
+            .reduce(|a, b| a + b),
+    }
+}
+
+/// The table's rows, in the order drawn. The renderer, the mouse and the keys
+/// all read this one list.
+pub fn rows(app: &App) -> Vec<ProcRow> {
+    let conns = app.connection_collector.connections();
+    let verdicts = app.diagnose.sampler.socket_verdicts(&conns);
+    let mut worst: HashMap<(String, Option<u32>), SocketVerdict> = HashMap::new();
+    for c in conns.iter() {
+        let Some(v) = verdicts.for_row(c).filter(|v| widgets::needs_attention(*v)) else {
+            continue;
         };
-        // Ties keep one order from tick to tick. An idle machine is all
-        // ties — every rate is zero — and the collector's map order under
-        // them reshuffled the table once a second with the cursor on a
-        // different process each time.
-        apply_direction(ord, ascending)
-            .then_with(|| cmp_case_insensitive(&a.process_name, &b.process_name))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
+        let name = crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid);
+        let at = worst.entry((name, c.pid)).or_insert(v);
+        *at = worse(*at, v);
+    }
+    build_rows(
+        app.process_bandwidth.ranked(),
+        &worst,
+        app.ui
+            .sort_states
+            .get(&crate::app::Tab::Processes)
+            .copied()
+            .unwrap_or(DEFAULT_SORT),
+        &app.ui.process_collapsed,
+    )
+}
+
+fn worse(a: SocketVerdict, b: SocketVerdict) -> SocketVerdict {
+    if widgets::socket_verdict_concern(b) > widgets::socket_verdict_concern(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn build_rows(
+    ranked: &[ProcessBandwidth],
+    worst: &HashMap<(String, Option<u32>), SocketVerdict>,
+    order: TabSortState,
+    fold: &crate::ui::tree::FoldState,
+) -> Vec<ProcRow> {
+    let attention = |p: &ProcessBandwidth| worst.get(&(p.process_name.clone(), p.pid)).copied();
+    // An order the reader picked is kept as picked. Only the one the tab
+    // opens on puts trouble first.
+    let pinned = order == DEFAULT_SORT;
+    let cmp = |a: &ProcRow, b: &ProcRow| {
+        let pin = if pinned {
+            b.concern().cmp(&a.concern())
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        pin.then_with(|| compare(&a.proc, &b.proc, order.column, order.ascending))
+    };
+
+    let mut programs: Vec<(ProcRow, Vec<ProcRow>)> =
+        crate::ui::tree::group_by_str(ranked.iter(), |p| p.process_name.as_str())
+            .into_iter()
+            .map(|(name, pids)| {
+                if let [only] = pids[..] {
+                    return (ProcRow::one(only.clone(), attention(only), false), vec![]);
+                }
+                let pids: Vec<ProcessBandwidth> = pids.into_iter().cloned().collect();
+                let head = ProcRow {
+                    proc: sum_of(&pids),
+                    pids: pids.iter().map(|p| p.pid).collect(),
+                    attention: pids.iter().filter_map(attention).reduce(worse),
+                    collapsed: Some(fold.is_collapsed(name)),
+                    child: false,
+                };
+                let mut children: Vec<ProcRow> = pids
+                    .into_iter()
+                    .map(|p| {
+                        let v = attention(&p);
+                        ProcRow::one(p, v, true)
+                    })
+                    .collect();
+                children.sort_by(cmp);
+                (head, children)
+            })
+            .collect();
+    programs.sort_by(|a, b| cmp(&a.0, &b.0));
+    programs
+        .into_iter()
+        .flat_map(|(head, children)| {
+            let open = head.collapsed == Some(false);
+            std::iter::once(head).chain(children.into_iter().filter(move |_| open))
+        })
+        .collect()
+}
+
+/// First row drawn, so the cursor stays on screen.
+pub fn window_top(selected: usize, total: usize, visible: usize) -> usize {
+    if selected < visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible / 2)
+            .min(total.saturating_sub(visible))
+    }
 }
 
 /// Rows the drill-in panel needs: its borders, a header and five remotes.
@@ -90,18 +265,14 @@ pub fn table_inner_area(area: Rect, rows: usize) -> Rect {
     )
 }
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let chunks = layout_chunks(area, app.process_bandwidth.ranked().len());
+    let rows = rows(app);
+    let chunks = layout_chunks(area, rows.len());
     widgets::render_attribution_header(f, app, chunks[0], vec![]);
     render_sort_chips(f, app, chunks[1]);
 
-    let mut ranked = app.process_bandwidth.ranked().to_vec();
-    if let Some(state) = app.ui.sort_states.get(&crate::app::Tab::Processes) {
-        sort(&mut ranked, state.column, state.ascending);
-    }
-
-    render_process_table(f, app, &ranked, chunks[2]);
-    render_drill_in(f, app, &ranked, chunks[3]);
-    render_footer(f, app, chunks[4]);
+    render_process_table(f, app, &rows, chunks[2]);
+    render_drill_in(f, app, &rows, chunks[3]);
+    render_footer(f, app, &rows, chunks[4]);
 }
 
 // ── Sort chip row (reflects current sort state) ─────────────
@@ -164,9 +335,9 @@ fn render_sort_chips(f: &mut Frame, app: &App, area: Rect) {
     let ranked = app.process_bandwidth.ranked();
     let total_socks: u32 = ranked.iter().map(|p| p.connection_count).sum();
     let summary = format!(
-        "{} procs  {} sockets   s opens picker",
-        ranked.len(),
-        total_socks
+        "{}  {}   s opens picker",
+        widgets::plural(ranked.len(), "pid"),
+        sockets(total_socks)
     );
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let total = area.width as usize;
@@ -220,7 +391,7 @@ const fn col(header: &'static str, width: usize, right: bool, needs_capture: boo
     }
 }
 
-const COLS: [Col; 9] = [
+const COLS: [Col; 10] = [
     col("process", 18, false, false),
     // `pid_max` on a 64-bit kernel is 4194304: seven digits.
     col("pid", 8, true, false),
@@ -231,14 +402,16 @@ const COLS: [Col; 9] = [
     col("tx total", 9, true, true),
     col("rtt", 7, true, true),
     col("cpu", 7, true, false),
+    col("verdict", 13, false, false),
 ];
+const VERDICT: usize = 9;
 
 /// True when capture is off and no process has a rate, a total or a round
 /// trip to show: the five columns that need packets would be `–` on every
 /// row, so the table leaves them out and its title says why.
-fn rates_unavailable(app: &App, ranked: &[ProcessBandwidth]) -> bool {
+fn rates_unavailable(app: &App, rows: &[ProcRow]) -> bool {
     widgets::capture_failure(app).is_some()
-        && ranked.iter().all(|p| {
+        && rows.iter().map(|r| &r.proc).all(|p| {
             p.rx_rate < 1.0
                 && p.tx_rate < 1.0
                 && p.rx_bytes == 0
@@ -252,12 +425,14 @@ fn rates_unavailable(app: &App, ranked: &[ProcessBandwidth]) -> bool {
 /// The capture columns go when nothing can fill them. Then, while the row is
 /// wider than the table, the session totals and the round trip go — in that
 /// order, the least-read first — so `cpu` at the right-hand end is never the
-/// column that falls off, as it was at 80 columns.
-fn visible_cols(no_rates: bool, width: usize) -> [bool; COLS.len()] {
+/// column that falls off, as it was at 80 columns. `verdict` is there only
+/// while a process has one, and says why that row is at the top.
+fn visible_cols(no_rates: bool, verdicts: bool, width: usize) -> [bool; COLS.len()] {
     let mut keep = [true; COLS.len()];
     for (k, c) in keep.iter_mut().zip(&COLS) {
         *k = !no_rates || !c.needs_capture;
     }
+    keep[VERDICT] = verdicts;
     let total = |keep: &[bool; COLS.len()]| -> usize {
         2 + COLS
             .iter()
@@ -276,10 +451,16 @@ fn visible_cols(no_rates: bool, width: usize) -> [bool; COLS.len()] {
     keep
 }
 
-fn render_process_table(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: Rect) {
+fn render_process_table(f: &mut Frame, app: &App, rows: &[ProcRow], area: Rect) {
     let t = &app.theme;
-    let no_rates = rates_unavailable(app, ranked);
-    let keep = visible_cols(no_rates, usize::from(area.width.saturating_sub(4)));
+    let no_rates = rates_unavailable(app, rows);
+    let verdicts = rows.iter().any(|r| r.attention.is_some());
+    let keep = visible_cols(
+        no_rates,
+        verdicts,
+        usize::from(area.width.saturating_sub(4)),
+    );
+    let programs = rows.iter().filter(|r| !r.child).count();
 
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
@@ -289,9 +470,9 @@ fn render_process_table(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], a
         .title(
             Line::from(Span::styled(
                 if no_rates {
-                    format!(" {} · rates and rtt need capture ", ranked.len())
+                    format!(" {programs} · rates and rtt need capture ")
                 } else {
-                    format!(" {} ", ranked.len())
+                    format!(" {programs} ")
                 },
                 Style::default().fg(t.text_muted),
             ))
@@ -321,18 +502,12 @@ fn render_process_table(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], a
     );
 
     let visible = inner.height.saturating_sub(1) as usize;
-    let max_idx = ranked.len().saturating_sub(1);
+    let max_idx = rows.len().saturating_sub(1);
     let selected = app.ui.scroll.process_scroll.min(max_idx);
-    let window_top = if selected < visible {
-        0
-    } else {
-        selected
-            .saturating_sub(visible / 2)
-            .min(ranked.len().saturating_sub(visible))
-    };
+    let window_top = window_top(selected, rows.len(), visible);
 
-    let rendered = ranked.iter().skip(window_top).take(visible).count();
-    for (i, proc) in ranked.iter().skip(window_top).take(visible).enumerate() {
+    let rendered = rows.iter().skip(window_top).take(visible).count();
+    for (i, row) in rows.iter().skip(window_top).take(visible).enumerate() {
         let row_y = inner.y + 1 + i as u16;
         let abs_idx = window_top + i;
         let is_selected = abs_idx == selected;
@@ -341,10 +516,10 @@ fn render_process_table(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], a
         } else {
             1.0
         };
-        render_process_row(f, app, inner, row_y, proc, is_selected, row_alpha, keep);
+        render_process_row(f, app, inner, row_y, row, is_selected, row_alpha, keep);
     }
 
-    if ranked.is_empty() {
+    if rows.is_empty() {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "  No process traffic — waiting for data",
@@ -360,12 +535,13 @@ fn render_process_row(
     app: &App,
     inner: Rect,
     row_y: u16,
-    proc: &ProcessBandwidth,
+    row: &ProcRow,
     is_selected: bool,
     row_alpha: f32,
     keep: [bool; COLS.len()],
 ) {
     let t = &app.theme;
+    let proc = &row.proc;
     let active = proc.rx_rate > 0.0 || proc.tx_rate > 0.0;
     // Muted text on the selected row would be invisible in the `terminal`
     // theme, where muted text and the selection ground are both ANSI 8: the
@@ -402,14 +578,14 @@ fn render_process_row(
         None => (widgets::NO_VALUE.to_string(), muted),
     };
     // In `COLS` order.
-    let cells: [(String, Color); 9] = [
-        (proc.process_name.clone(), t.text_primary),
-        (
-            proc.pid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| widgets::NO_VALUE.into()),
-            secondary,
-        ),
+    let cells: [(String, Color); COLS.len()] = [
+        if row.child {
+            // The row above has the name.
+            (String::new(), t.text_primary)
+        } else {
+            (proc.process_name.clone(), t.text_primary)
+        },
+        (row.pid_cell(), secondary),
         (proc.connection_count.to_string(), secondary),
         (
             widgets::format_bytes_rate(proc.rx_rate),
@@ -429,10 +605,32 @@ fn render_process_row(
         ),
         (rtt_str, rtt_color),
         (cpu_str, cpu_color),
+        match row.attention {
+            Some(v) => (
+                v.label().to_string(),
+                widgets::socket_verdict_chip(t, v)
+                    .style
+                    .fg
+                    .unwrap_or(t.status_warn),
+            ),
+            None => (String::new(), muted),
+        },
     ];
     let mut spans = vec![Span::styled(
-        if is_selected { "▸ " } else { "● " },
-        Style::default().fg(if is_selected { t.brand } else { dot_color }),
+        // The chevron stays under the cursor, as in Connections: it says
+        // whether the row is open.
+        match row.collapsed {
+            Some(true) => "▶ ",
+            Some(false) => "▼ ",
+            None if is_selected => "▸ ",
+            None if row.child => "  ",
+            None => "● ",
+        },
+        Style::default().fg(if is_selected || row.collapsed.is_some() {
+            t.brand
+        } else {
+            dot_color
+        }),
     )];
     spans.extend(
         COLS.iter()
@@ -475,23 +673,18 @@ fn render_process_row(
 
 // ── Drill-in panel ──────────────────────────────────────────
 
-fn render_drill_in(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: Rect) {
+fn render_drill_in(f: &mut Frame, app: &App, rows: &[ProcRow], area: Rect) {
     let t = &app.theme;
-    let max_idx = ranked.len().saturating_sub(1);
-    let selected_idx = app.ui.scroll.process_scroll.min(max_idx);
-    let selected = ranked.get(selected_idx);
+    let max_idx = rows.len().saturating_sub(1);
+    let selected_row = rows.get(app.ui.scroll.process_scroll.min(max_idx));
+    let selected = selected_row.map(|r| &r.proc);
 
-    let title_left = match selected {
-        Some(p) => format!(
-            " {}  pid {} ",
-            p.process_name,
-            p.pid
-                .map(|x| x.to_string())
-                .unwrap_or_else(|| widgets::NO_VALUE.into())
-        ),
+    let title_left = match selected_row {
+        Some(r) if r.pids.len() > 1 => format!(" {}  {} ", r.proc.process_name, r.pid_cell()),
+        Some(r) => format!(" {}  pid {} ", r.proc.process_name, r.pid_cell()),
         None => " detail ".to_string(),
     };
-    let no_rates = rates_unavailable(app, ranked);
+    let no_rates = rates_unavailable(app, rows);
     let title_right = match selected {
         Some(p) if no_rates => format!(" {}  ↑↓ to switch ", sockets(p.connection_count)),
         Some(p) => format!(
@@ -524,7 +717,7 @@ fn render_drill_in(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: 
         return;
     }
 
-    let Some(proc) = selected else {
+    let Some(row) = selected_row else {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "no process selected",
@@ -545,22 +738,16 @@ fn render_drill_in(f: &mut Frame, app: &App, ranked: &[ProcessBandwidth], area: 
         ])
         .split(inner);
 
-    render_top_remotes(f, app, cols[0], proc, no_rates);
-    render_socket_states(f, app, cols[1], proc);
+    render_top_remotes(f, app, cols[0], row, no_rates);
+    render_socket_states(f, app, cols[1], row);
     // Without capture there is no per-process rate to plot: an empty chart
     // over `peak 0  avg 0  p99 0` claimed a measurement that was never made.
     if !no_rates {
-        render_chart(f, app, cols[2], proc);
+        render_chart(f, app, cols[2], row);
     }
 }
 
-fn render_top_remotes(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    proc: &ProcessBandwidth,
-    no_rates: bool,
-) {
+fn render_top_remotes(f: &mut Frame, app: &App, area: Rect, row: &ProcRow, no_rates: bool) {
     let t = &app.theme;
     // Label, a nine-column figure, and a gap before the socket states.
     let label_w = (area.width as usize).saturating_sub(13).max(8);
@@ -583,12 +770,7 @@ fn render_top_remotes(
     // report identical traffic. host -> (rate B/s, connection count).
     let mut per_host: HashMap<String, (f64, u32)> = HashMap::new();
     for c in conns.iter() {
-        let conn_name =
-            crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid);
-        if conn_name != proc.process_name {
-            continue;
-        }
-        if c.pid != proc.pid {
+        if !row.owns(c) {
             continue;
         }
         let host = host_only(&c.remote_addr);
@@ -693,7 +875,7 @@ fn socket_state_row(state: &str) -> &'static str {
     }
 }
 
-fn render_socket_states(f: &mut Frame, app: &App, area: Rect, proc: &ProcessBandwidth) {
+fn render_socket_states(f: &mut Frame, app: &App, area: Rect, row: &ProcRow) {
     let t = &app.theme;
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -706,12 +888,7 @@ fn render_socket_states(f: &mut Frame, app: &App, area: Rect, proc: &ProcessBand
     let conns = app.connection_collector.connections();
     let mut counts: HashMap<&'static str, u32> = HashMap::new();
     for c in conns.iter() {
-        let conn_name =
-            crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid);
-        if conn_name != proc.process_name {
-            continue;
-        }
-        if c.pid != proc.pid {
+        if !row.owns(c) {
             continue;
         }
         *counts.entry(socket_state_row(&c.state)).or_insert(0) += 1;
@@ -772,17 +949,28 @@ fn render_socket_states(f: &mut Frame, app: &App, area: Rect, proc: &ProcessBand
 ///
 /// It was one rx plot under a bare `rx 60s` with `peak avg p99` on the last
 /// row — a different chart from every other one in the app.
-fn render_chart(f: &mut Frame, app: &App, area: Rect, proc: &ProcessBandwidth) {
+fn render_chart(f: &mut Frame, app: &App, area: Rect, row: &ProcRow) {
     let t = &app.theme;
+    let proc = &row.proc;
     if area.width < 8 || area.height < 3 {
         return;
     }
 
-    let key = (proc.process_name.clone(), proc.pid);
+    // Newest samples line up: a pid that started later has a shorter history.
     let series = |map: &HashMap<(String, Option<u32>), std::collections::VecDeque<u64>>| {
-        map.get(&key)
-            .map(|b| b.iter().copied().collect::<Vec<u64>>())
-            .unwrap_or_default()
+        let mut sum: Vec<u64> = Vec::new();
+        for pid in &row.pids {
+            let Some(history) = map.get(&(proc.process_name.clone(), *pid)) else {
+                continue;
+            };
+            if history.len() > sum.len() {
+                sum.splice(0..0, std::iter::repeat_n(0, history.len() - sum.len()));
+            }
+            for (total, v) in sum.iter_mut().rev().zip(history.iter().rev()) {
+                *total += v;
+            }
+        }
+        sum
     };
     let rx = series(&app.caches.top_proc_rx_history);
     let tx = series(&app.caches.top_proc_tx_history);
@@ -889,12 +1077,18 @@ fn render_chart(f: &mut Frame, app: &App, area: Rect, proc: &ProcessBandwidth) {
 
 // ── helpers ─────────────────────────────────────────────────
 
-fn render_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = vec![
+fn render_footer(f: &mut Frame, app: &App, rows: &[ProcRow], area: Rect) {
+    let mut hints = Vec::new();
+    // Only while a program has pids to fold.
+    if rows.iter().any(|r| r.collapsed.is_some()) {
+        hints.push(widgets::hint("space", "fold"));
+        hints.push(widgets::hint("z", "fold all"));
+    }
+    hints.extend([
         widgets::hint("s", "sort"),
         widgets::hint("e", "export csv"),
         widgets::hint("↵", "connections"),
-    ];
+    ]);
     widgets::render_footer(f, app, area, hints);
 }
 
@@ -970,7 +1164,7 @@ mod tests {
                     &app,
                     area,
                     0,
-                    &proc,
+                    &super::ProcRow::one(proc.clone(), None, false),
                     false,
                     1.0,
                     [true; super::COLS.len()],
@@ -990,6 +1184,87 @@ mod tests {
         assert_eq!(fg_at("idle"), t.text_primary);
         assert_eq!(fg_at("42"), t.text_secondary);
         assert_eq!(fg_at(crate::ui::widgets::NO_VALUE), t.text_muted);
+    }
+
+    fn pb(name: &str, pid: u32, rate: f64) -> super::ProcessBandwidth {
+        super::ProcessBandwidth {
+            process_name: name.into(),
+            pid: Some(pid),
+            rx_bytes: 10,
+            tx_bytes: 0,
+            rx_rate: rate,
+            tx_rate: 0.0,
+            connection_count: 2,
+            rtt_ms: Some(f64::from(pid)),
+            cpu_percent: None,
+        }
+    }
+
+    fn listed(rows: &[super::ProcRow]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|r| (r.proc.process_name.clone(), r.pid_cell()))
+            .collect()
+    }
+
+    /// Seven `claude` rows are one, which adds them up, and opening it lists
+    /// them. A program with one pid has nothing to fold.
+    #[test]
+    fn a_programs_pids_fold_under_one_row() {
+        use crate::ui::tree::FoldState;
+        let ranked = [
+            pb("curl", 1, 50.0),
+            pb("claude", 2, 30.0),
+            pb("claude", 3, 40.0),
+        ];
+        let none = std::collections::HashMap::new();
+        let build = |fold| super::build_rows(&ranked, &none, super::DEFAULT_SORT, &fold);
+
+        let folded = build(FoldState::new(true));
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            listed(&folded),
+            [pair("claude", "2 pids"), pair("curl", "1")]
+        );
+        assert_eq!(folded[0].proc.rx_rate, 70.0);
+        assert_eq!(folded[0].proc.connection_count, 4);
+        assert_eq!(folded[0].proc.rtt_ms, Some(2.0), "the best, not a sum");
+        assert_eq!(folded[1].collapsed, None);
+
+        let open = build(FoldState::new(false));
+        assert_eq!(
+            listed(&open),
+            [
+                pair("claude", "2 pids"),
+                pair("claude", "3"),
+                pair("claude", "2"),
+                pair("curl", "1")
+            ]
+        );
+    }
+
+    /// Trouble leads the order the tab opens on. An order the reader picked
+    /// is left as picked.
+    #[test]
+    fn trouble_comes_first_until_the_reader_picks_an_order() {
+        use crate::diagnose::detectors::SocketVerdict;
+        let ranked = [pb("curl", 1, 50.0), pb("ncat", 2, 1.0)];
+        let worst = std::collections::HashMap::from([(
+            ("ncat".to_string(), Some(2)),
+            SocketVerdict::Bufferbloat,
+        )]);
+        let fold = crate::ui::tree::FoldState::new(true);
+        let first = |order| {
+            super::build_rows(&ranked, &worst, order, &fold)[0]
+                .proc
+                .process_name
+                .clone()
+        };
+        assert_eq!(first(super::DEFAULT_SORT), "ncat");
+        let by_rx = crate::sort::TabSortState {
+            column: 3,
+            ascending: false,
+        };
+        assert_eq!(first(by_rx), "curl");
     }
 
     /// The drill-in chart is the Interfaces chart: both rates in the header,
@@ -1013,13 +1288,14 @@ mod tests {
             rtt_ms: None,
             cpu_percent: None,
         };
+        let row = super::ProcRow::one(proc, None, false);
         let key = ("curl".to_string(), Some(1));
         let width = 80u16;
         let draw = |app: &crate::app::App| {
             let area = Rect::new(0, 0, width, 6);
             let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
             terminal
-                .draw(|f| super::render_chart(f, app, area, &proc))
+                .draw(|f| super::render_chart(f, app, area, &row))
                 .unwrap();
             let buf = terminal.backend().buffer().clone();
             (0..6u16)

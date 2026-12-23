@@ -68,8 +68,10 @@ pub const COLUMNS: &[crate::sort::SortColumn] = &[
     crate::sort::SortColumn { name: "Risk" },
 ];
 
+/// Risk, so a destination the policy did not expect is at the top without
+/// being asked for.
 pub const DEFAULT_SORT: crate::sort::TabSortState = crate::sort::TabSortState {
-    column: 0,
+    column: 4,
     ascending: false,
 };
 
@@ -175,11 +177,15 @@ pub fn visible_rows(app: &App) -> Vec<EgressRow<'_>> {
         if dests.is_empty() {
             continue;
         }
-        // Destinations always by volume then dwell — within one process the
-        // question is always "what did it talk to most".
+        // Within one process the question is "what did it talk to most", so
+        // volume then dwell. The risk order puts what the policy objects to
+        // above that, or the row that raised the process is buried in it.
+        let by_risk = app.ui.egress_sort == EgressSort::Risk;
         dests.sort_by(|a, b| {
-            b.1.bytes_out
-                .cmp(&a.1.bytes_out)
+            let rank = |d: &ScoredDest<'_>| if by_risk { verdict_rank(&d.2) } else { 0 };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.1.bytes_out.cmp(&a.1.bytes_out))
                 .then_with(|| b.1.count.cmp(&a.1.count))
         });
         groups.push((profile, dests));
@@ -1315,6 +1321,13 @@ mod tests {
         // "all precise" renders only when every counter is zero, so a
         // non-zero drift count is exactly what suppresses it.
         assert!(t.drift > 0);
+    }
+
+    /// The picker marks `DEFAULT_SORT` as the current order and the table is
+    /// drawn in `EgressSort::default()`, so they have to be the same one.
+    #[test]
+    fn the_default_order_is_the_one_the_picker_marks() {
+        assert_eq!(EgressSort::ALL[DEFAULT_SORT.column], EgressSort::default());
     }
 
     /// The sort picker hands back an index into `COLUMNS`; `app.rs` turns that
