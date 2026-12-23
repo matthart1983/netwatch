@@ -90,6 +90,12 @@ pub struct NetwatchConfig {
     #[serde(default = "default_graph_fade")]
     pub graph_fade: bool,
 
+    /// Whether graphs glide between samples. When `false` they are drawn
+    /// once a refresh and step from one to the next, which sends less to the
+    /// terminal: for a slow link, or a reader who would rather nothing moved.
+    #[serde(default = "default_graph_motion")]
+    pub graph_motion: bool,
+
     /// Sandbox enforcement mode — `"on"` (best-effort, default),
     /// `"strict"` (refuse to start if the platform backend can't apply),
     /// or `"off"` (skip sandboxing entirely). CLI flags `--no-sandbox`
@@ -285,6 +291,10 @@ fn default_graph_style() -> String {
 }
 
 /// On: the gradient is what makes a filled area read as depth.
+fn default_graph_motion() -> bool {
+    true
+}
+
 fn default_graph_fade() -> bool {
     true
 }
@@ -329,6 +339,7 @@ impl Default for NetwatchConfig {
             view: default_view(),
             graph_style: default_graph_style(),
             graph_fade: default_graph_fade(),
+            graph_motion: default_graph_motion(),
             diagnose_record_episodes: default_record_episodes(),
             record_uptime: default_record_uptime(),
             third_party_probes: default_third_party_probes(),
@@ -3144,6 +3155,7 @@ api_only = 1
             view: "dense".into(),
             graph_style: "bars".into(),
             graph_fade: false,
+            graph_motion: false,
             sandbox: "strict".into(),
             tls_keylog_path: "/tmp/sslkeylog.txt".into(),
             egress_violation_cooldown_secs: 120,

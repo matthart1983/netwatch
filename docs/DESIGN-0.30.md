@@ -270,6 +270,12 @@ Flattening it deletes the vocabulary and paints every nominal hop amber.
 - Scale toggle: linear / log, key `t` or `l`, current state named in the panel
   metadata (`t scale log`).
 - Peak and mean in the panel metadata, not overlaid on the plot.
+- Between samples a plot moves from the last picture to the next at a constant
+  speed (`graph::motion`), so its newest column arrives with the sample after.
+  A change that no new sample explains, a selection or a scale, is immediate.
+  In-row plots carry their row's subject, so a row that moves takes its plot
+  with it. A slot gets every sample that touches it, and a time axis ends at
+  `App::graph_now`, never at the real clock: both are what keep it even.
 - A steady flow must not render as a solid wall. If autoscaling to peak
   produces one, the scale is wrong, not the data.
 

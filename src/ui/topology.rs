@@ -872,7 +872,7 @@ fn render_hops(f: &mut Frame, app: &App, path: &Path, area: Rect) {
                 ..rect
             };
             let samples: Vec<u64> = series.iter().flatten().map(|v| (v * 1e3) as u64).collect();
-            sparkline(f, t, plot, &samples);
+            sparkline(f, t, plot, &h.ip, &samples);
         }
     }
 }
@@ -909,7 +909,7 @@ fn bar_cells(stretch: Option<(f64, f64)>, total: f64, w: usize) -> (usize, usize
 
 /// The newest samples, two to a column, against the right edge of `area`.
 /// Nothing is drawn where there are none yet.
-fn sparkline(f: &mut Frame, t: &Theme, area: Rect, samples: &[u64]) {
+fn sparkline(f: &mut Frame, t: &Theme, area: Rect, host: &Option<String>, samples: &[u64]) {
     let cols = (samples.len() / 2).min(usize::from(area.width));
     let samples = &samples[samples.len() - cols * 2..];
     let Some(max) = samples.iter().max().filter(|&&m| m > 0) else {
@@ -921,7 +921,15 @@ fn sparkline(f: &mut Frame, t: &Theme, area: Rect, samples: &[u64]) {
         ..area
     };
     let ramp = crate::graph::Ramp::flat(t.neutral());
-    crate::graph::area_graph(f.buffer_mut(), area, samples, *max, &ramp, false);
+    crate::graph::area_graph_moving(
+        f.buffer_mut(),
+        area,
+        samples,
+        crate::graph::settled(*max),
+        &ramp,
+        false,
+        crate::graph::Motion::keyed(host),
+    );
 }
 
 // ── the lists ───────────────────────────────────────────────
@@ -1247,7 +1255,7 @@ fn render_selected(f: &mut Frame, app: &App, area: Rect, peer: &Peer, seen: Opti
 fn render_open_conns(f: &mut Frame, app: &App, area: Rect, ip: &str) {
     let t = &app.theme;
     let muted = Style::default().fg(t.text_muted);
-    let now = Instant::now();
+    let now = app.graph_now();
     let spans: Vec<(Instant, Option<Instant>)> = app
         .connection_timeline
         .tracked

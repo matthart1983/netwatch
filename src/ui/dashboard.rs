@@ -463,14 +463,19 @@ fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, probe_secs: u
         usize::from(spark_w),
     );
     let drawn = data.len() as u16;
+    let motion = crate::graph::Motion::keyed(("health", area.x, area.y)).scrolling(
+        std::time::Duration::from_secs(probe_secs),
+        std::time::Duration::from_secs(KPI_WINDOW_SECS),
+        usize::from(spark_w) * crate::graph::samples_per_column(app.graph_style),
+    );
     crate::graph::render_bucketed_with_max(
         f,
         Rect::new(area.x + spark_w - drawn, area.y + 1, drawn, 1),
         &data,
-        crate::graph::robust_max(&data, 0.95),
+        crate::graph::settled(crate::graph::robust_max(&data, 0.95)),
         app.graph_style,
         if alarmed { r.severity } else { t.neutral() },
-        app.graph_opts(),
+        app.graph_opts().moving(motion),
     );
 }
 
@@ -1815,7 +1820,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     let tick_ms = app.user_config.refresh_rate_ms.max(1);
     let probe_ms = tick_ms * crate::app::HEALTH_PROBE_TICKS as u64;
     let window_ms = slots as u64 * tick_ms;
-    let now = std::time::Instant::now();
+    let now = app.graph_now();
     let tracks = [
         (
             "throughput",
@@ -1881,7 +1886,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
         // A ceiling one outlier cannot own — see `graph::robust_max`. With a
         // raw max, a single rtt excursion scaled every other sample to the
         // floor and the track read as a dead flat line.
-        let max = crate::graph::robust_max(&data, 0.95);
+        let max = crate::graph::settled(crate::graph::robust_max(&data, 0.95));
         // Blank before the first reading; a missed probe after it is not.
         let first = data.iter().position(|v| *v > 0).unwrap_or(data.len());
         let data = if i == 0 { &data[..] } else { &data[first..] };

@@ -581,7 +581,14 @@ fn bucket_history(data: &[u64]) -> Vec<u64> {
 
 /// Row sparkline, rendered through the shared graph module so it follows the
 /// app-wide bars/dots setting like every other chart.
-fn draw_sparkline(f: &mut Frame, app: &App, x: u16, y: u16, data: &[u64], color: Color) {
+fn draw_sparkline(
+    f: &mut Frame,
+    app: &App,
+    (x, y): (u16, u16),
+    subject: &impl std::hash::Hash,
+    data: &[u64],
+    color: Color,
+) {
     if data.is_empty() {
         return;
     }
@@ -593,7 +600,8 @@ fn draw_sparkline(f: &mut Frame, app: &App, x: u16, y: u16, data: &[u64], color:
         app.graph_style,
         color,
         app.theme.status_warn,
-        app.graph_opts(),
+        app.graph_opts()
+            .moving(crate::graph::Motion::keyed(subject)),
     );
 }
 
@@ -1056,8 +1064,8 @@ fn render_table(f: &mut Frame, app: &App, l: &Layout, paused: bool) {
         draw_sparkline(
             f,
             app,
-            l.x_spark,
-            y,
+            (l.x_spark, y),
+            &(&talker.process, &talker.remote_addr),
             &talker.history,
             if selected { t.rx_rate } else { t.text_muted },
         );

@@ -1400,6 +1400,11 @@ fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, a
     let column = |age: u64| (slot(age) / per_column) as u16;
     let limit = h.threshold.map(|l| (l * 1000.0) as u64);
     let max = data.iter().copied().chain(limit).max().unwrap_or(0).max(1);
+    let motion = crate::graph::Motion::default().scrolling(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(window),
+        slots,
+    );
     let start = column(first);
     let turn = if h.opened > window {
         start
@@ -1410,17 +1415,13 @@ fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, a
         if from < to {
             crate::graph::render_with_max(
                 f,
-                Rect {
-                    x: plot.x + from,
-                    width: to - from,
-                    ..plot
-                },
-                &data[usize::from(from) * per_column..usize::from(to) * per_column],
+                plot,
+                &data,
                 max,
                 style,
                 color,
                 color,
-                opts,
+                opts.moving(motion).clipped(from, to),
             );
         }
     }

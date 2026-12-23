@@ -488,7 +488,7 @@ fn render_table(f: &mut Frame, app: &App, rows: &[InterfaceTraffic], at: usize, 
                 &iface.tx_history.iter().copied().collect::<Vec<_>>(),
             );
             let at = Rect::new(inner.x + x, inner.y + 1 + y as u16, w, 1);
-            crate::ui::processes::render_spark(f, app, at, &both);
+            crate::ui::processes::render_spark(f, app, at, &iface.name, &both);
         }
     }
 
@@ -716,8 +716,8 @@ fn render_signal(
     let plot = Rect::new(inner.x, inner.y, inner.width - VALUE, inner.height - 1);
     let slots = usize::from(plot.width) * crate::graph::samples_per_column(app.graph_style);
     let data: Vec<u64> = history.iter().copied().collect();
-    let tick = (app.user_config.refresh_rate_ms / 1000).max(1);
-    let data = crate::graph::resample_recorded(&data, tick, SIGNAL_SECS, slots);
+    let tick = app.user_config.refresh_rate_ms.max(1);
+    let data = crate::graph::resample_recorded(&data, tick, SIGNAL_SECS * 1000, slots);
     crate::graph::render_with_max(
         f,
         plot,
@@ -727,7 +727,12 @@ fn render_signal(
         app.graph_style,
         t.neutral(),
         t.status_warn,
-        app.graph_opts(),
+        app.graph_opts()
+            .moving(crate::graph::Motion::default().scrolling(
+                std::time::Duration::from_millis(tick),
+                std::time::Duration::from_secs(SIGNAL_SECS),
+                slots,
+            )),
     );
     if let Some(dbm) = now {
         let weak = app.diagnose.engine.settings().thresholds.wifi_rssi_dbm;

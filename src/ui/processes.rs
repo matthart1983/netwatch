@@ -588,7 +588,13 @@ fn render_process_table(f: &mut Frame, app: &App, rows: &[ProcRow], no_rates: bo
                 history(row, &app.caches.top_proc_rx_history),
                 &history(row, &app.caches.top_proc_tx_history),
             );
-            render_spark(f, app, plot, &both);
+            let subject = format!(
+                "{} {:?} {}",
+                row.proc.process_name,
+                row.proc.pid,
+                row.collapsed.is_some()
+            );
+            render_spark(f, app, plot, &subject, &both);
         }
     }
 
@@ -650,24 +656,28 @@ fn rtt_history(row: &ProcRow, app: &App) -> Vec<u64> {
     out
 }
 
-fn tick_secs(app: &App) -> u64 {
-    (app.user_config.refresh_rate_ms / 1000).max(1)
-}
-
-pub(super) fn render_spark(f: &mut Frame, app: &App, area: Rect, data: &[u64]) {
+/// The last minute, drawn in a table row for `subject`.
+pub(super) fn render_spark(f: &mut Frame, app: &App, area: Rect, subject: &str, data: &[u64]) {
     if data.iter().all(|v| *v == 0) {
         return;
     }
     let slots = usize::from(area.width) * crate::graph::samples_per_column(app.graph_style);
-    let data = crate::graph::resample_recorded(data, tick_secs(app), SPARK_SECS, slots);
-    crate::graph::render(
+    let tick = app.user_config.refresh_rate_ms.max(1);
+    let data = crate::graph::resample_recorded(data, tick, SPARK_SECS * 1000, slots);
+    crate::graph::render_with_max(
         f,
         area,
         &data,
+        crate::graph::settled(data.iter().copied().max().unwrap_or(0)),
         app.graph_style,
         app.theme.neutral(),
         app.theme.status_warn,
-        app.graph_opts(),
+        app.graph_opts()
+            .moving(crate::graph::Motion::keyed(("row", subject)).scrolling(
+                std::time::Duration::from_millis(tick),
+                std::time::Duration::from_secs(SPARK_SECS),
+                slots,
+            )),
     );
 }
 
@@ -1060,7 +1070,7 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
         return;
     }
     let plot_w = inner.width - GRAPH_LABEL - GRAPH_VALUE;
-    let tick = tick_secs(app);
+    let tick = app.user_config.refresh_rate_ms.max(1);
     let mut tracks: Vec<(&str, Vec<u64>, u64, String, Color)> = Vec::new();
     if !no_rates {
         for (name, map, rate, color) in [
@@ -1112,13 +1122,13 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
     // One graph alone would be a wall.
     let rows = ((inner.height - 1) / tracks.len() as u16).min(12);
     let mut y = inner.y;
-    for (name, data, secs, value, color) in tracks {
+    for (name, data, every, value, color) in tracks {
         // A blank under each, once they are tall enough to give one up.
         let h = if rows >= 4 { rows - 1 } else { rows };
         if h == 0 {
             break;
         }
-        let data = crate::graph::resample_recorded(&data, secs, GRAPH_SECS, slots);
+        let data = crate::graph::resample_recorded(&data, every, GRAPH_SECS * 1000, slots);
         let plot = Rect::new(inner.x + GRAPH_LABEL, y, plot_w, h);
         // A round trip that holds steady would fill its plot to the top.
         let (max, clipped) = if name == "round trip" {
@@ -1131,11 +1141,16 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
             f,
             plot,
             &data,
-            max.max(1),
+            crate::graph::settled(max.max(1)),
             app.graph_style,
             color,
             t.status_warn,
-            app.graph_opts(),
+            app.graph_opts()
+                .moving(crate::graph::Motion::default().scrolling(
+                    std::time::Duration::from_millis(every),
+                    std::time::Duration::from_secs(GRAPH_SECS),
+                    slots,
+                )),
         );
         f.render_widget(
             Paragraph::new(name).style(muted),

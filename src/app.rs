@@ -502,6 +502,8 @@ pub struct App {
     pub uptime: crate::uptime::Monitor,
     pub packet_collector: PacketCollector,
     pub session_started_at: std::time::Instant,
+    /// The time graphs end at. See [`App::graph_now`].
+    graph_clock: std::time::Instant,
     pub capture_interface: String,
     /// The interface the default route left by when netwatch started: the one
     /// the gateway and the resolvers belong to.
@@ -694,6 +696,7 @@ impl App {
             uptime: crate::uptime::Monitor::new(None),
             packet_collector,
             session_started_at: std::time::Instant::now(),
+            graph_clock: std::time::Instant::now(),
             capture_interface,
             bpf_filter_active,
             incident_recorder: IncidentRecorder::new(),
@@ -861,9 +864,55 @@ impl App {
         crate::graph::GraphOpts {
             fade: self.user_config.graph_fade,
             bg: self.theme.bg,
+            motion: Default::default(),
+            clip: None,
             terminal_palette: self.theme.defers_to_terminal(),
             baseline: true,
         }
+    }
+
+    /// "Now" for a time axis: the latest refresh, to the millisecond it was
+    /// due.
+    ///
+    /// A plot that reads the real clock moves with every redraw, a key press
+    /// included, and a refresh a few milliseconds early or late can carry it
+    /// over two slots or none. This moves by one refresh interval at each
+    /// refresh, and catches up only when it is a whole interval out.
+    pub fn graph_now(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        // Between sessions of refreshing, in a test or before the first one.
+        let stale = self.refresh_interval() * 3;
+        if now.saturating_duration_since(self.graph_clock) > stale {
+            now
+        } else {
+            self.graph_clock
+        }
+    }
+
+    fn refresh_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.user_config.refresh_rate_ms.clamp(100, 5000))
+    }
+
+    fn advance_graph_clock(&mut self) {
+        let now = std::time::Instant::now();
+        let every = self.refresh_interval();
+        let next = self.graph_clock + every;
+        let out = now
+            .saturating_duration_since(next)
+            .max(next.saturating_duration_since(now));
+        self.graph_clock = if out < every { next } else { now };
+    }
+
+    /// Something is open over the view, so its graphs keep still.
+    fn covered(&self) -> bool {
+        self.ui.show_help
+            || self.ui.show_settings
+            || self.ui.show_memory_stats
+            || self.ui.show_capture_help
+            || self.capture_export.is_some()
+            || self.ui.palette.open
+            || self.ui.quit_pending
+            || self.ui.sort_picker.is_open()
     }
 
     fn is_loopback_name(name: &str) -> bool {
@@ -1294,6 +1343,7 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.advance_graph_clock();
         if let Some(status) = self
             .capture_export
             .as_mut()
@@ -1822,22 +1872,22 @@ where
     //   4. Tick    → app.tick() refreshes all collectors and feeds background threads
     //   5. Handle whatever else is already queued the same way, so a burst of
     //      input costs one frame rather than one each
-    // Each iteration is: render → wait → handle → repeat.
+    // Each iteration is: render → wait → handle → repeat. While it waits, the
+    // graphs already drawn move toward the sample that has just arrived; that
+    // repaints them and nothing else. See `graph::motion`.
     // Collectors run on background threads and share state via Arc<Mutex<T>>.
-    loop {
-        // One frame, shown whole. Without the bracket a terminal paints the
-        // frame as its bytes arrive, and a tab switch — where most cells
-        // change — can be on screen half-drawn: the new tab's title over the
-        // old tab's table. Terminals that do not know the sequence ignore it.
-        let _ = crossterm::queue!(
-            std::io::stdout(),
-            crossterm::terminal::BeginSynchronizedUpdate
+    let mut ticked = true;
+    'frames: loop {
+        crate::graph::motion::begin(
+            std::time::Instant::now(),
+            app.user_config.graph_motion && !app.covered(),
+            std::mem::take(&mut ticked),
+            app.refresh_interval(),
         );
-        let drawn = terminal.draw(|f| draw_frame(f, &mut app)).map(|_| ());
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::EndSynchronizedUpdate
-        );
+        let drawn = present(terminal, |f| {
+            draw_frame(f, &mut app);
+            crate::graph::motion::end(f.buffer_mut());
+        });
         if let Err(error) = drawn {
             // A hangup fails the frame's write, the one the TUI is blocked in
             // when a frozen SSH session drops. Its SIGHUP comes from the
@@ -1855,15 +1905,40 @@ where
             return Err(error.into());
         }
 
-        let mut event = tokio::select! {
-            event = events.next() => event?,
-            _ = &mut shutdown => {
-                answer_shutdown(&mut app);
-                return Ok(());
+        let mut spent = std::time::Duration::ZERO;
+        let mut event = loop {
+            // A terminal that takes long to accept a frame gets fewer, so that
+            // drawing never has more than an eighth of the time.
+            let next = crate::graph::motion::next_frame(std::time::Instant::now())
+                .map(|wait| wait.max(spent * 8));
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    answer_shutdown(&mut app);
+                    return Ok(());
+                }
+                event = events.next() => break event?,
+                _ = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {
+                    let start = std::time::Instant::now();
+                    let mut whole = true;
+                    let drawn = present(terminal, |f| {
+                        whole = crate::graph::motion::repaint(f.buffer_mut(), start);
+                        if !whole {
+                            draw_frame(f, &mut app);
+                        }
+                    });
+                    // The full draw reports a failed write, and answers a
+                    // changed size.
+                    if drawn.is_err() || !whole {
+                        continue 'frames;
+                    }
+                    spent = start.elapsed();
+                }
             }
         };
         // Bound each batch so continuous input cannot starve rendering or signals.
         for index in 0..64 {
+            ticked |= matches!(event, AppEvent::Tick);
             if handle_event(&mut app, event, remote) {
                 finish_session(&mut app);
                 return Ok(());
@@ -1883,6 +1958,26 @@ where
         // without a restart.
         events.set_tick_rate(app.user_config.refresh_rate_ms);
     }
+}
+
+/// Draw one frame, shown whole. Without the bracket a terminal paints the
+/// frame as its bytes arrive, and a tab switch — where most cells change — can
+/// be on screen half-drawn: the new tab's title over the old tab's table.
+/// Terminals that do not know the sequence ignore it.
+fn present<B: Backend>(
+    terminal: &mut Terminal<B>,
+    draw: impl FnOnce(&mut Frame),
+) -> Result<(), B::Error> {
+    let _ = crossterm::queue!(
+        std::io::stdout(),
+        crossterm::terminal::BeginSynchronizedUpdate
+    );
+    let drawn = terminal.draw(draw).map(|_| ());
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EndSynchronizedUpdate
+    );
+    drawn
 }
 
 /// Apply one event to the app. True when it ends the session.
@@ -3320,6 +3415,24 @@ fn handle_settings_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 app.user_config.graph_style = names[next].to_string();
                 app.graph_style = crate::graph::by_name(names[next]);
                 app.ui.settings_status = Some(format!("Graph style: {}", names[next]));
+                app.ui.settings_status_tick = 0;
+            }
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ')
+                if app.ui.settings_cursor == ui::settings::cursor::GRAPH_MOTION =>
+            {
+                app.user_config.graph_motion = !app.user_config.graph_motion;
+                app.ui.settings_status = Some(format!(
+                    "Graph motion: {}",
+                    if app.user_config.graph_motion {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
                 app.ui.settings_status_tick = 0;
             }
             KeyCode::Left

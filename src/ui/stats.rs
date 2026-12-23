@@ -621,7 +621,12 @@ fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: R
         app.graph_style,
         t.rx_rate,
         t.tx_rate,
-        app.graph_opts(),
+        app.graph_opts()
+            .moving(crate::graph::Motion::default().scrolling(
+                Duration::from_secs(each),
+                Duration::from_secs(secs),
+                slots,
+            )),
     );
     let label = |f: &mut Frame, y: u16, text: String| {
         f.render_widget(

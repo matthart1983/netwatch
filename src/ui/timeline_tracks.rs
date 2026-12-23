@@ -344,6 +344,16 @@ pub fn render(
         usize::from(plot.width) * per_column,
     );
     let column = |at: Instant| grid.slot_of(at).map(|s| (s / per_column) as u16);
+    // Slots are fixed moments, so on a long window the plot moves one slot
+    // every few refreshes; it takes all of them over it.
+    let motion = crate::graph::Motion {
+        pace: grid.slot,
+        ..crate::graph::Motion::default().scrolling(
+            Duration::from_millis(app.user_config.refresh_rate_ms),
+            Duration::from_secs(window.seconds()),
+            grid.slots,
+        )
+    };
 
     for (i, track) in tracks.iter().enumerate() {
         let y = inner.y + i as u16 * track_h;
@@ -373,7 +383,7 @@ pub fn render(
         );
 
         let data = grid.plot(track, now);
-        let max = crate::graph::robust_max(&data, 0.95);
+        let max = crate::graph::settled(crate::graph::robust_max(&data, 0.95));
         // Nothing was measured before the first sample. A line drawn there
         // claims a zero, so the plot starts where the data does.
         let Some(first) = track.samples.first().map(|(at, _)| *at) else {
@@ -393,13 +403,17 @@ pub fn render(
             }
             crate::graph::render_with_max(
                 f,
-                Rect::new(plot.x + from, y, to - from, track_h),
-                &data[usize::from(from) * per_column..usize::from(to) * per_column],
+                Rect {
+                    y,
+                    height: track_h,
+                    ..plot
+                },
+                &data,
                 max,
                 app.graph_style,
                 color,
                 t.status_warn,
-                app.graph_opts(),
+                app.graph_opts().moving(motion).clipped(from, to),
             );
         }
     }

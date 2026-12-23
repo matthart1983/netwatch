@@ -1104,7 +1104,7 @@ fn render_allowed(
     let cols = columns(table.width, &[20, 0, 13, 9, 9, 12, 20], &[6, 4, 5, 2], 24);
     let w = window(area, false, split, rows.len(), cursor);
     let now = SystemTime::now();
-    let mut graphs: Vec<(u16, Vec<u64>)> = Vec::new();
+    let mut graphs: Vec<(u16, usize, Vec<u64>)> = Vec::new();
     let body: Vec<Row> = (w.from..w.from + w.len)
         .enumerate()
         .map(|(line, i)| {
@@ -1153,14 +1153,14 @@ fn render_allowed(
                 ),
                 EgressRow::Earlier { hidden } => {
                     // Written across the columns once the table is down.
-                    graphs.push((line as u16, Vec::new()));
+                    graphs.push((line as u16, i, Vec::new()));
                     let _ = hidden;
                     return Row::new([Cell::default()]).style(row_style(t, selected));
                 }
             };
             let (age, live) = seen;
             if !activity.is_empty() {
-                graphs.push((line as u16, activity));
+                graphs.push((line as u16, i, activity));
             }
             let quiet = if live { t.text_primary } else { t.text_muted };
             cols.row(vec![
@@ -1195,7 +1195,7 @@ fn render_allowed(
         table,
     );
     let first_row = table.y + 1;
-    for (line, activity) in graphs {
+    for (line, i, activity) in graphs {
         let y = first_row + line;
         if activity.is_empty() {
             let hidden = hidden_history_count(app);
@@ -1220,7 +1220,16 @@ fn render_allowed(
                 app.graph_style,
                 t.tx_rate,
                 t.status_warn,
-                app.graph_opts(),
+                app.graph_opts()
+                    .moving(crate::graph::Motion::keyed(match &all[i] {
+                        EgressRow::Dest {
+                            process,
+                            label,
+                            dest,
+                            ..
+                        } => (*process, *label, dest.port),
+                        row => (row.process().unwrap_or_default(), "", 0),
+                    })),
             );
         }
     }

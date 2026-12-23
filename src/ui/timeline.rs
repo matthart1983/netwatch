@@ -26,7 +26,7 @@ const AT_FROM: u16 = 116;
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let chunks = layout_chunks(area);
-    let now = Instant::now();
+    let now = app.graph_now();
     let events = build_events(app);
     let tracks = timeline_tracks::tracks(app, now);
     let cursor = app.ui.scroll.timeline_cursor.map(|c| c.at);
@@ -125,7 +125,7 @@ pub fn move_selection(app: &mut App, delta: isize) {
 /// `←→`: move through time, a sixtieth of the window a press. Past the right
 /// edge is now, which is no cursor.
 pub fn move_cursor(app: &mut App, forward: bool) {
-    let now = Instant::now();
+    let now = app.graph_now();
     let window = Duration::from_secs(app.ui.timeline_window.seconds());
     let step = window / 60;
     let at = app.ui.scroll.timeline_cursor.map_or(now, |c| c.at);
@@ -239,7 +239,7 @@ fn build_events(app: &App) -> Vec<Event> {
     }
 
     // What Diagnose found, at the moment it started.
-    let now = Instant::now();
+    let now = app.graph_now();
     for issue in app.diagnose.engine.issues() {
         let Some(when) = timeline_tracks::issue_opened(app, issue, now) else {
             continue;
@@ -630,7 +630,7 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
     let max_rows = inner.height.saturating_sub(1) as usize;
     let selected = selected_index(app.ui.scroll.timeline_cursor, &filtered);
     let scroll = crate::ui::processes::window_top(selected, filtered.len(), max_rows);
-    let now = Instant::now();
+    let now = app.graph_now();
     // The row's fixed cells take 26 columns. The summary gets what the detail
     // and the repeat count leave, not a flat 50 with half the row empty.
     let text_w = (inner.width as usize).saturating_sub(2 + 26);

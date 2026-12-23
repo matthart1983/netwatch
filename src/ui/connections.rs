@@ -2354,7 +2354,10 @@ fn render_detail_right(f: &mut Frame, app: &App, area: Rect, conn: &Connection) 
                 app.graph_style,
                 t.rx_rate,
                 t.status_warn,
-                app.graph_opts(),
+                app.graph_opts().moving(crate::graph::Motion {
+                    step: fitted.len() as f32 / crate::app::TOP_CONN_HISTORY_LEN as f32,
+                    ..crate::graph::Motion::keyed(&key)
+                }),
             );
         }
     }

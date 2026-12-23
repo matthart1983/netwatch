@@ -47,9 +47,10 @@ pub mod cursor {
     pub const AI_ENDPOINT: usize = 15;
     pub const GRAPH_STYLE: usize = 16;
     pub const GRAPH_FADE: usize = 17;
-    pub const SANDBOX: usize = 18;
-    pub const GROUPS_COLLAPSED: usize = 19;
-    pub const CONFIRM_QUIT: usize = 20;
+    pub const GRAPH_MOTION: usize = 18;
+    pub const SANDBOX: usize = 19;
+    pub const GROUPS_COLLAPSED: usize = 20;
+    pub const CONFIRM_QUIT: usize = 21;
 }
 
 /// One row of the settings overlay.
@@ -319,6 +320,17 @@ const ROWS: &[Setting] = &[
         show: None,
         apply: |c, v| {
             c.graph_fade = parse_on_off(v).ok_or("Use on / off")?;
+            Ok(())
+        },
+        cycles: true,
+    },
+    Setting {
+        at: cursor::GRAPH_MOTION,
+        label: "graph motion",
+        raw: |c| on_off(c.graph_motion),
+        show: None,
+        apply: |c, v| {
+            c.graph_motion = parse_on_off(v).ok_or("Use on / off")?;
             Ok(())
         },
         cycles: true,
@@ -855,6 +867,7 @@ pub(crate) mod fixture {
             insights_endpoint: "http://127.0.0.1:1".into(),
             graph_style: "bars".into(),
             graph_fade: false,
+            graph_motion: false,
             sandbox: "strict".into(),
             groups_start_collapsed: false,
             confirm_quit: true,
@@ -884,6 +897,7 @@ pub(crate) mod fixture {
         (cursor::AI_ENDPOINT, "http://127.0.0.1:1"),
         (cursor::GRAPH_STYLE, "bars"),
         (cursor::GRAPH_FADE, "off"),
+        (cursor::GRAPH_MOTION, "off"),
         (cursor::SANDBOX, "strict"),
         (cursor::GROUPS_COLLAPSED, "off"),
         (cursor::CONFIRM_QUIT, "on"),
@@ -1174,6 +1188,7 @@ mod tests {
             cursor::PACKET_FOLLOW => c.packet_follow = true,
             cursor::AI_INSIGHTS => c.insights_enabled = true,
             cursor::GRAPH_FADE => c.graph_fade = true,
+            cursor::GRAPH_MOTION => c.graph_motion = true,
             cursor::GROUPS_COLLAPSED => c.groups_start_collapsed = true,
             cursor::CONFIRM_QUIT => c.confirm_quit = true,
             _ => panic!("no flag to turn on for {}", ROWS[at].label),

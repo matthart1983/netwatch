@@ -603,6 +603,15 @@ pub fn fit_window(data: &[u64], window: usize, out: usize) -> Vec<u64> {
         .collect()
 }
 
+/// How a connection's sparkline moves: with its connection, wherever the row
+/// is, and by as many slots as [`fit_conn_history`] gave each sample.
+fn conn_motion(subject: impl std::hash::Hash, slots: &[u64]) -> crate::graph::Motion {
+    crate::graph::Motion {
+        step: slots.len() as f32 / crate::app::TOP_CONN_HISTORY_LEN as f32,
+        ..crate::graph::Motion::keyed(subject)
+    }
+}
+
 /// How many samples cover `secs` of wall clock, given the refresh interval.
 /// History gains one sample per refresh tick, not per second.
 fn samples_for_secs(secs: u64, refresh_rate_ms: u64) -> usize {
@@ -1641,19 +1650,18 @@ fn render_ifaces(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout)
         if down || idle || r.history.is_empty() {
             paint::baseline(f.buffer_mut(), spark.x, y, spark.w, t.border);
         } else {
-            let s = fit_window(
-                &r.history,
-                samples_for_secs(60, app.user_config.refresh_rate_ms),
-                spark.w as usize * 2,
-            );
+            let window = samples_for_secs(60, app.user_config.refresh_rate_ms);
+            let s = fit_window(&r.history, window, spark.w as usize * 2);
             paint::spark(
                 f.buffer_mut(),
-                spark.x,
-                y,
-                spark.w,
+                Rect::new(spark.x, y, spark.w, 1),
                 &s,
                 chart_max(&s),
                 &ramps.down,
+                crate::graph::Motion {
+                    step: s.len() as f32 / window as f32,
+                    ..crate::graph::Motion::keyed(("row", &r.name))
+                },
             );
         }
     }
@@ -2227,7 +2235,14 @@ fn render_conns(
             } else {
                 &ramps.down
             };
-            paint::spark(f.buffer_mut(), spark.x, y, spark.w, &s, chart_max(&s), ramp);
+            paint::spark(
+                f.buffer_mut(),
+                Rect::new(spark.x, y, spark.w, 1),
+                &s,
+                chart_max(&s),
+                ramp,
+                conn_motion((&c.process, &c.local, &c.remote), &s),
+            );
         }
     }
 }
@@ -2327,7 +2342,14 @@ fn render_group_row(
     } else {
         let s = fit_conn_history(history, spark.w as usize * 2);
         let ramp = if r.degraded { &ramps.load } else { &ramps.down };
-        paint::spark(f.buffer_mut(), spark.x, y, spark.w, &s, chart_max(&s), ramp);
+        paint::spark(
+            f.buffer_mut(),
+            Rect::new(spark.x, y, spark.w, 1),
+            &s,
+            chart_max(&s),
+            ramp,
+            conn_motion((&group.key, "group"), &s),
+        );
     }
 }
 
@@ -2534,12 +2556,11 @@ fn render_detail(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, c: &ConnRow
         let s = fit_conn_history(&c.history, l.detail_spark_w as usize * 2);
         paint::spark(
             f.buffer_mut(),
-            l.detail_spark_x,
-            l.row_detail_3,
-            l.detail_spark_w,
+            Rect::new(l.detail_spark_x, l.row_detail_3, l.detail_spark_w, 1),
             &s,
             chart_max(&s),
             &ramps.down,
+            conn_motion("detail", &s),
         );
     }
     // The address, not `host`: that is the SNI name when there is one.
@@ -2786,12 +2807,11 @@ fn render_compact(f: &mut Frame, app: &App, area: Rect) {
             let s = fit_conn_history(&c.history, spark.w as usize * 2);
             paint::spark(
                 f.buffer_mut(),
-                spark.x,
-                y,
-                spark.w,
+                Rect::new(spark.x, y, spark.w, 1),
                 &s,
                 chart_max(&s),
                 &ramps.down,
+                conn_motion((&c.process, &c.local, &c.remote), &s),
             );
         }
     }

@@ -20,6 +20,9 @@
 use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
 
+pub mod motion;
+pub use motion::Motion;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GraphStyle {
     /// Solid-color stacked blocks. Kept for terminals whose font has no
@@ -77,9 +80,24 @@ pub struct GraphOpts {
     /// claims an event at every second of the window. A red line across an
     /// empty timeline is worse than a gap.
     pub baseline: bool,
+    /// How the data moves between samples. See [`motion`].
+    pub motion: Motion,
+    /// The columns to paint, when a plot changes colour part of the way
+    /// across. Each part gets the whole series, so both move as one.
+    pub clip: Option<(u16, u16)>,
 }
 
 impl GraphOpts {
+    pub fn moving(mut self, motion: Motion) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    pub fn clipped(mut self, from: u16, to: u16) -> Self {
+        self.clip = Some((from, to));
+        self
+    }
+
     /// For an overlay layer: paint only the columns this series actually has.
     pub fn without_baseline(mut self) -> Self {
         self.baseline = false;
@@ -94,6 +112,8 @@ impl Default for GraphOpts {
             bg: Color::Reset,
             terminal_palette: false,
             baseline: true,
+            motion: Motion::default(),
+            clip: None,
         }
     }
 }
@@ -194,7 +214,29 @@ pub fn area_graph(
     ramp: &Ramp,
     flip: bool,
 ) {
-    area_graph_with(buf, area, samples, max, ramp, flip, true);
+    area_graph_moving(buf, area, samples, max, ramp, flip, Motion::default());
+}
+
+/// [`area_graph`], told how its data moves between samples.
+pub fn area_graph_moving(
+    buf: &mut Buffer,
+    area: Rect,
+    samples: &[u64],
+    max: u64,
+    ramp: &Ramp,
+    flip: bool,
+    motion: Motion,
+) {
+    if samples.len() != usize::from(area.width) * 2 {
+        area_graph_with(buf, area, samples, max, ramp, flip, true);
+        return;
+    }
+    let shape = motion::Shape::Braille {
+        ramp: ramp.clone(),
+        flip,
+        baseline: true,
+    };
+    motion::draw(buf, area, samples, max, shape, motion, None);
 }
 
 /// [`area_graph`], with explicit control over the zero-sample floor. An
@@ -313,20 +355,13 @@ pub fn render_bucketed_with_max(
         return;
     }
     match style {
-        GraphStyle::Bars => render_bars(f.buffer_mut(), area, buckets, max, base, opts),
+        GraphStyle::Bars => {
+            render_half(f.buffer_mut(), area, buckets, max, style, base, opts, false)
+        }
         GraphStyle::Dots => {
-            let ramp = fade_ramp(base, opts).unwrap_or_else(|| Ramp::flat(base));
             // Each bucket lights both sub-columns of its own cell.
             let doubled: Vec<u64> = buckets.iter().flat_map(|&v| [v, v]).collect();
-            area_graph_with(
-                f.buffer_mut(),
-                area,
-                &doubled,
-                max,
-                &ramp,
-                false,
-                opts.baseline,
-            );
+            render_dots(f.buffer_mut(), area, &doubled, max, base, opts);
         }
     }
 }
@@ -376,12 +411,15 @@ pub fn resample_to_window(
         // of dropouts next to a solid throughput track — the same window,
         // drawn as if the probe kept stopping.
         //
-        // Slot 0 is the oldest end of the window.
-        let newest = window_secs - age - 1;
-        let oldest = newest.saturating_sub(secs_per_sample - 1);
-        let to_slot =
-            |from_left: u64| (from_left as u128 * slots as u128 / window_secs as u128) as usize;
-        let (first, last) = (to_slot(oldest), to_slot(newest).min(slots - 1));
+        // Slot 0 is the oldest end of the window. Every slot the interval
+        // touches gets it: with more slots than seconds, taking only the slot
+        // its last second began in left every other column empty, and with
+        // fewer, a spike hopped from slot to slot instead of passing through.
+        let end = u128::from(window_secs - age);
+        let begin = end.saturating_sub(u128::from(secs_per_sample));
+        let (slots_, window_) = (slots as u128, u128::from(window_secs));
+        let first = (begin * slots_ / window_) as usize;
+        let last = ((end * slots_).div_ceil(window_) as usize).clamp(first + 1, slots) - 1;
         for slot in out.iter_mut().take(last + 1).skip(first) {
             *slot = (*slot).max(v);
         }
@@ -435,6 +473,25 @@ pub fn robust_max(data: &[u64], percentile: f64) -> u64 {
     // still visible.
     let headroom = median.saturating_add(median / 2).max(median + 1);
     p.max(headroom).max(1)
+}
+
+/// `max` rounded up to the next of a few steps a decade.
+///
+/// A percentile moves a little with every sample, and a plot scaled to it
+/// rises and falls all the time under traffic that is doing neither. This is
+/// for plots with no scale printed beside them, which can give up some height
+/// to hold still.
+pub fn settled(max: u64) -> u64 {
+    let mut decade = 1u64;
+    while max / decade >= 100 {
+        decade *= 10;
+    }
+    [10u64, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100]
+        .into_iter()
+        .map(|step| step.saturating_mul(decade))
+        .find(|step| *step >= max)
+        // Under ten there is nothing to round.
+        .map_or(max, |step| if max < 10 { max } else { step })
 }
 
 /// Fewest busy samples before a lone spike can be told from the series itself.
@@ -725,7 +782,7 @@ pub fn render_with_max(
         return;
     }
     match style {
-        GraphStyle::Bars => render_bars(f.buffer_mut(), area, data, max, base, opts),
+        GraphStyle::Bars => render_half(f.buffer_mut(), area, data, max, style, base, opts, false),
         GraphStyle::Dots => render_dots(f.buffer_mut(), area, data, max, base, opts),
     }
 }
@@ -833,23 +890,19 @@ fn render_half(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    match (style, flip) {
-        (GraphStyle::Bars, false) => render_bars(buf, area, data, max, color, opts),
-        (GraphStyle::Bars, true) => render_bars_flipped(buf, area, data, max, color, opts),
-        (GraphStyle::Dots, _) => {
-            let ramp = fade_ramp(color, opts).unwrap_or_else(|| Ramp::flat(color));
-            let area = recorded(area, data.len());
-            area_graph_with(
-                buf,
-                area,
-                &two_per_column(data, area.width),
-                max,
-                &ramp,
-                flip,
-                opts.baseline,
-            );
-        }
-    }
+    let shape = match style {
+        GraphStyle::Bars => motion::Shape::Bars {
+            base: color,
+            opts,
+            flip,
+        },
+        GraphStyle::Dots => motion::Shape::Braille {
+            ramp: fade_ramp(color, opts).unwrap_or_else(|| Ramp::flat(color)),
+            flip,
+            baseline: opts.baseline,
+        },
+    };
+    motion::draw(buf, area, data, max, shape, opts.motion, opts.clip);
 }
 
 /// The right-hand part of `area` that `len` samples reach.
@@ -1028,17 +1081,7 @@ fn render_dots(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let ramp = fade_ramp(color, opts).unwrap_or_else(|| Ramp::flat(color));
-    let area = recorded(area, data.len());
-    area_graph_with(
-        buf,
-        area,
-        &two_per_column(data, area.width),
-        max,
-        &ramp,
-        false,
-        opts.baseline,
-    );
+    render_half(buf, area, data, max, GraphStyle::Dots, color, opts, false);
 }
 
 // ── fade helpers ────────────────────────────────────────────────────────────
@@ -1534,6 +1577,7 @@ mod tests {
             bg: Color::Reset,
             terminal_palette: true,
             baseline: true,
+            ..GraphOpts::default()
         };
         let ramp = fade_ramp(Color::Green, opts).expect("fade is on, so there is a ramp");
 
@@ -1808,6 +1852,7 @@ mod tests {
             bg: Color::Rgb(0, 0, 0),
             terminal_palette: false,
             baseline: true,
+            ..GraphOpts::default()
         };
         let area = Rect::new(0, 0, 4, 4);
         let mut buf = Buffer::empty(area);
@@ -1877,6 +1922,7 @@ mod tests {
             bg: Color::Rgb(0, 0, 0),
             terminal_palette: false,
             baseline: true,
+            ..GraphOpts::default()
         };
         for style in [GraphStyle::Bars, GraphStyle::Dots] {
             let area = Rect::new(0, 0, 4, 1);

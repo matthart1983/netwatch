@@ -71,6 +71,11 @@ All notable changes to NetWatch will be documented in this file.
   it the conversation is a ladder between its two ends, under a line on how it turned out. Resends
   are findings, so `n` stops at them and `x` keeps them. The stream number has moved from the list
   to the conversation's title.
+- **Graphs glide.** Every graph, in all three views, now moves smoothly from one sample to the next
+  at up to 30 frames a second instead of stepping once a refresh, and a new scale is eased into.
+  The newest column finishes rising as the next sample arrives. Only the graphs are repainted, so
+  the cost does not grow with the number of connections. `graph_motion = false`, or the setting,
+  turns it off.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -82,6 +87,12 @@ All notable changes to NetWatch will be documented in this file.
 - Packets: a reset, a close or an acknowledgement read as the flow's application, `HTTPS
   example.com`, like the data around it. `n` and `N` could select a packet the display filter was
   hiding.
+- Refreshes keep an even pace. Each one's lateness used to be added to the next, and one that was
+  due waited for a gap in the input.
+- A graph with more columns than seconds in its range, such as Stats at `1m`, was drawn with gaps
+  between its samples.
+- At a refresh rate under a second or not a whole number of them, the graphs on Processes and the
+  signal graph on Interfaces were drawn over the wrong length of time.
 - Dashboard: the throughput panel names the scale in use instead of the one `t` switches to.
 - Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
   on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says
