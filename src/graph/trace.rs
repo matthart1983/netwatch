@@ -38,7 +38,8 @@ pub fn millis(at: Instant) -> i64 {
     let origin = *ORIGIN.get_or_init(Instant::now);
     match at.checked_duration_since(origin) {
         Some(d) => BACK + d.as_millis() as i64,
-        None => BACK - origin.duration_since(at).as_millis() as i64,
+        // Down, as after the origin, or a stretch across it is 1 ms short.
+        None => BACK - origin.duration_since(at).as_nanos().div_ceil(1_000_000) as i64,
     }
 }
 
@@ -674,6 +675,17 @@ mod tests {
                 let top = f.iter().copied().fold(0.0, f32::max);
                 assert!(top > 0.93, "{slots} slots, frame {i}: {top}");
             }
+        }
+    }
+
+    /// Times before the clock's origin were rounded up and later ones down.
+    #[test]
+    fn a_stretch_across_the_origin_keeps_its_length() {
+        let now = Instant::now();
+        millis(now);
+        for step in 0..1000 {
+            let from = now - S + Duration::from_micros(step * 7);
+            assert_eq!(millis(from + S * 12) - millis(from), 12_000, "{step}");
         }
     }
 
