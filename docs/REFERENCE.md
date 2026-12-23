@@ -868,6 +868,17 @@ start, so there is nothing to validate.
 | `h` | Toggle hex/text |
 | `Esc` | Close |
 
+### Stats
+| Key | Action |
+|-----|--------|
+| `t` | Cycle range: 1m, 5m, 15m, 1h, 24h, session |
+
+Counts start when netwatch does. A range is compared with the same length of time before it once
+both have been watched; 24h and the session have no comparison. Protocols, processes, remotes and
+DNS lookups are read from packets, so they need capture. Round trips and retransmits are the
+kernel's (Linux and macOS): round trips are for the connections open now, whatever the range, and
+a socket that opens and closes between two reads, five refreshes apart, is missed.
+
 ### Topology
 | Key | Action |
 |-----|--------|

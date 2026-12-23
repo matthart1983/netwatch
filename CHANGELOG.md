@@ -32,6 +32,11 @@ All notable changes to NetWatch will be documented in this file.
   draws the same split and says in words which stretch is widest. Under it are the remotes with
   their process, state and age, the LAN peers, and the selected host with its open connections
   over the last five minutes. A long round trip is no longer coloured as a fault.
+- **Stats counts the range you pick.** Received, sent, packets, DNS lookups and retransmits, and the
+  shares by protocol, process and remote, are for the last 1m to 24h or the session, with the
+  change against the same length of time before. They were totals since boot beside counts of
+  whatever the capture ring held. A new panel draws the kernel's round trip to every open
+  connection, which needs no capture, and names the slowest. The tab opens on `5m`.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -49,6 +54,8 @@ All notable changes to NetWatch will be documented in this file.
   arrive.
 - `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
   filter instead, so Connections showed everything and Packets was left filtered.
+- Stats: `t` changed the range and nothing read it. Stats and Interfaces no longer list an
+  `a analyze` key that did nothing.
 - Topology: a click selects the host under the pointer.
 - Processes: "1 sockets" is now "1 socket".
 

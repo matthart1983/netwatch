@@ -287,7 +287,7 @@ impl AppUiState {
             interface_filter: InterfaceFilter::Active,
             connection_state_filter: ConnectionStateFilter::All,
             connection_group: ConnectionGroup::Process,
-            stats_range: StatsRange::Session,
+            stats_range: StatsRange::Min5,
             timeline_filter: TimelineFilter::Notable,
             timeline_window: cfg.timeline_window_enum(),
 

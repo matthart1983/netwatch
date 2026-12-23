@@ -361,10 +361,7 @@ const FULL_HELP: &[Section] = &[
     Section {
         title: "STATS (Tab 5)",
         scope: Scope::Tab(Tab::Stats),
-        keys: &[
-            ("↑↓ / j/k", "Scroll protocol list"),
-            ("t", "Cycle range: 1m / 5m / 15m / 1h / 24h / session"),
-        ],
+        keys: &[("t", "Cycle range: 1m / 5m / 15m / 1h / 24h / session")],
     },
     Section {
         title: "TOPOLOGY (Tab 6)",

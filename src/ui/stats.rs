@@ -1,832 +1,786 @@
-use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use crate::app::{App, StatsRange};
-use crate::collectors::packets::CapturedPacket;
-use crate::ui::text::truncate_end as truncate;
-use crate::ui::widgets;
+use crate::app::{App, StatsRange, Tab};
+use crate::collectors::range_stats::{self, Shares, Window};
+use crate::theme::Theme;
+use crate::ui::dashboard::{active_ifaces, aggregate_rx, aggregate_tx, split_scale};
+use crate::ui::text::{truncate_end, width};
+use crate::ui::widgets::{self, Panel};
 use ratatui::{prelude::*, widgets::Paragraph};
 
+const TOTALS_H: u16 = 4;
+/// Names each breakdown lists before the rest are one row.
+const NAMED: usize = 5;
+/// Rows the charts keep.
+const CHARTS_MIN_H: u16 = 8;
+
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    // The breakdown panels give up rows before anything else does. Asking for
-    // eleven on a 24-row terminal left the solver six rows short, and it took
-    // them from the header: the verdict row went first, then the tab bar.
-    let breakdown = area.height.saturating_sub(3 + 1 + 4 + 8 + 3).clamp(5, 11);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),         // header
-            Constraint::Length(1),         // range chips
-            Constraint::Length(4),         // 5 KPI tiles
-            Constraint::Length(breakdown), // 3 breakdown panels
-            Constraint::Min(8),            // throughput chart
-            Constraint::Length(3),         // footer
-        ])
-        .split(area);
+    let now = Instant::now();
+    let window = app.range_stats.window(app.ui.stats_range, now);
+    let breakdowns = [
+        Breakdown::new(app, "protocols", &window.now.protocols, false),
+        Breakdown::new(app, "processes", &window.now.processes, false),
+        Breakdown::new(app, "remotes", &window.now.remotes, true),
+    ];
 
-    let packets = app.packet_collector.get_packets();
-    let stats = compute_stats(app, &packets);
+    let frame = widgets::frame_layout(area);
+    widgets::render_header(f, app, frame.header);
+    let (strip, body) = widgets::take_top(frame.content, 1);
+    let (totals, body) = widgets::take_top(body, TOTALS_H);
+    // A bar under each name where there is room for it.
+    let rows = breakdowns.iter().map(|b| b.rows.len()).max().unwrap_or(0) as u16;
+    let room = body.height.saturating_sub(CHARTS_MIN_H);
+    let bars = rows * 2 + 2 <= room;
+    let want = (if bars { rows * 2 } else { rows }).max(1) + 2;
+    let (shares, charts) = widgets::take_top(body, want.min(room));
 
-    widgets::render_header(f, app, chunks[0]);
-    render_range_chips(f, app, chunks[1]);
-    render_kpi_tiles(f, app, &stats, chunks[2]);
-    render_breakdowns(f, app, &packets, &stats, chunks[3]);
-    render_throughput_chart(f, app, chunks[4]);
-    render_footer(f, app, chunks[5]);
-}
-
-struct AggregateStats {
-    total_packets: u64,
-    total_bytes: u64,
-    rx_bytes: u64,
-    tx_bytes: u64,
-    connection_count: usize,
-    dns_queries: u64,
-    dns_errors: u64,
-    retrans_count: u64,
-}
-
-fn compute_stats(app: &App, packets: &[CapturedPacket]) -> AggregateStats {
-    let total_packets = packets.len() as u64;
-    let total_bytes: u64 = packets.iter().map(|p| p.length as u64).sum();
-
-    let dns_queries = packets.iter().filter(|p| p.protocol == "DNS").count() as u64;
-    let dns_errors = packets
-        .iter()
-        .filter(|p| {
-            p.protocol == "DNS"
-                && (p.info.contains("NXDOMAIN")
-                    || p.info.contains("Server Failure")
-                    || p.info.contains("SERVFAIL")
-                    || p.info.contains("Refused"))
-        })
-        .count() as u64;
-
-    // Aggregate RX/TX from interfaces (cumulative since process start)
-    let interfaces = app.traffic.interfaces();
-    let rx_bytes: u64 = interfaces
-        .iter()
-        .filter(|i| i.name != "lo0" && i.name != "lo")
-        .map(|i| i.rx_bytes_total)
-        .sum();
-    let tx_bytes: u64 = interfaces
-        .iter()
-        .filter(|i| i.name != "lo0" && i.name != "lo")
-        .map(|i| i.tx_bytes_total)
-        .sum();
-
-    let connection_count = app.connection_collector.connections().len();
-
-    // Retrans heuristic — packets where info contains retrans/retransmit/dup-ack
-    let retrans_count = packets
-        .iter()
-        .filter(|p| {
-            let info = p.info.to_lowercase();
-            info.contains("retrans") || info.contains("dup ack")
-        })
-        .count() as u64;
-
-    AggregateStats {
-        total_packets,
-        total_bytes,
-        rx_bytes,
-        tx_bytes,
-        connection_count,
-        dns_queries,
-        dns_errors,
-        retrans_count,
+    render_strip(f, app, strip);
+    render_totals(f, app, &window, totals);
+    let thirds = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(shares);
+    for ((b, area), tab) in
+        breakdowns
+            .iter()
+            .zip(thirds.iter())
+            .zip([Tab::Packets, Tab::Processes, Tab::Connections])
+    {
+        render_breakdown(f, app, b, *area, tab, bars);
     }
+    let halves =
+        Layout::horizontal([Constraint::Ratio(2, 5), Constraint::Ratio(3, 5)]).split(charts);
+    render_rtt(f, app, halves[0]);
+    render_throughput(f, app, &window, now, halves[1]);
+    let hints = vec![widgets::hint("t", "range")];
+    widgets::render_footer(f, app, frame.footer, hints);
 }
 
-// ── Range chips row ─────────────────────────────────────────
-
-fn render_range_chips(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-
-    let chips: [StatsRange; 6] = [
+fn render_strip(f: &mut Frame, app: &App, area: Rect) {
+    let options = [
         StatsRange::Min1,
         StatsRange::Min5,
         StatsRange::Min15,
         StatsRange::Hour1,
         StatsRange::Hour24,
         StatsRange::Session,
-    ];
+    ]
+    .map(|r| (r.label().to_string(), r == app.ui.stats_range));
+    let controls = [widgets::Control::new("range", options.to_vec())];
+    widgets::render_control_strip(f, &app.theme, area, &controls, Vec::new(), &[]);
+}
 
-    let mut spans: Vec<Span> = vec![Span::styled(" range  ", Style::default().fg(t.text_muted))];
-    for r in chips.iter() {
-        let active = *r == app.ui.stats_range;
-        if active {
-            spans.push(Span::styled(
-                format!(" {} ", r.label()),
-                Style::default()
-                    .fg(t.text_primary)
-                    .bg(t.selection_bg)
-                    .bold(),
-            ));
-        } else {
-            spans.push(Span::styled(
-                format!(" {} ", r.label()),
-                Style::default().fg(t.text_secondary),
-            ));
+// ── totals ──────────────────────────────────────────────────
+
+/// What the counts are of, and what they are compared with.
+fn totals_meta(range: StatsRange, w: &Window) -> String {
+    match range_stats::span(range) {
+        None => format!("since netwatch started, {}", span_label(w.covered)),
+        Some(span) if w.covered < span => {
+            format!("{} of {} so far", span_label(w.covered), range.label())
         }
-        spans.push(Span::raw(" "));
-    }
-
-    // Right-aligned session info
-    let elapsed = app.session_started_at.elapsed().as_secs();
-    let dur = format_duration(elapsed);
-    let stamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
-    let session_label = format!("session start  duration {}    {}", dur, stamp);
-
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let total = area.width as usize;
-    let label_w = session_label.chars().count();
-    if total > used + label_w + 2 {
-        spans.push(Span::raw(" ".repeat(total - used - label_w - 1)));
-        spans.push(Span::styled(
-            session_label,
-            Style::default().fg(t.text_muted),
-        ));
-    }
-
-    f.render_widget(
-        Paragraph::new(vec![Line::from(spans), Line::from("")]),
-        area,
-    );
-}
-
-fn format_duration(secs: u64) -> String {
-    if secs < 60 {
-        format!("{}s", secs)
-    } else if secs < 3600 {
-        format!("{}m {}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        Some(_) if w.before.is_some() => {
+            format!(
+                "last {} against the {} before",
+                range.label(),
+                range.label()
+            )
+        }
+        Some(_) => format!("last {}", range.label()),
     }
 }
 
-// ── KPI tiles row ───────────────────────────────────────────
+fn span_label(d: Duration) -> String {
+    crate::uptime::duration(d.as_secs())
+}
 
-fn render_kpi_tiles(f: &mut Frame, app: &App, stats: &AggregateStats, area: Rect) {
+/// `+12%`, `-40%`, or `×8` from double up. Nothing where there is nothing to
+/// compare with.
+fn change(now: u64, before: Option<u64>) -> String {
+    match before {
+        None | Some(0) => String::new(),
+        Some(b) => {
+            let ratio = now as f64 / b as f64;
+            if ratio >= 1.95 {
+                format!("×{ratio:.0}")
+            } else {
+                match (ratio * 100.0 - 100.0).round() as i64 {
+                    0 => "same".into(),
+                    p => format!("{p:+}%"),
+                }
+            }
+        }
+    }
+}
+
+fn render_totals(f: &mut Frame, app: &App, w: &Window, area: Rect) {
     let t = &app.theme;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-        ])
-        .split(area);
-
-    // These tiles count the capture ring, not the session: the ring holds the
-    // last few thousand packets and forgets the rest. Each says so. The first
-    // used to print the ring's size as `packets` over a per-second average
-    // made by dividing that size by the session's age, a number that fell
-    // towards zero the longer netwatch ran.
-    let avg_label = "held in the capture ring".to_string();
-    render_kpi_tile(
-        f,
-        app,
-        cols[0],
-        "packets",
-        format_count(stats.total_packets),
-        &avg_label,
-        t.text_primary,
-    );
-
-    let bytes_label = format!(
-        "iface ↓{} ↑{}",
-        format_bytes_short(stats.rx_bytes),
-        format_bytes_short(stats.tx_bytes),
-    );
-    render_kpi_tile(
-        f,
-        app,
-        cols[1],
-        "bytes",
-        format_bytes_short(stats.total_bytes),
-        &bytes_label,
-        t.rx_rate,
-    );
-
-    render_kpi_tile(
-        f,
-        app,
-        cols[2],
-        "conns",
-        stats.connection_count.to_string(),
-        "active",
-        t.status_info,
-    );
-
-    let dns_label = if stats.dns_errors > 0 {
-        format!("{} errors", stats.dns_errors)
-    } else {
-        "0 errors".to_string()
-    };
-    let dns_color = if stats.dns_errors > 0 {
-        t.status_warn
-    } else {
-        t.text_primary
-    };
-    render_kpi_tile(
-        f,
-        app,
-        cols[3],
-        "dns",
-        format_count(stats.dns_queries),
-        &dns_label,
-        dns_color,
-    );
-
-    let retrans_pct = if stats.total_packets > 0 {
-        stats.retrans_count as f64 / stats.total_packets as f64 * 100.0
-    } else {
-        0.0
-    };
-    let retrans_val = if retrans_pct > 0.0 {
-        format!("{:.1}%", retrans_pct)
-    } else {
-        "0".to_string()
-    };
-    let retrans_label = format!(
-        "{} of {} in ring",
-        stats.retrans_count,
-        format_count(stats.total_packets)
-    );
-    render_kpi_tile(
-        f,
-        app,
-        cols[4],
-        "retrans",
-        retrans_val,
-        &retrans_label,
-        t.text_primary,
-    );
-}
-
-fn render_kpi_tile(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    label: &str,
-    value: String,
-    sub: &str,
-    val_color: Color,
-) {
-    let t = &app.theme;
-    let block = widgets::panel_block(t).title(Line::from(Span::styled(
-        format!(" {} ", label),
-        Style::default().fg(t.title()).bold(),
-    )));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.height < 1 {
+    let inner = Panel::new("totals")
+        .meta(totals_meta(app.ui.stats_range, w))
+        .render(f, t, area);
+    if inner.height < 2 {
         return;
     }
-
-    let val_area = Rect {
-        x: inner.x + 1,
-        y: inner.y,
-        width: inner.width.saturating_sub(2),
-        height: 1,
+    let (now, before) = (&w.now, w.before.as_ref());
+    // Lookups are read from packets, so without any there is no count.
+    let captured = !now.protocols.is_empty();
+    let dns = if captured {
+        widgets::format_count(now.dns_lookups as usize)
+    } else {
+        "—".into()
     };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            value,
-            Style::default().fg(val_color).bold(),
-        ))),
-        val_area,
-    );
-
-    if inner.height >= 2 {
-        let sub_area = Rect {
-            x: inner.x + 1,
-            y: inner.y + 1,
-            width: inner.width.saturating_sub(2),
-            height: 1,
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                sub.to_string(),
-                Style::default().fg(t.text_muted),
-            ))),
-            sub_area,
-        );
-    }
-}
-
-// ── Breakdowns row ──────────────────────────────────────────
-
-fn render_breakdowns(
-    f: &mut Frame,
-    app: &App,
-    packets: &[CapturedPacket],
-    _stats: &AggregateStats,
-    area: Rect,
-) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-        ])
-        .split(area);
-
-    render_protocol_breakdown(f, app, packets, cols[0]);
-    render_processes_breakdown(f, app, cols[1]);
-    render_remotes_breakdown(f, app, packets, cols[2]);
-}
-
-struct BreakdownItem {
-    label: String,
-    /// What the bar is drawn from: the quantity itself, in one unit for the
-    /// whole panel.
-    magnitude: f64,
-    /// What is printed, scaled to `unit`. Never compared across rows: the
-    /// bars used to be drawn from it, so `906 B` filled the track and
-    /// `261.2 MB` above it got a third.
-    value: f64,
-    unit: &'static str,
-    color: Color,
-}
-
-fn render_breakdown_panel(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    title: &str,
-    items: Vec<BreakdownItem>,
-) {
-    let t = &app.theme;
-    let block = widgets::panel_block(t).title(Line::from(Span::styled(
-        format!(" {} ", title),
-        Style::default().fg(t.title()).bold(),
-    )));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.height < 1 || items.is_empty() {
-        if items.is_empty() {
-            let empty_area = Rect {
-                x: inner.x + 1,
-                y: inner.y,
-                width: inner.width.saturating_sub(2),
-                height: 1,
-            };
+    let failed = match (captured, now.dns_failed) {
+        (false, _) => (String::new(), t.text_muted),
+        (_, 0) => ("0 failed".into(), t.text_muted),
+        (_, n) => (format!("{n} failed"), t.status_warn),
+    };
+    let retransmits = if app.range_stats.retransmits_measured {
+        widgets::format_count(now.retransmits as usize)
+    } else {
+        "—".into()
+    };
+    let cells = [
+        (
+            "received",
+            widgets::format_bytes_total(now.rx_bytes),
+            (
+                change(now.rx_bytes, before.map(|b| b.rx_bytes)),
+                t.text_muted,
+            ),
+        ),
+        (
+            "sent",
+            widgets::format_bytes_total(now.tx_bytes),
+            (
+                change(now.tx_bytes, before.map(|b| b.tx_bytes)),
+                t.text_muted,
+            ),
+        ),
+        (
+            "packets",
+            widgets::format_count(now.packets as usize),
+            (change(now.packets, before.map(|b| b.packets)), t.text_muted),
+        ),
+        ("dns lookups", dns, failed),
+        (
+            "retransmits",
+            retransmits,
+            (
+                change(now.retransmits, before.map(|b| b.retransmits)),
+                t.text_muted,
+            ),
+        ),
+    ];
+    let cols = Layout::horizontal([Constraint::Ratio(1, 5); 5]).split(inner);
+    for (i, ((label, value, (note, color)), col)) in cells.into_iter().zip(cols.iter()).enumerate()
+    {
+        let mut col = *col;
+        if i > 0 {
+            let rule = Line::from(Span::styled("│", Style::default().fg(t.border)));
             f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "no data yet",
-                    Style::default().fg(t.text_muted),
-                ))),
-                empty_area,
+                Paragraph::new(vec![rule.clone(), rule]),
+                Rect { width: 1, ..col },
             );
         }
-        return;
-    }
-
-    let label_w = 14usize;
-    let val_w = 7usize;
-    let bar_w = inner.width.saturating_sub((label_w + val_w + 4) as u16) as usize;
-
-    let max_val = items
-        .iter()
-        .map(|i| i.magnitude)
-        .fold(0.0f64, f64::max)
-        .max(1.0);
-
-    let max_rows = inner.height as usize;
-    let rendered = items.iter().take(max_rows).count();
-    for (i, item) in items.iter().take(max_rows).enumerate() {
-        // Proportional, but never an empty track beside a number: anything
-        // measured gets its one cell.
-        let filled = (((item.magnitude / max_val) * bar_w as f64).round() as usize)
-            .max(usize::from(item.magnitude > 0.0 && bar_w > 0));
-        let bar: String = (0..bar_w)
-            .map(|j| if j < filled { '█' } else { '░' })
-            .collect();
-
-        let spans = vec![
-            Span::raw(" "),
-            Span::styled(
-                format!(
-                    "{:<label$}",
-                    truncate(&item.label, label_w),
-                    label = label_w
-                ),
-                Style::default().fg(t.text_primary),
-            ),
-            Span::raw(" "),
-            Span::styled(bar, Style::default().fg(item.color)),
-            Span::raw(" "),
-            Span::styled(
-                format!("{:>5.1}", item.value),
-                Style::default().fg(t.text_primary),
-            ),
-            Span::styled(format!(" {}", item.unit), Style::default().fg(t.text_muted)),
-        ];
-        let spans = if app.user_config.graph_fade {
-            let alpha = crate::graph::row_fade_alpha(i, rendered);
-            crate::graph::fade_spans_fg(spans, t.bg, alpha, t.defers_to_terminal())
-        } else {
-            spans
-        };
-        let line = Line::from(spans);
-        let row_area = Rect {
-            x: inner.x,
-            y: inner.y + i as u16,
-            width: inner.width,
-            height: 1,
-        };
-        f.render_widget(Paragraph::new(line), row_area);
-    }
-}
-
-fn render_protocol_breakdown(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rect) {
-    let t = &app.theme;
-    let mut totals: HashMap<&str, u64> = HashMap::new();
-    for p in packets {
-        *totals.entry(protocol_label(&p.protocol)).or_insert(0) += p.length as u64;
-    }
-    let total: u64 = totals.values().sum();
-    if total == 0 {
-        render_breakdown_panel(f, app, area, "protocol  by bytes", Vec::new());
-        return;
-    }
-    let mut ranked: Vec<(&str, u64)> = totals.into_iter().collect();
-    // By bytes, then by name: equal shares must not swap rows between frames.
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let item = |label: String, bytes: u64, color: Color| BreakdownItem {
-        label,
-        magnitude: bytes as f64,
-        value: bytes as f64 / total as f64 * 100.0,
-        unit: "%",
-        color,
-    };
-    let mut items: Vec<BreakdownItem> = ranked
-        .iter()
-        .take(5)
-        .map(|&(label, bytes)| item(label.to_string(), bytes, t.neutral()))
-        .collect();
-    let rest: u64 = ranked.iter().skip(5).map(|r| r.1).sum();
-    if rest > 0 {
-        items.push(item(
-            format!("others ({})", ranked.len() - 5),
-            rest,
-            t.text_muted,
-        ));
-    }
-    render_breakdown_panel(f, app, area, "protocol  by bytes", items);
-}
-
-/// The name a packet's protocol is counted under.
-///
-/// The packet's own label — `HTTPS`, `QUIC`, `SSH` — which is what the
-/// Packets tab calls it. This used to recognise five names and file the rest
-/// under `other`, and the five did not include anything a web browser
-/// speaks: a machine downloading over HTTPS read `other 99.4%`.
-fn protocol_label(p: &str) -> &str {
-    match p {
-        "ICMPv6" => "ICMP",
-        "" => "other",
-        p => p,
-    }
-}
-
-fn render_processes_breakdown(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    // process_bandwidth.ranked() is sorted by RX+TX combined for the
-    // Processes tab's default view. This panel says "by RX" so we re-sort
-    // locally and drop zero-RX entries — otherwise a TX-heavy process
-    // sneaks into the top 5 and shows as "<name> — 0 KB".
-    let mut by_rx: Vec<_> = app
-        .process_bandwidth
-        .ranked()
-        .iter()
-        .filter(|p| p.rx_bytes > 0)
-        .collect();
-    by_rx.sort_by_key(|b| std::cmp::Reverse(b.rx_bytes));
-
-    if by_rx.is_empty() {
-        render_breakdown_panel(f, app, area, "top processes  by rx", Vec::new());
-        return;
-    }
-
-    let mut items: Vec<BreakdownItem> = by_rx
-        .iter()
-        .take(5)
-        .map(|p| BreakdownItem {
-            label: p.process_name.clone(),
-            magnitude: p.rx_bytes as f64,
-            value: bytes_to_unit_value(p.rx_bytes),
-            unit: bytes_to_unit_str(p.rx_bytes),
-            color: t.neutral(),
-        })
-        .collect();
-
-    let other_bytes: u64 = by_rx.iter().skip(5).map(|p| p.rx_bytes).sum();
-    if other_bytes > 0 {
-        items.push(BreakdownItem {
-            label: format!("others ({})", by_rx.len().saturating_sub(5)),
-            magnitude: other_bytes as f64,
-            value: bytes_to_unit_value(other_bytes),
-            unit: bytes_to_unit_str(other_bytes),
-            color: t.text_muted,
-        });
-    }
-
-    render_breakdown_panel(f, app, area, "top processes  by rx", items);
-}
-
-fn render_remotes_breakdown(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rect) {
-    let t = &app.theme;
-
-    // Aggregate bytes by counterparty IP (whichever isn't the local interface IP)
-    let local_ips = local_ip_set(app);
-    let mut totals: HashMap<String, u64> = HashMap::new();
-    for p in packets {
-        let remote = if local_ips.contains(&p.dst_ip) {
-            &p.src_ip
-        } else {
-            &p.dst_ip
-        };
-        if remote.is_empty() {
-            continue;
+        col.x += 1 + u16::from(i > 0);
+        col.width = col.width.saturating_sub(2 + u16::from(i > 0));
+        let room = usize::from(col.width);
+        let pad = room.saturating_sub(width(&value) + width(&note));
+        let mut line = vec![Span::styled(
+            value,
+            Style::default().fg(t.text_primary).bold(),
+        )];
+        // The change goes before it touches the number.
+        if pad > 0 {
+            line.push(Span::raw(" ".repeat(pad)));
+            line.push(Span::styled(note, Style::default().fg(color)));
         }
-        *totals.entry(remote.clone()).or_insert(0) += p.length as u64;
-    }
-    if totals.is_empty() {
-        render_breakdown_panel(f, app, area, "top remotes  by rx", Vec::new());
-        return;
-    }
-
-    let mut sorted: Vec<(String, u64)> = totals.into_iter().collect();
-    sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
-
-    let mut items: Vec<BreakdownItem> = sorted
-        .iter()
-        .take(5)
-        .map(|(label, bytes)| {
-            let display = app
-                .packet_collector
-                .dns_cache
-                .lookup(label)
-                .unwrap_or_else(|| label.clone());
-            BreakdownItem {
-                label: display,
-                magnitude: *bytes as f64,
-                value: bytes_to_unit_value(*bytes),
-                unit: bytes_to_unit_str(*bytes),
-                color: t.neutral(),
-            }
-        })
-        .collect();
-
-    let other_bytes: u64 = sorted.iter().skip(5).map(|x| x.1).sum();
-    if other_bytes > 0 {
-        items.push(BreakdownItem {
-            label: format!("others ({})", sorted.len().saturating_sub(5)),
-            magnitude: other_bytes as f64,
-            value: bytes_to_unit_value(other_bytes),
-            unit: bytes_to_unit_str(other_bytes),
-            color: t.text_muted,
-        });
-    }
-
-    render_breakdown_panel(f, app, area, "top remotes  by rx", items);
-}
-
-fn local_ip_set(app: &App) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    for info in &app.interface_info {
-        if let Some(ref ipv4) = info.ipv4 {
-            set.insert(ipv4.clone());
-        }
-        if let Some(ref ipv6) = info.ipv6 {
-            set.insert(ipv6.clone());
-        }
-    }
-    set.insert("127.0.0.1".to_string());
-    set
-}
-
-fn bytes_to_unit_value(bytes: u64) -> f64 {
-    if bytes >= 1_000_000_000 {
-        bytes as f64 / 1_000_000_000.0
-    } else if bytes >= 1_000_000 {
-        bytes as f64 / 1_000_000.0
-    } else if bytes >= 1_000 {
-        bytes as f64 / 1_000.0
-    } else {
-        bytes as f64
-    }
-}
-
-fn bytes_to_unit_str(bytes: u64) -> &'static str {
-    if bytes >= 1_000_000_000 {
-        "GB"
-    } else if bytes >= 1_000_000 {
-        "MB"
-    } else if bytes >= 1_000 {
-        "KB"
-    } else {
-        "B"
-    }
-}
-
-fn format_bytes_short(bytes: u64) -> String {
-    let (val, unit) = if bytes >= 1_000_000_000 {
-        (bytes as f64 / 1_000_000_000.0, "GB")
-    } else if bytes >= 1_000_000 {
-        (bytes as f64 / 1_000_000.0, "MB")
-    } else if bytes >= 1_000 {
-        (bytes as f64 / 1_000.0, "KB")
-    } else {
-        (bytes as f64, "B")
-    };
-    if val >= 100.0 {
-        format!("{:.0} {}", val, unit)
-    } else {
-        format!("{:.1} {}", val, unit)
-    }
-}
-
-fn format_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-// ── Throughput chart ────────────────────────────────────────
-
-fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-
-    let interfaces = app.traffic.interfaces();
-    let actives: Vec<_> = interfaces
-        .iter()
-        .filter(|i| i.name != "lo0" && i.name != "lo")
-        .collect();
-
-    let agg_rx = aggregate_history(actives.iter().map(|i| &i.rx_history));
-    let agg_tx = aggregate_history(actives.iter().map(|i| &i.tx_history));
-
-    let peak_rx = *agg_rx.iter().max().unwrap_or(&0);
-    let peak_tx = *agg_tx.iter().max().unwrap_or(&0);
-    // The header still reports the true peak; only the plot's ceiling moves.
-    let (rx_max, rx_clipped) = crate::graph::spike_capped_max(&agg_rx);
-    let (tx_max, tx_clipped) = crate::graph::spike_capped_max(&agg_tx);
-    let avg_rx = if !agg_rx.is_empty() {
-        agg_rx.iter().sum::<u64>() / agg_rx.len() as u64
-    } else {
-        0
-    };
-
-    let block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " throughput  session ",
-            Style::default().fg(t.title()).bold(),
-        )))
-        .title(
-            Line::from(Span::styled(
-                format!(
-                    " {}  rx/tx ",
-                    format_duration(app.session_started_at.elapsed().as_secs())
-                ),
-                Style::default().fg(t.text_muted),
-            ))
-            .alignment(Alignment::Right),
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    truncate_end(label, room),
+                    Style::default().fg(t.text_muted),
+                )),
+                Line::from(line),
+            ]),
+            Rect { height: 2, ..col },
         );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    }
+}
 
-    if inner.height < 4 {
+// ── breakdowns ──────────────────────────────────────────────
+
+struct Breakdown {
+    title: &'static str,
+    /// Name, bytes, and whether it is the row for all the others.
+    rows: Vec<(String, u64, bool)>,
+    total: u64,
+}
+
+impl Breakdown {
+    fn new(app: &App, title: &'static str, shares: &Shares, hosts: bool) -> Self {
+        let mut named: Vec<(&str, u64)> = shares
+            .iter()
+            .filter(|(name, _)| *name != range_stats::REST)
+            .map(|(name, &bytes)| (name.as_str(), bytes))
+            .collect();
+        // By bytes, then by name: equal shares must not swap between frames.
+        named.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let total = shares.values().sum();
+        let shown: u64 = named.iter().take(NAMED).map(|r| r.1).sum();
+        let more = named.len().saturating_sub(NAMED);
+        let mut rows: Vec<_> = named
+            .iter()
+            .take(NAMED)
+            .map(|&(name, bytes)| {
+                let label = hosts
+                    .then(|| app.packet_collector.dns_cache.lookup(name))
+                    .flatten()
+                    .unwrap_or_else(|| name.to_string());
+                (label, bytes, false)
+            })
+            .collect();
+        if total > shown {
+            // Past what a bucket names there is no telling how many.
+            let label = if shares.contains_key(range_stats::REST) || more == 0 {
+                "all others".to_string()
+            } else {
+                format!("{more} more")
+            };
+            rows.push((label, total - shown, true));
+        }
+        Self { title, rows, total }
+    }
+}
+
+fn percent(bytes: u64, total: u64) -> String {
+    let p = bytes as f64 / total.max(1) as f64 * 100.0;
+    if bytes > 0 && p < 1.0 {
+        "<1%".into()
+    } else {
+        format!("{p:.0}%")
+    }
+}
+
+fn render_breakdown(f: &mut Frame, app: &App, b: &Breakdown, area: Rect, tab: Tab, bars: bool) {
+    if area.is_empty() {
         return;
     }
-
-    // Header summary line
-    let header_line = Line::from(vec![
-        Span::styled(
-            format!("● rx peak {}", widgets::format_bytes_rate(peak_rx as f64)),
-            Style::default().fg(t.rx_rate),
-        ),
-        Span::styled("    ", Style::default()),
-        Span::styled(
-            format!("● tx peak {}", widgets::format_bytes_rate(peak_tx as f64)),
-            Style::default().fg(t.tx_rate),
-        ),
-        Span::styled("    ", Style::default()),
-        Span::styled(
-            format!(
-                "avg {}{}",
-                widgets::format_bytes_rate(avg_rx as f64),
-                if rx_clipped || tx_clipped {
-                    "    spike clipped"
-                } else {
-                    ""
-                }
-            ),
-            Style::default().fg(t.text_muted),
-        ),
-    ]);
-    let header_area = Rect {
+    let t = &app.theme;
+    let inner = Panel::new(b.title)
+        .tab_badge(tab)
+        .meta("by bytes")
+        .render(f, t, area);
+    let inner = Rect {
         x: inner.x + 1,
-        y: inner.y,
         width: inner.width.saturating_sub(2),
-        height: 1,
+        ..inner
     };
-    f.render_widget(Paragraph::new(header_line), header_area);
-
-    // Stacked sparklines
-    let chart_h = inner.height.saturating_sub(2);
-    if chart_h < 2 {
+    if inner.is_empty() {
         return;
     }
-    let rx_h = chart_h / 2;
-    let tx_h = chart_h - rx_h;
-    let chart_w = inner.width.saturating_sub(2);
+    if b.rows.is_empty() {
+        let why = if app.packet_collector.is_capturing() {
+            "nothing in this range"
+        } else {
+            "needs packet capture"
+        };
+        f.render_widget(
+            Paragraph::new(why).style(Style::default().fg(t.text_muted)),
+            inner,
+        );
+        return;
+    }
+    let step = if bars { 2 } else { 1 };
+    let w = usize::from(inner.width);
+    for (i, (label, bytes, rest)) in b.rows.iter().enumerate() {
+        let y = inner.y + i as u16 * step;
+        if y >= inner.bottom() {
+            break;
+        }
+        let row = Rect {
+            y,
+            height: 1,
+            ..inner
+        };
+        let size = widgets::format_bytes_total(*bytes);
+        let share = percent(*bytes, b.total);
+        // The size gives way to the name in a narrow panel.
+        let figures = if w >= 30 {
+            format!("{size:>9}{share:>6}")
+        } else {
+            format!("{share:>5}")
+        };
+        let name = truncate_end(label, w.saturating_sub(figures.len() + 1));
+        let pad = w.saturating_sub(width(&name) + figures.len());
+        let (size, share) = figures.split_at(figures.len() - if w >= 30 { 6 } else { 5 });
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    name,
+                    Style::default().fg(if *rest { t.text_muted } else { t.text_primary }),
+                ),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(size.to_string(), Style::default().fg(t.text_muted)),
+                Span::styled(
+                    share.to_string(),
+                    Style::default().fg(t.text_primary).bold(),
+                ),
+            ])),
+            row,
+        );
+        if bars && y + 1 < inner.bottom() {
+            // Of the whole, as the percentage is, and never empty beside a
+            // number.
+            let full =
+                ((*bytes as f64 / b.total.max(1) as f64 * w as f64).round() as usize).clamp(1, w);
+            let color = if *rest { t.text_muted } else { t.neutral() };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("■".repeat(full), Style::default().fg(color)),
+                    Span::styled("·".repeat(w - full), Style::default().fg(t.border)),
+                ])),
+                Rect { y: y + 1, ..row },
+            );
+        }
+    }
+}
 
-    let rx_area = Rect {
+// ── round trips ─────────────────────────────────────────────
+
+/// Bins each cover half a doubling: 1, 1.4, 2, 2.8, 4 … ms. The first takes
+/// everything quicker, the last everything slower.
+const BINS: usize = 20;
+
+fn bin(ms: f64) -> usize {
+    if ms <= 1.0 {
+        return 0;
+    }
+    ((ms.log2() * 2.0).floor() as usize).min(BINS - 1)
+}
+
+/// The kernel's round trip to each peer this machine has a connection open to,
+/// smallest first.
+fn round_trips(app: &App) -> Vec<(f64, String)> {
+    let (flows, at) = app.tcp_info.timed_snapshot();
+    if !at.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return Vec::new();
+    }
+    let mut all: Vec<(f64, String)> = flows
+        .iter()
+        .filter_map(|((_, remote), info)| {
+            let ip = crate::app::addr_parts(remote).0?;
+            let addr: std::net::IpAddr = ip.parse().ok()?;
+            let ms = f64::from(info.rtt_us.filter(|&us| us > 0)?) / 1000.0;
+            (!addr.to_canonical().is_loopback()).then(|| (ms, ip.to_string()))
+        })
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    all
+}
+
+/// Nearest rank, of values already in order.
+fn rank(sorted: &[(f64, String)], q: f64) -> f64 {
+    let i = (sorted.len() as f64 * q).ceil() as usize;
+    sorted[i.clamp(1, sorted.len()) - 1].0
+}
+
+fn ms(v: f64) -> String {
+    if v < 10.0 {
+        format!("{v:.1} ms")
+    } else {
+        format!("{v:.0} ms")
+    }
+}
+
+fn render_rtt(f: &mut Frame, app: &App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let t = &app.theme;
+    let trips = round_trips(app);
+    let muted = Style::default().fg(t.text_muted);
+    let inner = Panel::new("round trips")
+        .meta(if trips.is_empty() {
+            "now".to_string()
+        } else {
+            format!("{} now", widgets::plural(trips.len(), "connection"))
+        })
+        .render(f, t, area);
+    let inner = Rect {
         x: inner.x + 1,
-        y: inner.y + 1,
-        width: chart_w,
-        height: rx_h,
+        width: inner.width.saturating_sub(2),
+        ..inner
     };
-    let tx_area = Rect {
-        x: inner.x + 1,
-        y: inner.y + 1 + rx_h,
-        width: chart_w,
-        height: tx_h,
+    if inner.is_empty() {
+        return;
+    }
+    let Some((slowest, host)) = trips.last() else {
+        let why = if app.tcp_info.timed_snapshot().1.is_some() {
+            "no open connections to other hosts"
+        } else {
+            "not measured yet"
+        };
+        f.render_widget(Paragraph::new(why).style(muted), inner);
+        return;
     };
 
-    crate::graph::render_with_max(
-        f,
-        rx_area,
-        &agg_rx,
-        rx_max,
-        app.graph_style,
-        t.rx_rate,
-        t.status_warn,
-        app.graph_opts(),
+    let mut counts = [0u64; BINS];
+    for (v, _) in &trips {
+        counts[bin(*v)] += 1;
+    }
+    let first = counts.iter().position(|&n| n > 0).unwrap_or(0);
+    let last = counts.iter().rposition(|&n| n > 0).unwrap_or(0);
+    // At least four doublings, so one connection is not a chart of one bar.
+    let first = first.min(last.saturating_sub(7));
+    let shown = (last + 1 - first).max(8);
+    let last = first + shown;
+
+    // The figures under the bars, then who is slowest, as rows allow.
+    let notes: u16 = match inner.height {
+        0..=4 => 1,
+        _ => 2,
+    };
+    let plot_h = inner.height.saturating_sub(notes + 1);
+    let col = (inner.width / shown as u16).min(8);
+    if plot_h > 0 && col > 0 {
+        let peak = counts.iter().copied().max().unwrap_or(1);
+        let buf = f.buffer_mut();
+        // A gap between bars where they are wide enough to spare it.
+        let bar = if col >= 3 { col - 1 } else { col };
+        for (i, bin) in (first..last).enumerate() {
+            let n = counts.get(bin).copied().unwrap_or(0);
+            let eighths = (n as f64 / peak as f64 * f64::from(plot_h) * 8.0).round() as u16;
+            let eighths = eighths.max(u16::from(n > 0));
+            for dy in 0..plot_h {
+                let fill = eighths.saturating_sub(dy * 8).min(8);
+                if fill == 0 {
+                    break;
+                }
+                let glyph = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][usize::from(fill)];
+                for dx in 0..bar {
+                    let x = inner.x + i as u16 * col + dx;
+                    buf[(x, inner.y + plot_h - 1 - dy)]
+                        .set_symbol(glyph)
+                        .set_fg(t.neutral());
+                }
+            }
+        }
+        // A label where each doubling starts, as they fit.
+        let mut free = inner.x;
+        for (i, bin) in (first..last).enumerate().filter(|(_, b)| b % 2 == 0) {
+            let text = (1u32 << (bin / 2)).to_string();
+            let x = inner.x + i as u16 * col;
+            let w = text.len() as u16;
+            if x >= free && x + w <= inner.right() {
+                f.render_widget(
+                    Paragraph::new(text).style(muted),
+                    Rect::new(x, inner.y + plot_h, w, 1),
+                );
+                free = x + w + 1;
+            }
+        }
+        let unit = "ms";
+        if free + 2 <= inner.right() {
+            f.render_widget(
+                Paragraph::new(unit).style(muted),
+                Rect::new(inner.right() - 2, inner.y + plot_h, 2, 1),
+            );
+        }
+    }
+    let figures = [
+        ("p50 ", ms(rank(&trips, 0.5))),
+        ("p95 ", ms(rank(&trips, 0.95))),
+        ("max ", ms(*slowest)),
+    ];
+    let wide: usize = figures.iter().map(|(l, v)| width(l) + width(v) + 3).sum();
+    let all = wide <= usize::from(inner.width) + 3;
+    let figures: Vec<Span> = figures
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| all || *i != 1)
+        .flat_map(|(_, (label, value))| {
+            [
+                Span::styled(label, muted),
+                Span::styled(
+                    format!("{value}   "),
+                    Style::default().fg(t.text_primary).bold(),
+                ),
+            ]
+        })
+        .collect();
+    let mut lines = vec![Line::from(figures)];
+    if notes > 1 {
+        let name = app
+            .packet_collector
+            .dns_cache
+            .lookup(host)
+            .unwrap_or_else(|| host.clone());
+        let room = usize::from(inner.width).saturating_sub(9);
+        lines.push(Line::from(vec![
+            Span::styled("slowest  ", muted),
+            Span::styled(
+                truncate_end(&name, room),
+                Style::default().fg(t.text_secondary),
+            ),
+        ]));
+    }
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            y: inner.bottom().saturating_sub(notes),
+            height: notes,
+            ..inner
+        },
     );
-    crate::graph::render_with_max(
-        f,
-        tx_area,
-        &agg_tx,
+}
+
+// ── throughput ──────────────────────────────────────────────
+
+fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let t = &app.theme;
+    let range = app.ui.stats_range;
+    let span = range_stats::span(range)
+        .unwrap_or(w.covered)
+        .max(Duration::from_secs(60));
+    let tick = Duration::from_millis(app.user_config.refresh_rate_ms.max(1000));
+    let interfaces = app.traffic.interfaces();
+    let actives = active_ifaces(&interfaces, &app.interface_info);
+    // Every tick is kept for a few minutes, and each bucket for the rest.
+    let ticks = aggregate_rx(&actives);
+    let kept = tick * crate::app::tick_history_len(app.user_config.refresh_rate_ms) as u32;
+    let (rx, tx, each) = if span <= kept {
+        (ticks, aggregate_tx(&actives), tick.as_secs())
+    } else {
+        app.range_stats.rates(span, now)
+    };
+
+    let head = |arrow: &str, name: &str, rate: f64, color: Color| {
+        vec![
+            Span::styled(format!("{arrow} {name} "), Style::default().fg(color)),
+            Span::styled(
+                widgets::format_bytes_rate(rate),
+                Style::default().fg(color).bold(),
+            ),
+        ]
+    };
+    let mut meta = head(
+        "▲",
+        "rx",
+        actives.iter().map(|i| i.rx_rate).sum(),
+        t.rx_rate,
+    );
+    meta.push(Span::raw("  "));
+    meta.extend(head(
+        "▼",
+        "tx",
+        actives.iter().map(|i| i.tx_rate).sum(),
+        t.tx_rate,
+    ));
+    let inner = Panel::new("throughput")
+        .tab_badge(Tab::Interfaces)
+        .meta_styled(meta)
+        .render(f, t, area);
+    if inner.height < 4 || inner.width < 20 {
+        return;
+    }
+
+    // Only the part of the range that has been watched is drawn: a line
+    // before that would claim there was no traffic.
+    let watched = w.covered.min(span).as_secs_f64() / span.as_secs_f64();
+    let gutter = 9;
+    let full = Rect {
+        x: inner.x + gutter,
+        width: inner.width - gutter - 1,
+        height: inner.height - 1,
+        ..inner
+    };
+    let cols = ((f64::from(full.width) * watched).round() as u16).clamp(1, full.width);
+    let plot = Rect {
+        x: full.right() - cols,
+        width: cols,
+        ..full
+    };
+    let slots = usize::from(cols) * crate::graph::samples_per_column(app.graph_style);
+    let secs = ((span.as_secs_f64() * f64::from(cols) / f64::from(full.width)) as u64).max(1);
+    let fit = |v: &[u64]| crate::graph::resample_to_window(v, each, secs, slots);
+    let (rx, tx) = (fit(&rx), fit(&tx));
+    let peak = |v: &[u64]| v.iter().copied().max().unwrap_or(0).max(1);
+    let (mut rx_max, mut tx_max) = (peak(&rx), peak(&tx));
+    if !split_scale(rx_max, tx_max) {
+        rx_max = rx_max.max(tx_max);
+        tx_max = rx_max;
+    }
+    let rx_h = crate::graph::render_mirrored_scaled(
+        f.buffer_mut(),
+        plot,
+        &rx,
+        &tx,
+        rx_max,
         tx_max,
         app.graph_style,
+        t.rx_rate,
         t.tx_rate,
-        t.status_warn,
         app.graph_opts(),
     );
-
-    // X-axis labels (last row of inner)
-    let axis_y = inner.y + inner.height.saturating_sub(1);
-    let axis_area = Rect {
-        x: inner.x + 1,
-        y: axis_y,
-        width: chart_w,
-        height: 1,
+    let label = |f: &mut Frame, y: u16, text: String| {
+        f.render_widget(
+            Paragraph::new(text).style(Style::default().fg(t.text_muted)),
+            Rect::new(inner.x + 1, y, gutter - 1, 1),
+        );
     };
-    // Derived from what the plot is actually showing, not from the literal
-    // "-60s … -30s … now" this used to print at every width.
-    let axis = crate::graph::time_axis(
-        chart_w,
-        crate::graph::axis_window_secs(chart_w, app.graph_style, app.user_config.refresh_rate_ms),
-    );
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            axis,
-            Style::default().fg(t.text_muted),
-        ))),
-        axis_area,
+    label(f, plot.y, widgets::format_bytes_total(rx_max));
+    if rx_h > 1 {
+        label(f, plot.y + rx_h - 1, "0".into());
+    }
+    if plot.height > rx_h + 1 {
+        label(f, plot.bottom() - 1, widgets::format_bytes_total(tx_max));
+    }
+    render_axis(
+        f,
+        t,
+        Rect {
+            y: full.bottom(),
+            height: 1,
+            ..full
+        },
+        span,
     );
 }
 
-fn aggregate_history<'a, I>(iter: I) -> Vec<u64>
-where
-    I: Iterator<Item = &'a std::collections::VecDeque<u64>>,
-{
-    let mut acc: Vec<u64> = Vec::new();
-    for hist in iter {
-        if hist.len() > acc.len() {
-            acc.resize(hist.len(), 0);
-        }
-        for (t, &v) in hist.iter().enumerate() {
-            acc[t] += v;
+fn render_axis(f: &mut Frame, t: &Theme, area: Rect, span: Duration) {
+    let muted = Style::default().fg(t.text_muted);
+    let ago = |d: Duration| match d.as_secs() {
+        s if s < 120 => format!("-{s}s"),
+        // Half of an odd number of minutes.
+        s if s < 7_200 && s % 60 != 0 => format!("-{}m{:02}s", s / 60, s % 60),
+        s if s < 7_200 => format!("-{}m", s / 60),
+        s => format!("-{}h", s / 3_600),
+    };
+    f.render_widget(Paragraph::new(ago(span)).style(muted), area);
+    for (text, align) in [
+        (ago(span / 2), Alignment::Center),
+        ("now".to_string(), Alignment::Right),
+    ] {
+        let w = text.len() as u16;
+        let x = match align {
+            Alignment::Center => area.x + area.width.saturating_sub(w) / 2,
+            _ => area.right().saturating_sub(w),
+        };
+        if area.width >= 24 || align == Alignment::Right {
+            f.render_widget(
+                Paragraph::new(text).style(muted),
+                Rect::new(x, area.y, w, 1),
+            );
         }
     }
-    acc
 }
 
-fn render_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = vec![widgets::hint("t", "range"), widgets::hint("a", "analyze")];
-    widgets::render_footer(f, app, area, hints);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collectors::range_stats::Counts;
+    use crate::collectors::tcp_info::TcpInfo;
+    use crate::config::NetwatchConfig;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(f, app, f.area())).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_change_is_a_percentage_until_it_doubles() {
+        assert_eq!(change(112, Some(100)), "+12%");
+        assert_eq!(change(60, Some(100)), "-40%");
+        assert_eq!(change(800, Some(100)), "×8");
+        assert_eq!(change(100, Some(100)), "same");
+        assert_eq!(change(5, Some(0)), "");
+        assert_eq!(change(5, None), "");
+    }
+
+    #[test]
+    fn the_totals_say_what_they_cover() {
+        let w = |secs, before: bool| Window {
+            now: Counts::default(),
+            before: before.then(Counts::default),
+            covered: Duration::from_secs(secs),
+        };
+        assert_eq!(
+            totals_meta(StatsRange::Min5, &w(43, false)),
+            "43s of 5m so far"
+        );
+        assert_eq!(totals_meta(StatsRange::Min5, &w(300, false)), "last 5m");
+        assert_eq!(
+            totals_meta(StatsRange::Min5, &w(300, true)),
+            "last 5m against the 5m before"
+        );
+        assert_eq!(
+            totals_meta(StatsRange::Session, &w(90, false)),
+            "since netwatch started, 1m 30s"
+        );
+    }
+
+    /// The rows add up to the whole, whatever the buckets left unnamed.
+    #[test]
+    fn a_breakdown_adds_up() {
+        let app = App::prepare_with_config(NetwatchConfig::default());
+        let mut shares: Shares = (1..=7u64).map(|i| (format!("p{i}"), i * 100)).collect();
+        let b = Breakdown::new(&app, "processes", &shares, false);
+        assert_eq!(b.rows[0], ("p7".to_string(), 700, false));
+        assert_eq!(b.rows[5], ("2 more".to_string(), 300, true));
+        assert_eq!(b.rows.iter().map(|r| r.1).sum::<u64>(), b.total);
+        shares.insert(range_stats::REST.into(), 50);
+        let b = Breakdown::new(&app, "processes", &shares, false);
+        assert_eq!(b.rows[5], ("all others".to_string(), 350, true));
+        assert_eq!(percent(1, 1_000), "<1%");
+        assert_eq!(percent(0, 0), "0%");
+    }
+
+    #[test]
+    fn round_trips_are_binned_by_half_doublings() {
+        assert_eq!([0.2, 1.0, 1.5, 2.0, 16.0].map(bin), [0, 0, 1, 2, 8]);
+        assert_eq!(bin(1e9), BINS - 1);
+    }
+
+    /// Round trips need no capture. This machine's own sockets are left out,
+    /// and the slowest peer is named.
+    #[test]
+    fn round_trips_come_from_the_kernel() {
+        let app = App::prepare_with_config(NetwatchConfig::default());
+        assert!(screen(&app, 150, 45).contains("not measured yet"));
+        let flow = |remote: &str, us| {
+            (
+                ("10.0.0.2:5000".to_string(), remote.to_string()),
+                TcpInfo {
+                    rtt_us: Some(us),
+                    ..Default::default()
+                },
+            )
+        };
+        app.tcp_info.publish_for_test(
+            [
+                flow("203.0.113.5:443", 12_000),
+                flow("203.0.113.6:443", 13_000),
+                flow("203.0.113.7:443", 180_000),
+                flow("127.0.0.1:3000", 20),
+            ]
+            .into(),
+        );
+        let s = screen(&app, 150, 45);
+        for text in [
+            "3 connections now",
+            "p50 13 ms",
+            "max 180 ms",
+            "slowest  203.0.113.7",
+            "needs packet capture",
+        ] {
+            assert!(s.contains(text), "{text}:\n{s}");
+        }
+    }
 }

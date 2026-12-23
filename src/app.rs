@@ -515,6 +515,8 @@ pub struct App {
     /// port}` baselines learned from the live connection table.
     pub egress_profiler: crate::collectors::egress::EgressProfiler,
     intel_last_pkt_id: u64,
+    /// Counts over time, for the Stats tab's ranges.
+    pub range_stats: crate::collectors::range_stats::RangeStats,
     /// DNS messages seen in capture since the flow log last took them. `None`
     /// unless the daemon's flow log asked for them.
     pub(crate) dns_tap: Option<Vec<crate::collectors::flow_log::DnsWire>>,
@@ -708,6 +710,7 @@ impl App {
                 p
             },
             intel_last_pkt_id: 0,
+            range_stats: crate::collectors::range_stats::RangeStats::new(std::time::Instant::now()),
             dns_tap: None,
             #[cfg(feature = "ebpf")]
             conn_tracker: None,
@@ -1392,6 +1395,7 @@ impl App {
 
         // Feed network intelligence from new packets
         self.feed_network_intel();
+        self.observe_range_stats(std::time::Instant::now());
 
         // Sample RTT from TCP handshakes for sparklines
         self.sample_rtt_from_streams();
@@ -1492,6 +1496,28 @@ impl App {
         update_top_conn_history(&mut self.caches.top_conn_history, &conns);
         update_top_proc_history(&mut self.caches.top_proc_rx_history, &conns, |c| c.rx_rate);
         update_top_proc_history(&mut self.caches.top_proc_tx_history, &conns, |c| c.tx_rate);
+    }
+
+    pub(crate) fn observe_range_stats(&mut self, now: std::time::Instant) {
+        let interfaces = self.traffic.interfaces();
+        let active = crate::ui::dashboard::active_ifaces(&interfaces, &self.interface_info);
+        let local: std::collections::HashSet<&str> = self
+            .interface_info
+            .iter()
+            .flat_map(|i| [i.ipv4.as_deref(), i.ipv6.as_deref()])
+            .flatten()
+            .collect();
+        let (flows, read) = self.tcp_info.timed_snapshot();
+        self.range_stats.observe(
+            now,
+            &crate::collectors::range_stats::Observed {
+                interfaces: &active,
+                processes: self.process_bandwidth.ranked(),
+                packets: &self.packet_collector.get_packets(),
+                flows: (&flows, read),
+                is_local: &|ip| ip == "127.0.0.1" || local.contains(ip),
+            },
+        );
     }
 
     fn sample_rtt_from_streams(&mut self) {

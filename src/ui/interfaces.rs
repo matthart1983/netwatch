@@ -684,11 +684,7 @@ fn render_detail_chart(f: &mut Frame, app: &App, area: Rect, iface: &InterfaceTr
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = vec![
-        widgets::hint("f", "filter"),
-        widgets::hint("s", "sort"),
-        widgets::hint("a", "analyze"),
-    ];
+    let hints = vec![widgets::hint("f", "filter"), widgets::hint("s", "sort")];
     widgets::render_footer(f, app, area, hints);
 }
 

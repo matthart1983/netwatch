@@ -727,6 +727,11 @@ fn scale_view_frames() {
         host.app.ui.current_tab = Tab::Dashboard;
         let samples = host.frames(iterations(n));
         report.record("frame/dashboard/verdicts", n, samples, DASHBOARD_FRAME);
+        // Counted, so that the tab has a range to add up.
+        host.app.observe_range_stats(Instant::now());
+        host.app.ui.current_tab = Tab::Stats;
+        let samples = host.frames(iterations(n));
+        report.record("frame/stats", n, samples, DASHBOARD_FRAME);
         host.app.ui.view_mode = ViewMode::Dense;
         let samples = host.frames(iterations(n));
         report.record("frame/dense", n, samples, DENSE_FRAME);
@@ -778,6 +783,18 @@ fn scale_tick_consumers() {
             samples.push(started.elapsed());
         }
         report.record("tick/churn", n, samples, TICK_CONSUMERS);
+
+        // What the Stats tab's ranges add to a tick that has a new kernel dump.
+        let mut host = Host::new(n).with_kernel_flows();
+        let samples = (0..iterations(n))
+            .map(|_| {
+                host.publish();
+                let started = Instant::now();
+                host.app.observe_range_stats(started);
+                started.elapsed()
+            })
+            .collect();
+        report.show("tick/range_stats", n, samples);
 
         // With a capture running, each poll is also kept for PCAPNG annotations.
         let mut host = Host::new(n).with_capture();

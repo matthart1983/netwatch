@@ -1418,7 +1418,9 @@ pub fn render_footer(f: &mut Frame, app: &App, area: Rect, context_hints: Vec<Hi
     hints.extend(
         universal_hints()
             .into_iter()
-            .filter(|(k, _)| !bound.contains(k)),
+            .filter(|(k, _)| !bound.contains(k))
+            // Stats has nothing that scrolls.
+            .filter(|(k, _)| k != "↑↓" || app.ui.current_tab != Tab::Stats),
     );
     let universal_count = hints.len() - before;
 

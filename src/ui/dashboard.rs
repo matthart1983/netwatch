@@ -708,7 +708,7 @@ fn interfaces_height_for(up: u16, available: u16) -> u16 {
 /// Both directions have to be carrying something: one idle direction renders
 /// as an empty half either way, and splitting there would magnify noise into
 /// a full-height bar.
-fn split_scale(rx_peak: u64, tx_peak: u64) -> bool {
+pub(crate) fn split_scale(rx_peak: u64, tx_peak: u64) -> bool {
     if rx_peak == 0 || tx_peak == 0 {
         return false;
     }
@@ -1865,7 +1865,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 /// All UP, non-loopback interfaces — used for the throughput chart and to pick
 /// the primary interface. Sorted by cumulative bytes desc so the busiest iface
 /// surfaces first even during idle moments.
-fn active_ifaces<'a>(
+pub(crate) fn active_ifaces<'a>(
     interfaces: &'a [InterfaceTraffic],
     info: &[crate::platform::InterfaceInfo],
 ) -> Vec<&'a InterfaceTraffic> {
@@ -1888,11 +1888,11 @@ fn active_ifaces<'a>(
     v
 }
 
-fn aggregate_rx(actives: &[&InterfaceTraffic]) -> Vec<u64> {
+pub(crate) fn aggregate_rx(actives: &[&InterfaceTraffic]) -> Vec<u64> {
     aggregate_iter(actives.iter().map(|i| &i.rx_history))
 }
 
-fn aggregate_tx(actives: &[&InterfaceTraffic]) -> Vec<u64> {
+pub(crate) fn aggregate_tx(actives: &[&InterfaceTraffic]) -> Vec<u64> {
     aggregate_iter(actives.iter().map(|i| &i.tx_history))
 }
 
