@@ -636,6 +636,45 @@ fn interfaces_height_for(up: u16, available: u16) -> u16 {
     )
 }
 
+/// Whether the two halves of the throughput mirror need their own scales.
+///
+/// Both directions have to be carrying something: one idle direction renders
+/// as an empty half either way, and splitting there would magnify noise into
+/// a full-height bar.
+pub(crate) fn split_scale(rx_peak: u64, tx_peak: u64) -> bool {
+    if rx_peak == 0 || tx_peak == 0 {
+        return false;
+    }
+    rx_peak / tx_peak >= SPLIT_SCALE_RATIO || tx_peak / rx_peak >= SPLIT_SCALE_RATIO
+}
+
+fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
+    let interfaces = app.traffic.interfaces();
+    let actives = active_ifaces(&interfaces, &app.interface_info);
+    let chart = Throughput {
+        name: actives
+            .first()
+            .map_or(widgets::NO_VALUE, |i| i.name.as_str()),
+        rx: aggregate_rx(&actives),
+        tx: aggregate_tx(&actives),
+        rx_rate: actives.iter().map(|i| i.rx_rate).sum(),
+        tx_rate: actives.iter().map(|i| i.tx_rate).sum(),
+        badge: Some(crate::app::Tab::Interfaces),
+    };
+    render_throughput(f, app, area, chart);
+}
+
+/// What [`render_throughput`] draws.
+pub(super) struct Throughput<'a> {
+    /// Beside the title.
+    pub name: &'a str,
+    pub rx: Vec<u64>,
+    pub tx: Vec<u64>,
+    pub rx_rate: f64,
+    pub tx_rate: f64,
+    pub badge: Option<crate::app::Tab>,
+}
+
 /// Throughput, mirrored around a shared zero line.
 ///
 /// Two things were wrong with the stacked version. It drew rx and tx as
@@ -652,32 +691,16 @@ fn interfaces_height_for(up: u16, available: u16) -> u16 {
 /// empty and "almost idle" cannot be told from "nothing at all". Past
 /// [`SPLIT_SCALE_RATIO`] the halves take their own maxima, and the axis
 /// labels — which then differ — are what says so.
-/// Whether the two halves of the throughput mirror need their own scales.
-///
-/// Both directions have to be carrying something: one idle direction renders
-/// as an empty half either way, and splitting there would magnify noise into
-/// a full-height bar.
-pub(crate) fn split_scale(rx_peak: u64, tx_peak: u64) -> bool {
-    if rx_peak == 0 || tx_peak == 0 {
-        return false;
-    }
-    rx_peak / tx_peak >= SPLIT_SCALE_RATIO || tx_peak / rx_peak >= SPLIT_SCALE_RATIO
-}
-
-fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
+pub(super) fn render_throughput(f: &mut Frame, app: &App, area: Rect, chart: Throughput<'_>) {
     let t = &app.theme;
-    let interfaces = app.traffic.interfaces();
-    let actives = active_ifaces(&interfaces, &app.interface_info);
-
-    let total_rx: f64 = actives.iter().map(|i| i.rx_rate).sum();
-    let total_tx: f64 = actives.iter().map(|i| i.tx_rate).sum();
-    let primary_name = actives
-        .first()
-        .map(|i| i.name.clone())
-        .unwrap_or_else(|| "—".into());
-
-    let agg_rx = aggregate_rx(&actives);
-    let agg_tx = aggregate_tx(&actives);
+    let Throughput {
+        name,
+        rx: agg_rx,
+        tx: agg_tx,
+        rx_rate: total_rx,
+        tx_rate: total_tx,
+        badge,
+    } = chart;
     let peak = agg_rx
         .iter()
         .chain(agg_tx.iter())
@@ -728,17 +751,21 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
 
     // The interface's own tab is where this graph's detail lives — driver,
     // queues, qdisc, per-direction counters — so `3` is what the badge means.
-    let inner = widgets::Panel::styled(vec![
-        Span::styled("throughput", Style::default().fg(t.title()).bold()),
-        Span::styled(
-            format!(" {primary_name}"),
+    let mut title = vec![Span::styled(
+        "throughput",
+        Style::default().fg(t.title()).bold(),
+    )];
+    if !name.is_empty() {
+        title.push(Span::styled(
+            format!(" {name}"),
             Style::default().fg(t.text_muted),
-        ),
-    ])
-    .tab_badge(crate::app::Tab::Interfaces)
-    .meta_styled(meta)
-    .fit(area.width)
-    .render(f, t, area);
+        ));
+    }
+    let mut panel = widgets::Panel::styled(title).meta_styled(meta);
+    if let Some(tab) = badge {
+        panel = panel.tab_badge(tab);
+    }
+    let inner = panel.fit(area.width).render(f, t, area);
 
     // One row for the x-axis, and a y-axis gutter wide enough for the largest
     // label the scale will produce.

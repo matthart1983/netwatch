@@ -460,6 +460,9 @@ fn matches_filter(conn: &crate::collectors::connections::Connection, filter: &st
             .map(|tag| tag.contains(stripped))
             .unwrap_or(false);
     }
+    if let Some(stripped) = needle.strip_prefix("local:") {
+        return conn.local_addr.to_lowercase().contains(stripped);
+    }
     if let Some(stripped) = needle.strip_prefix("sni:") {
         return app_protocol_sni(&conn.app_protocol)
             .map(|s| s.to_lowercase().contains(stripped))
@@ -3396,6 +3399,15 @@ mod tests {
         let c = conn("apache2", "ESTABLISHED", "1.2.3.4:443");
         assert!(matches_filter(&c, "apache"));
         assert!(matches_filter(&c, "APACHE")); // case insensitive
+    }
+
+    #[test]
+    fn filter_matches_a_local_address_only_when_asked() {
+        let mut c = conn("firefox", "ESTABLISHED", "1.2.3.4:443");
+        c.local_addr = "192.0.2.4:51000".into();
+        assert!(matches_filter(&c, "local:192.0.2.4"));
+        assert!(!matches_filter(&c, "local:1.2.3.4"));
+        assert!(!matches_filter(&c, "192.0.2.4"));
     }
 
     #[test]

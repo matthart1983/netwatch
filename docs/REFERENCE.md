@@ -844,6 +844,16 @@ start, so there is nothing to validate.
 | `e` | Export connections to JSON + CSV |
 | `g` | Toggle GeoIP column |
 
+A filter of `local:` and an address keeps the connections from it.
+
+### Interfaces
+| Key | Action |
+|-----|--------|
+| `↑` `↓` | Select an interface |
+| `f` | Cycle the list: active, all, wifi, vpn, idle |
+| `t` | Throughput scale: linear or log |
+| `Enter` | List the connections from its address |
+
 ### Packets
 | Key | Action |
 |-----|--------|
@@ -909,6 +919,7 @@ is drawn for the hops netwatch also probes continuously, the router and `1.1.1.1
 | `↑` `↓` | Navigate |
 | `Space` | Fold or open the pids of the program under the cursor |
 | `z` | Fold or open every program |
+| `Enter` | List its connections |
 | `e` | Export connections to JSON + CSV |
 
 ### Egress

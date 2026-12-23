@@ -717,6 +717,9 @@ fn scale_view_frames() {
             ("frame/dashboard", Tab::Dashboard, DASHBOARD_FRAME),
             ("frame/topology", Tab::Topology, TOPOLOGY_FRAME),
             ("frame/timeline", Tab::Timeline, TIMELINE_FRAME),
+            ("frame/processes", Tab::Processes, DASHBOARD_FRAME),
+            ("frame/interfaces", Tab::Interfaces, DASHBOARD_FRAME),
+            ("frame/egress", Tab::Egress, DASHBOARD_FRAME),
         ] {
             host.app.ui.current_tab = tab;
             let samples = host.frames(iterations(n));

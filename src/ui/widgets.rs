@@ -1102,7 +1102,7 @@ fn render_capture_notice(f: &mut Frame, app: &App, header: Rect, verdict: usize)
         spans.push(Span::raw(" "));
         Line::from(spans)
     };
-    let full = line("  no packets, no per-connection rates or rtt");
+    let full = line("  no packets, no per-connection rates");
     let room = usize::from(header.width);
     let notice = if verdict + 2 + full.width() <= room {
         full

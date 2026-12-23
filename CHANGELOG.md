@@ -55,6 +55,16 @@ All notable changes to NetWatch will be documented in this file.
   with what matched, `name`, `address` or `network only`. Beside the selected destination are the
   policy lines that allowing it would add. `↵` on a destination now allows that one; on a program
   it allows all it has done, as before.
+- **Processes shows who a program is and how it is doing.** Each row has its retransmits, its
+  verdict and the last minute of traffic. The selected program has its command, user, start,
+  parent, sockets, egress policy and destinations, beside five minutes of its rates and round
+  trip. Round trips and retransmits come from the kernel, so they are there without capture on
+  Linux and macOS. Programs that have moved nothing fold into one `idle` row at the end.
+- **Interfaces says how full a link is and who is filling it.** The table has the signal, the
+  share of the link's speed in use, errors and drops. The selected interface has its programs,
+  the Dashboard's mirrored throughput chart (`t` changes the scale), and on Wi-Fi five minutes of
+  signal. `↵` lists the connections from its address, with a new Connections filter, `local:`.
+  The gateway and resolvers are shown on the interface they belong to and no longer on all.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -72,6 +82,10 @@ All notable changes to NetWatch will be documented in this file.
   arrive.
 - `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
   filter instead, so Connections showed everything and Packets was left filtered.
+- Interfaces: the title said `0 down` whatever was down, and the first press of `↓` did nothing.
+- Processes: `↵` did nothing, though the footer offered it. It lists the program's connections.
+  The `cpu` column is filled in when netwatch is sandboxed, as it is by default on Linux.
+  The history behind the graph left out UDP, which is where a browser's QUIC traffic is.
 - Graphs drew a line at zero for the time before netwatch started, which said there was no traffic.
   That time is blank now on every tab, and the Dashboard's throughput chart says when the record
   begins.

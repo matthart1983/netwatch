@@ -652,6 +652,31 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, rows: &[EgressRow<'_>]) {
     }
 }
 
+/// What the policy makes of one program, in a phrase.
+pub(super) fn standing(app: &App, process: &str) -> String {
+    let profiler = &app.egress_profiler;
+    if !profiler.has_policy() {
+        return "no policy".into();
+    }
+    if profiler.declared_rule(process).is_none() {
+        return "no rule covers it".into();
+    }
+    let new = profiler
+        .profiles_ref()
+        .iter()
+        .find(|p| p.process == process)
+        .map_or(0, |p| {
+            p.dests
+                .values()
+                .filter(|d| to_review(&profiler.verdict(process, d)))
+                .count()
+        });
+    match new {
+        0 => "within its rule".into(),
+        n => format!("{} to review", widgets::plural(n, "destination")),
+    }
+}
+
 /// How many keys the policy file sets that it does not read, when there are any.
 /// This outranks "nothing to review": `allow_snis` for `allow_sni` is a rule that
 /// restricts no name, so a policy with a typo in it has not earned that claim.
@@ -814,7 +839,7 @@ fn matched(v: &Verdict) -> &'static str {
 }
 
 /// When something was first seen, in the words a reader would use.
-fn since(at: SystemTime, now: SystemTime) -> String {
+pub(super) fn since(at: SystemTime, now: SystemTime) -> String {
     let secs = now.duration_since(at).map_or(0, |d| d.as_secs());
     match secs {
         0..=59 => "just now".into(),

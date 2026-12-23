@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::attribution::ProcessIdentity;
 use super::connections::Connection;
@@ -52,7 +52,22 @@ pub struct ProcessBandwidth {
     pub cpu_percent: Option<f64>,
 }
 
+/// What `ps` says of a running program, for the Processes tab to show. The
+/// command line is only ever displayed: a program can set its own to anything,
+/// so no policy or name is taken from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFacts {
+    pub command: String,
+    pub user: String,
+    pub started: SystemTime,
+    pub parent: Option<(String, u32)>,
+}
+
+/// Characters of a command line that are kept. Some run to megabytes.
+const MAX_COMMAND: usize = 400;
+
 pub struct ProcessBandwidthCollector {
+    facts: Arc<Mutex<HashMap<u32, ProcessFacts>>>,
     ranked: Vec<ProcessBandwidth>,
     /// CPU% per-pid cache, populated by a background `ps` thread on a slow
     /// tick. The mutex is short-lived; reads are O(1) lookups.
@@ -79,6 +94,7 @@ impl Default for ProcessBandwidthCollector {
 impl ProcessBandwidthCollector {
     pub fn new() -> Self {
         Self {
+            facts: Arc::default(),
             ranked: Vec::new(),
             cpu_cache: Arc::new(Mutex::new(HashMap::new())),
             cpu_busy: Arc::new(AtomicBool::new(false)),
@@ -237,8 +253,11 @@ impl ProcessBandwidthCollector {
                 let cpu_percent = pid
                     .and_then(|p| cpu_cache.get(&p))
                     .filter(|sample| {
-                        Some(&sample.identity) == identity.as_ref()
-                            && sample.at.elapsed() < Duration::from_secs(10)
+                        // The sandboxed worker that ran `ps` cannot read
+                        // another process's executable, so equality never held.
+                        identity.as_ref().is_some_and(|expected| {
+                            super::attribution::same_process(Some(&sample.identity), expected)
+                        }) && sample.at.elapsed() < Duration::from_secs(10)
                     })
                     .map(|sample| sample.value);
                 ProcessBandwidth {
@@ -277,6 +296,11 @@ impl ProcessBandwidthCollector {
         &self.ranked
     }
 
+    /// The command, user and start of a program, once `ps` has run.
+    pub fn facts(&self, pid: u32) -> Option<ProcessFacts> {
+        self.facts.lock().unwrap().get(&pid).cloned()
+    }
+
     /// Spawn a background `ps` poll to refresh the CPU% cache. Coalesces — if
     /// a previous poll is still running, this is a no-op. Call from the app
     /// loop on a slow tick (~5s).
@@ -286,12 +310,14 @@ impl ProcessBandwidthCollector {
         }
         self.cpu_busy.store(true, Ordering::SeqCst);
         let cache = Arc::clone(&self.cpu_cache);
+        let facts = Arc::clone(&self.facts);
         let busy = Arc::clone(&self.cpu_busy);
         crate::sandbox::worker::spawn("process-cpu", move || {
             // Bracket ps with process identity reads so PID reuse cannot relabel CPU.
             let before = cache_process_identities();
-            let samples = sample_cpu()
-                .unwrap_or_default()
+            let text = run_ps().unwrap_or_default();
+            *facts.lock().unwrap() = parse_facts(&text, SystemTime::now());
+            let samples = parse_cpu(&text)
                 .into_iter()
                 .filter_map(|(pid, value)| {
                     let identity = super::attribution::process_identity(pid)?;
@@ -326,30 +352,100 @@ fn cache_process_identities() -> HashMap<u32, ProcessIdentity> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
-fn sample_cpu() -> Option<HashMap<u32, f64>> {
+fn run_ps() -> Option<String> {
+    // `etime` rather than a start time: it is in POSIX, and reads the same in
+    // every locale. The command comes last because it has spaces in it.
     let output = Command::new("ps")
-        .args(["-A", "-o", "pid=,pcpu="])
+        .args(["-A", "-o", "pid=,pcpu=,ppid=,etime=,user=,args="])
         .output()
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut map: HashMap<u32, f64> = HashMap::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let pid: Option<u32> = parts.next().and_then(|s| s.parse().ok());
-        let cpu: Option<f64> = parts.next().and_then(|s| s.parse().ok());
-        if let (Some(pid), Some(cpu)) = (pid, cpu) {
-            map.insert(pid, cpu);
-        }
-    }
-    Some(map)
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
-fn sample_cpu() -> Option<HashMap<u32, f64>> {
+fn run_ps() -> Option<String> {
     None
+}
+
+fn parse_cpu(ps: &str) -> HashMap<u32, f64> {
+    ps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// `ps` elapsed time, `[[dd-]hh:]mm:ss`.
+fn parse_etime(s: &str) -> Option<Duration> {
+    let (days, clock) = match s.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest),
+        None => (0, s),
+    };
+    let secs = clock.split(':').try_fold(0u64, |acc, part| {
+        Some(acc.checked_mul(60)? + part.parse::<u64>().ok()?)
+    })?;
+    Some(Duration::from_secs(
+        days.checked_mul(86_400)?.checked_add(secs)?,
+    ))
+}
+
+fn parse_facts(ps: &str, now: SystemTime) -> HashMap<u32, ProcessFacts> {
+    /// The first word of what is left, and the rest.
+    fn word<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        let s = rest.trim_start();
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        let (word, tail) = s.split_at(end);
+        *rest = tail;
+        (!word.is_empty()).then_some(word)
+    }
+    let mut parents = HashMap::new();
+    let mut facts: HashMap<u32, ProcessFacts> = ps
+        .lines()
+        .filter_map(|line| {
+            let mut rest = line;
+            let pid = word(&mut rest)?.parse().ok()?;
+            word(&mut rest)?;
+            let parent: u32 = word(&mut rest)?.parse().ok()?;
+            let age = parse_etime(word(&mut rest)?)?;
+            let user = word(&mut rest)?.to_string();
+            parents.insert(pid, parent);
+            Some((
+                pid,
+                ProcessFacts {
+                    // A program can put anything in its own command line,
+                    // terminal escapes included.
+                    command: rest
+                        .trim()
+                        .chars()
+                        .take(MAX_COMMAND)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect(),
+                    user,
+                    started: now.checked_sub(age)?,
+                    parent: None,
+                },
+            ))
+        })
+        .collect();
+    // `-zsh` is how a login shell names itself.
+    let names: HashMap<u32, String> = parents
+        .values()
+        .filter_map(|pid| {
+            let first = facts.get(pid)?.command.split(' ').next()?;
+            let name = first.rsplit('/').next()?.trim_start_matches('-');
+            (!name.is_empty()).then(|| (*pid, name.to_string()))
+        })
+        .collect();
+    for (pid, parent) in parents {
+        if let (Some(f), Some(name)) = (facts.get_mut(&pid), names.get(&parent)) {
+            f.parent = Some((name.clone(), parent));
+        }
+    }
+    facts
 }
 
 #[cfg(test)]
@@ -395,6 +491,33 @@ mod tests {
             retransmits: 0,
             out_of_order: 0,
         }
+    }
+
+    #[test]
+    fn ps_lines_become_facts() {
+        let now = SystemTime::now();
+        let ps = "    1  0.0    0 12-03:04:05 root     /usr/lib/systemd/systemd --system\n\
+                  9120  0.1    1       10:00 matt     -zsh\n\
+                 48213 12.5 9120       02:20 matt     ncat 10.88.0.3  9000\x1b[2J\n\
+                 not a line\n";
+        assert_eq!(parse_cpu(ps)[&48213], 12.5);
+        let facts = parse_facts(ps, now);
+        assert_eq!(facts.len(), 3);
+        let ncat = &facts[&48213];
+        assert_eq!(ncat.command, "ncat 10.88.0.3  9000 [2J");
+        assert_eq!(ncat.user, "matt");
+        assert_eq!(ncat.parent, Some(("zsh".into(), 9120)));
+        assert_eq!(now.duration_since(ncat.started).unwrap().as_secs(), 140);
+        assert_eq!(
+            facts[&9120].parent,
+            Some(("systemd".into(), 1)),
+            "the name without its path"
+        );
+        assert_eq!(
+            parse_etime("12-03:04:05").unwrap().as_secs(),
+            12 * 86_400 + 3 * 3600 + 4 * 60 + 5
+        );
+        assert_eq!(parse_etime("-"), None);
     }
 
     #[test]

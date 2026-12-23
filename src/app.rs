@@ -503,6 +503,9 @@ pub struct App {
     pub packet_collector: PacketCollector,
     pub session_started_at: std::time::Instant,
     pub capture_interface: String,
+    /// The interface the default route left by when netwatch started: the one
+    /// the gateway and the resolvers belong to.
+    pub default_route_dev: Option<String>,
     pub bpf_filter_active: Option<String>,
     pub incident_recorder: IncidentRecorder,
     pub capture_export: Option<ui::capture_export::Dialog>,
@@ -626,14 +629,12 @@ impl App {
         let mut config_collector = ConfigCollector::new();
         config_collector.update();
 
+        let default_route_dev = platform::default_route_interface();
         // Use config capture_interface if set, otherwise auto-detect
         let capture_interface = if !user_config.capture_interface.is_empty() {
             user_config.capture_interface.clone()
         } else {
-            Self::pick_capture_interface(
-                &interface_info,
-                platform::default_route_interface().as_deref(),
-            )
+            Self::pick_capture_interface(&interface_info, default_route_dev.as_deref())
         };
 
         // Apply BPF filter from config
@@ -684,6 +685,7 @@ impl App {
         let diagnose = DiagnoseController::new(&user_config.diagnose_thresholds);
 
         Self {
+            default_route_dev,
             traffic: TrafficCollector::new(),
             interface_info,
             connection_collector,
@@ -1464,10 +1466,16 @@ impl App {
         update_top_conn_history(&mut self.caches.top_conn_history, &conns);
         update_top_proc_history(&mut self.caches.top_proc_rx_history, &conns, |c| c.rx_rate);
         update_top_proc_history(&mut self.caches.top_proc_tx_history, &conns, |c| c.tx_rate);
+        let (flows, at) = self.tcp_info.timed_snapshot();
+        if at.is_some() && at != self.caches.proc_tcp_at {
+            self.caches.proc_tcp_at = at;
+            update_proc_tcp(&mut self.caches.proc_tcp, &conns, &flows);
+        }
     }
 
     pub(crate) fn observe_range_stats(&mut self, now: std::time::Instant) {
         let interfaces = self.traffic.interfaces();
+        update_signal_history(&mut self.caches.signal_history, &interfaces);
         let active = crate::ui::dashboard::active_ifaces(&interfaces, &self.interface_info);
         let local: std::collections::HashSet<&str> = self
             .interface_info
@@ -2409,6 +2417,85 @@ pub enum IfaceChangeKind {
     Removed,
 }
 
+/// Add each radio's signal, counted up from the floor of the graph.
+fn update_signal_history(
+    history: &mut HashMap<String, VecDeque<u64>>,
+    interfaces: &[crate::collectors::traffic::InterfaceTraffic],
+) {
+    history.retain(|name, _| interfaces.iter().any(|i| i.name == *name));
+    for i in interfaces {
+        let Some(dbm) = i.signal_dbm else {
+            continue;
+        };
+        let above = (dbm - crate::ui::interfaces::SIGNAL_FLOOR_DBM).max(0) as u64;
+        let buf = history.entry(i.name.clone()).or_default();
+        buf.push_back(above);
+        if buf.len() > TOP_PROC_HISTORY_LEN {
+            buf.pop_front();
+        }
+    }
+}
+
+/// Samples of the kernel's round trip kept per process: one a dump, and a dump
+/// every [`HEALTH_PROBE_TICKS`] refreshes.
+const PROC_RTT_SAMPLES: usize = TOP_PROC_HISTORY_LEN / HEALTH_PROBE_TICKS as usize;
+
+/// Add one kernel dump to each process's round trip and retransmits.
+fn update_proc_tcp(
+    known: &mut HashMap<(String, Option<u32>), crate::state::ProcTcp>,
+    conns: &[Connection],
+    flows: &crate::collectors::tcp_info::FlowMap,
+) {
+    use crate::collectors::tcp_info::normalize_endpoint;
+    /// Shortest round trip in microseconds, and retransmits.
+    type Seen = (Option<u32>, u64);
+    let mut now: HashMap<(Option<&str>, Option<u32>), Seen> = HashMap::new();
+    for c in conns {
+        let info = (c.state == "ESTABLISHED")
+            .then(|| {
+                flows.get(&(
+                    normalize_endpoint(&c.local_addr),
+                    normalize_endpoint(&c.remote_addr),
+                ))
+            })
+            .flatten();
+        let seen = now
+            .entry((c.process_name.as_deref(), c.pid))
+            .or_insert((None, 0));
+        if let Some(info) = info {
+            // Loopback is microseconds away and would be every program's best.
+            let local = addr_parts(&c.remote_addr)
+                .0
+                .is_some_and(crate::collectors::flow_log::is_loopback);
+            let rtt = info.rtt_us.filter(|&us| us > 0 && !local);
+            seen.0 = [seen.0, rtt].into_iter().flatten().min();
+            seen.1 += u64::from(info.total_retrans.unwrap_or(0));
+        }
+    }
+    let now: HashMap<(String, Option<u32>), Seen> = now
+        .into_iter()
+        .map(|((name, pid), v)| {
+            let name = crate::collectors::connections::process_label(name, pid);
+            ((name, pid), v)
+        })
+        .collect();
+    known.retain(|k, _| now.contains_key(k));
+    for (key, (rtt, retransmits)) in now {
+        let p = known.entry(key).or_default();
+        p.rtt_ms = rtt.map(|us| f64::from(us) / 1000.0);
+        p.retransmits = retransmits;
+        match rtt {
+            Some(us) => p.rtt_history.push_back(u64::from(us)),
+            // No connection to time. A gap in the middle draws as one.
+            None if !p.rtt_history.is_empty() => p.rtt_history.push_back(0),
+            None => {}
+        }
+        if p.rtt_history.len() > PROC_RTT_SAMPLES {
+            p.rtt_history.pop_front();
+        }
+    }
+}
+
 /// Capture one direction's per-(process, pid) rate into a rolling 60-sample
 /// history used by the Process drill-in chart. Mirrors
 /// update_top_conn_history but keyed by pid.
@@ -2419,7 +2506,8 @@ fn update_top_proc_history(
 ) {
     let mut current: HashMap<(String, Option<u32>), f64> = HashMap::new();
     for c in conns {
-        if c.state != "ESTABLISHED" {
+        // The rows the table counts, UDP among them: QUIC is most of a browser.
+        if c.state == "LISTEN" || c.state == "CLOSED" {
             continue;
         }
         let name = crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid);
@@ -2742,11 +2830,9 @@ fn scroll_tab(app: &mut App, delta: isize) {
             // Clamp against the filtered rows the table draws, not every
             // interface, or the cursor runs past the end under a filter.
             let max = crate::ui::interfaces::visible_count(app).saturating_sub(1);
-            app.ui.selected_interface = match (app.ui.selected_interface, delta < 0) {
-                (Some(0) | None, true) => None,
-                (None, false) => Some(0_usize),
-                (Some(i), _) => Some(clamp_scroll(i, delta, max)),
-            };
+            // Unset stands for the first row, which is drawn selected.
+            let at = app.ui.selected_interface.unwrap_or(0);
+            app.ui.selected_interface = Some(clamp_scroll(at, delta, max));
         }
         Tab::Egress => {
             // Clamp against the rows the tree actually draws — process rows
@@ -3898,6 +3984,10 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         KeyCode::Char('t') if app.ui.current_tab == Tab::Dashboard => {
             app.ui.dashboard_log_scale = !app.ui.dashboard_log_scale;
         }
+        // One setting: the two draw the same chart.
+        KeyCode::Char('t') if app.ui.current_tab == Tab::Interfaces => {
+            app.ui.dashboard_log_scale = !app.ui.dashboard_log_scale;
+        }
         KeyCode::Char('t') if app.ui.current_tab == Tab::Stats => {
             app.ui.stats_range = app.ui.stats_range.cycle();
         }
@@ -4123,6 +4213,17 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 app.ui.scroll.packet_scroll = 0;
                 app.ui.packet_follow = false;
                 app.ui.current_tab = Tab::Packets;
+            }
+        }
+        KeyCode::Enter if app.ui.current_tab == Tab::Interfaces => {
+            if let Some(filter) = crate::ui::interfaces::connections_filter(app) {
+                open_connections_to(app, &filter);
+            }
+        }
+        KeyCode::Enter if app.ui.current_tab == Tab::Processes => {
+            match crate::ui::processes::selected_program(app) {
+                Some(name) => open_connections_to(app, &name),
+                None => app.toggle_process_fold(),
             }
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Topology && !app.ui.traceroute_view_open => {

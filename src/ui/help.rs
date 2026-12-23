@@ -311,6 +311,8 @@ const FULL_HELP: &[Section] = &[
         keys: &[
             ("↑↓ / j/k", "Select interface"),
             ("f", "Cycle the list: active / all / wifi / vpn / idle"),
+            ("t", "Throughput scale: linear or log"),
+            ("↵", "List the connections from its address"),
         ],
     },
     Section {
@@ -402,6 +404,7 @@ const FULL_HELP: &[Section] = &[
                 "Fold/expand the pids of the program under the cursor (or click it)",
             ),
             ("z", "Fold/expand every program"),
+            ("↵", "List its connections"),
             ("e", "Export connections to JSON + CSV"),
         ],
     },

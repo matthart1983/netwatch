@@ -107,12 +107,12 @@ netwatch geoip update                    # download the offline GeoIP databases
 |---|-----|-------|
 | 1 | Dashboard | Health against each baseline, mirrored throughput, the link carrying it, connections per process and remote |
 | 2 | Connections | Every socket with process, PID, state, GeoIP, RTT, retransmits |
-| 3 | Interfaces | Addresses, MTU, rates, errors, drops |
+| 3 | Interfaces | Addresses, rates against link speed, errors, drops, Wi-Fi signal, and the programs on each |
 | 4 | Packets | Live decode, TLS 1.3 and 1.2 decryption, JA4, stream tracking, display filters, PCAPNG and PCAP export |
 | 5 | Stats | Protocol breakdown and handshake-timing histogram |
 | 6 | Topology | Machine, gateway, DNS, top hosts, traceroute, how long the connection has been up |
 | 7 | Timeline | Connections by TCP state, with alerts |
-| 8 | Processes | Bandwidth per process |
+| 8 | Processes | Bandwidth, round trip and retransmits per process, with its command, policy and destinations |
 | 9 | Diagnose | Issue, cause, fix, verified close. `report.md` from the same objects |
 | 0 | Egress | Destinations to review, what is allowed and why, the policy lines a key would add |
 

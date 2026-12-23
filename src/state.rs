@@ -21,6 +21,16 @@ use crate::platform::InterfaceInfo;
 use crate::sort::TabSortState;
 use crate::ui::sort_picker::SortPickerState;
 
+/// What the kernel says of one process's TCP connections.
+#[derive(Debug, Clone, Default)]
+pub struct ProcTcp {
+    /// The shortest round trip of the ones it has open.
+    pub rtt_ms: Option<f64>,
+    pub retransmits: u64,
+    /// `rtt_ms` in microseconds, one per dump.
+    pub rtt_history: VecDeque<u64>,
+}
+
 /// Bounded business caches accumulated across the session — sparkline
 /// histories, the bookmarks set, the iface-change log. None of these belong
 /// to a single collector; they're cross-cutting derived state that the tick
@@ -48,6 +58,13 @@ pub struct AppCaches {
     /// The same for TX, so the drill-in draws both directions as the
     /// Interfaces and Stats charts do.
     pub top_proc_tx_history: HashMap<(String, Option<u32>), VecDeque<u64>>,
+    /// The kernel's round trip and retransmits per (process, pid), and when
+    /// the dump they are from was taken.
+    pub proc_tcp: HashMap<(String, Option<u32>), ProcTcp>,
+    pub proc_tcp_at: Option<std::time::Instant>,
+    /// Wi-Fi signal per interface, a sample a refresh, in dB above
+    /// [`crate::ui::interfaces::SIGNAL_FLOOR_DBM`].
+    pub signal_history: HashMap<String, VecDeque<u64>>,
     /// Recent interface up/down/IP-changed events surfaced on the Timeline tab.
     /// Populated when info_tick detects a delta from the previous snapshot.
     pub iface_events: VecDeque<IfaceChangeEvent>,

@@ -98,6 +98,7 @@ pub const COMMANDS: &[Command] = &[
     on(Tab::Connections, "fold or unfold every group", 'z'),
     on(Tab::Connections, "traceroute to the selected remote", 'T'),
     on(Tab::Interfaces, "sort by column", 's'),
+    on(Tab::Interfaces, "scale: linear or log", 't'),
     on(Tab::Interfaces, "show: next interface filter", 'f'),
     on(Tab::Packets, "filter packets", '/'),
     on(Tab::Packets, "capture: start or stop", 'c'),
