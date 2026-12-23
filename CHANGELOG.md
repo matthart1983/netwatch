@@ -18,6 +18,11 @@ All notable changes to NetWatch will be documented in this file.
 - **Identical rows fold.** Under `group: process` and `group: remote`, sockets to one address and
   port in one state are one `×N` row with their rates added up; `group: none` still lists each.
   On Processes a program's pids are one row, opened with `space` or a click, and `z` opens all.
+- **Timeline stacks its metrics on one axis.** Throughput, gateway, DNS and internet round trips
+  and connections opened are drawn one above the other, with notable events marked under them.
+  `←` `→` move a cursor that compares each metric in the minute before that moment with the ten
+  seconds after, and `↑` `↓` put it on an event. The tab opens on `notable` events, which now
+  include Diagnose issues, and folds routine connections into a count; `f` shows them.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
   accent marks what can be pressed.
 
@@ -28,6 +33,9 @@ All notable changes to NetWatch will be documented in this file.
 - Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
   on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says
   `simulate fix`.
+- Timeline: `t` changed the time range and nothing on the tab read it; it now sets the axis.
+  A click selects the event under the pointer, and the selection stays on its event as new ones
+  arrive.
 - Processes: "1 sockets" is now "1 socket".
 
 ## [1.0.2] - 2026-12-06

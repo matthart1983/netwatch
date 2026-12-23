@@ -878,7 +878,11 @@ start, so there is nothing to validate.
 ### Timeline
 | Key | Action |
 |-----|--------|
-| `t` | Cycle time window (1m–1h) |
+| `↑` `↓` | Select an event; the cursor goes to its time |
+| `←` `→` | Move the cursor through time, to compare each metric before and after |
+| `Esc` | Put the cursor back on now |
+| `f` | Cycle events: notable, all, crit, warn, conn, dns, rtt, iface |
+| `t` | Cycle time window (1m–1h; metrics are kept for 10 minutes) |
 | `Enter` | Jump to Connections |
 
 ### Processes

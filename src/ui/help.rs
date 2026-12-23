@@ -380,11 +380,16 @@ const FULL_HELP: &[Section] = &[
         title: "TIMELINE (Tab 7)",
         scope: Scope::Tab(Tab::Timeline),
         keys: &[
-            ("↑↓ / j/k", "Scroll connection list"),
+            ("↑↓ / j/k", "Select an event; the cursor goes to its time"),
+            (
+                "← / →",
+                "Move the cursor: each metric before and after that moment",
+            ),
+            ("Esc", "Put the cursor back on now"),
             ("t", "Cycle time window (1m/5m/15m/30m/1h)"),
             (
                 "f",
-                "Cycle events: all / crit / warn / conn / dns / rtt / iface",
+                "Cycle events: notable / all / crit / warn / conn / dns / rtt / iface",
             ),
             ("Enter", "Jump to Connections tab"),
         ],

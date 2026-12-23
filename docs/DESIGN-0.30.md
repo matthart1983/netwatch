@@ -284,7 +284,9 @@ ramp: the series colour itself, at full strength.
 (`0.1  1  10  100  300ms`) and the percentiles written beneath as text.
 
 **Timeline tracks** stack one metric per row against a single time axis, with
-event markers under it (`▲ 06:44 path change`) and a cursor.
+event markers under it (`▲ path change`) and a cursor. A track is neutral until
+a Diagnose issue on it opens and takes that issue's colour from there on. The
+columns before the first sample are blank: a line there would claim a zero.
 
 ---
 

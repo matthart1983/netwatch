@@ -94,6 +94,14 @@ pub enum TimelineWindow {
 }
 
 impl TimelineWindow {
+    pub const ALL: [Self; 5] = [
+        Self::Min1,
+        Self::Min5,
+        Self::Min15,
+        Self::Min30,
+        Self::Hour1,
+    ];
+
     pub fn seconds(&self) -> u64 {
         match self {
             Self::Min1 => 60,
@@ -134,6 +142,8 @@ pub enum StreamDirectionFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineFilter {
+    /// All but routine connections: what the tab opens on.
+    Notable,
     All,
     Crit,
     Warn,
@@ -146,6 +156,7 @@ pub enum TimelineFilter {
 impl TimelineFilter {
     pub fn label(self) -> &'static str {
         match self {
+            TimelineFilter::Notable => "notable",
             TimelineFilter::All => "all",
             TimelineFilter::Crit => "crit",
             TimelineFilter::Warn => "warn",
@@ -158,13 +169,14 @@ impl TimelineFilter {
 
     pub fn cycle(self) -> Self {
         match self {
+            TimelineFilter::Notable => TimelineFilter::All,
             TimelineFilter::All => TimelineFilter::Crit,
             TimelineFilter::Crit => TimelineFilter::Warn,
             TimelineFilter::Warn => TimelineFilter::Conn,
             TimelineFilter::Conn => TimelineFilter::Dns,
             TimelineFilter::Dns => TimelineFilter::Rtt,
             TimelineFilter::Rtt => TimelineFilter::Iface,
-            TimelineFilter::Iface => TimelineFilter::All,
+            TimelineFilter::Iface => TimelineFilter::Notable,
         }
     }
 }
@@ -472,7 +484,8 @@ pub struct UiScrollState {
     pub help_scroll: usize,
     pub topology_scroll: usize,
     pub traceroute_scroll: usize,
-    pub timeline_scroll: usize,
+    /// Where the Timeline's cursor is. `None` follows now.
+    pub timeline_cursor: Option<crate::ui::timeline::TimelineCursor>,
     pub process_scroll: usize,
     pub insights_scroll: usize,
     pub egress_scroll: usize,
@@ -2606,9 +2619,7 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                         }
                     }
                     Tab::Timeline => {
-                        if clicked_row > 0 {
-                            app.ui.scroll.timeline_scroll = clicked_row - 1;
-                        }
+                        crate::ui::timeline::click(app, area, row);
                     }
                     Tab::Processes => {
                         let inner = crate::ui::processes::table_inner_area(
@@ -2697,7 +2708,7 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
 /// Apply a scroll delta to whichever list the active tab displays.
 /// `delta` is signed: negative = scroll up, positive = scroll down.
 /// Bounded scrolling (where a max is known) clamps at the last item;
-/// unbounded lists (Stats, Timeline, Insights) are left unclamped.
+/// unbounded lists (Stats, Insights) are left unclamped.
 fn scroll_tab(app: &mut App, delta: isize) {
     match app.ui.current_tab {
         Tab::Connections => {
@@ -2748,8 +2759,7 @@ fn scroll_tab(app: &mut App, delta: isize) {
             }
         }
         Tab::Timeline => {
-            app.ui.scroll.timeline_scroll =
-                clamp_scroll(app.ui.scroll.timeline_scroll, delta, usize::MAX);
+            crate::ui::timeline::move_selection(app, delta);
         }
         Tab::Processes => {
             let max = crate::ui::processes::rows(app).len().saturating_sub(1);
@@ -3004,6 +3014,8 @@ fn esc_steps_back(app: &App) -> bool {
         Tab::Connections => !app.ui.traceroute_view_open,
         // `esc` clears the traceroute here.
         Tab::Topology => false,
+        // And puts the cursor back on now here.
+        Tab::Timeline => app.ui.scroll.timeline_cursor.is_none(),
         _ => true,
     }
 }
@@ -4037,6 +4049,12 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             if let Some(state) = app.ui.sort_states.get_mut(&tab) {
                 state.ascending = !state.ascending;
             }
+        }
+        KeyCode::Left | KeyCode::Right if app.ui.current_tab == Tab::Timeline => {
+            crate::ui::timeline::move_cursor(app, key.code == KeyCode::Right);
+        }
+        KeyCode::Esc if app.ui.current_tab == Tab::Timeline => {
+            app.ui.scroll.timeline_cursor = None;
         }
         KeyCode::Char('t') if app.ui.current_tab == Tab::Timeline => {
             app.ui.timeline_window = app.ui.timeline_window.next();

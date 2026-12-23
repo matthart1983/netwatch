@@ -1896,6 +1896,17 @@ fn aggregate_tx(actives: &[&InterfaceTraffic]) -> Vec<u64> {
     aggregate_iter(actives.iter().map(|i| &i.tx_history))
 }
 
+/// Every up interface's rx and tx together, a sample a tick.
+pub(crate) fn total_throughput(app: &App) -> Vec<u64> {
+    let interfaces = app.traffic.interfaces();
+    let actives = active_ifaces(&interfaces, &app.interface_info);
+    aggregate_rx(&actives)
+        .into_iter()
+        .zip(aggregate_tx(&actives))
+        .map(|(rx, tx)| rx + tx)
+        .collect()
+}
+
 /// Sum per-interface histories onto one series, aligned at *now*.
 ///
 /// Every history ends at the current tick and grows backwards, so the right

@@ -19,6 +19,7 @@ pub mod stats;
 pub mod stream_context;
 pub mod text;
 pub mod timeline;
+mod timeline_tracks;
 pub mod topology;
 pub mod tree;
 pub mod tty;
