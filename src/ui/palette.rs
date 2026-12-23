@@ -109,7 +109,7 @@ pub const COMMANDS: &[Command] = &[
         "export the shown packets (pcapng or pcap)",
         'w',
     ),
-    on(Tab::Packets, "next expert finding", 'n'),
+    on(Tab::Packets, "next finding", 'n'),
     on(Tab::Packets, "clear the capture", 'X'),
     on(Tab::Stats, "range: next time range", 't'),
     on(Tab::Topology, "traceroute to the selected remote", 'T'),

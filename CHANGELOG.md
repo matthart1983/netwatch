@@ -65,6 +65,12 @@ All notable changes to NetWatch will be documented in this file.
   the Dashboard's mirrored throughput chart (`t` changes the scale), and on Wi-Fi five minutes of
   signal. `↵` lists the connections from its address, with a new Connections filter, `local:`.
   The gateway and resolvers are shown on the interface they belong to and no longer on all.
+- **Packets says what happened.** The info column has the finding in words, `resend of #9, 250 ms
+  later` or `rst, the server closed it`, and a new column has the time since the packet before.
+  The selected packet is one panel: a sentence on what it did, its layers, and its bytes. Beside
+  it the conversation is a ladder between its two ends, under a line on how it turned out. Resends
+  are findings, so `n` stops at them and `x` keeps them. The stream number has moved from the list
+  to the conversation's title.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -73,6 +79,9 @@ All notable changes to NetWatch will be documented in this file.
 ### Fixed
 - Egress: the last-activity column showed "last seen" for a process and "seconds connected" for
   its destinations. It is `last seen` on both. Rows with equal traffic no longer change places.
+- Packets: a reset, a close or an acknowledgement read as the flow's application, `HTTPS
+  example.com`, like the data around it. `n` and `N` could select a packet the display filter was
+  hiding.
 - Dashboard: the throughput panel names the scale in use instead of the one `t` switches to.
 - Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
   on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says

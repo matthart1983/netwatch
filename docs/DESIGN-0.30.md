@@ -487,9 +487,12 @@ not cover and what it does, over the selected destination and the policy lines t
 allowing it adds; there is no deny action, since netwatch never blocks. 8 processes is the
 table over the selected program and its graphs, with no cgroup, thread or descriptor count. 3 interfaces is the
 table over the selected interface, its mirrored throughput and, on Wi-Fi, its signal; Linux
-does not say how fast a radio's link is, so that column is blank there.
+does not say how fast a radio's link is, so that column is blank there. 4 packets is the list,
+with the gap and a finding in words, over the selected packet in one panel (what it did, its
+layers, its bytes) and its stream as a ladder between two lifelines, under what came of it.
 
 **Not built.** Per-column selection chips (§3.2). The mirrored/labelled graph contract on
-tabs other than Dashboard (§4). The per-tab layouts in §7 for tab 2. Expert analysis for retransmission ordinals, SACK ranges, DNS
+tabs other than Dashboard (§4). The per-tab layouts in §7 for tab 2. Expert analysis for SACK ranges, DNS
 truncation and RTO (§7, `4 packets`) — the column and its navigation exist, the
-classifier does not yet produce those four findings.
+classifier does not yet produce those findings. A resend names the packet it repeats, with no
+count of how many times it has been sent.

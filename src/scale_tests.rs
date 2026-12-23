@@ -707,6 +707,31 @@ fn scale_connections_frames() {
     report.finish();
 }
 
+/// Fill the packet ring with segments of 50 TCP flows.
+fn fill_packet_ring(app: &App) {
+    use crate::collectors::packets::RING_CAPACITY;
+    for i in 0..RING_CAPACITY as u32 {
+        let (flow, step) = (i % 50, i / 50);
+        let payload = [b'a'; 64];
+        let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+        f.extend_from_slice(&[0x45, 0, 0, 104, 0, 0, 0, 0, 64, 6, 0, 0]);
+        f.extend_from_slice(&[192, 0, 2, 20, 198, 51, 100, flow as u8]);
+        f.extend_from_slice(&(40_000 + flow as u16).to_be_bytes());
+        f.extend_from_slice(&5555u16.to_be_bytes());
+        // Every fifth segment repeats the one before it.
+        let seq = 1 + (step - u32::from(step % 5 == 4)) * 64;
+        f.extend_from_slice(&seq.to_be_bytes());
+        let flags = if step == 99 && flow.is_multiple_of(10) {
+            0x04
+        } else {
+            0x18
+        };
+        f.extend_from_slice(&[0, 0, 0, 1, 0x50, flags, 0xfa, 0xf0, 0, 0, 0, 0]);
+        f.extend_from_slice(&payload);
+        app.packet_collector.ingest_frame_for_test(&f).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "release-build timing; see the module docs"]
 fn scale_view_frames() {
@@ -725,6 +750,19 @@ fn scale_view_frames() {
             let samples = host.frames(iterations(n));
             report.record(case, n, samples, budget);
         }
+        // A full ring, whatever the connection count, with one segment in
+        // five resent and one flow in ten reset. `x` looks for resends once
+        // more for each reading of the list.
+        fill_packet_ring(&host.app);
+        host.app.ui.current_tab = Tab::Packets;
+        host.app.ui.scroll.packet_selected =
+            host.app.packet_collector.get_packets().last().map(|p| p.id);
+        for (case, findings_only) in [("frame/packets", false), ("frame/packets/findings", true)] {
+            host.app.ui.packet_expert_only = findings_only;
+            let samples = host.frames(iterations(n));
+            report.record(case, n, samples, DASHBOARD_FRAME);
+        }
+        host.app.ui.packet_expert_only = false;
         // With the kernel's TCP state and the verdicts that come of it.
         let mut host = host.with_kernel_flows();
         host.app.ui.current_tab = Tab::Dashboard;

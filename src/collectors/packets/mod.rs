@@ -2596,7 +2596,13 @@ impl PacketCollector {
                 tcp_seq: seq,
                 expert: classify_expert(proto, info, flags),
                 timestamp_ns: ns,
-                app_protocol: None,
+                // The classifier would have read the question, and without
+                // it the reply cannot be timed against its query.
+                app_protocol: (proto == "DNS").then(|| crate::dpi::AppProtocol::Dns {
+                    qname: "example.com".into(),
+                    qtype: 1,
+                    rcode: (sport == 53).then_some(0),
+                }),
                 decrypted_plaintext: None,
             });
         }

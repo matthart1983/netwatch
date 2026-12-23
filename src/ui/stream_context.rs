@@ -149,6 +149,14 @@ pub struct Conversation {
     pub duration_ms: f64,
     pub retransmits: u32,
     pub out_of_order: u32,
+    /// The initiator, then the other end: who sent a FIN.
+    pub fins: [bool; 2],
+    /// Whether the initiator sent the first reset, if there was one.
+    pub reset_by_initiator: Option<bool>,
+    /// Requests to open the connection, resent ones included.
+    pub syns: u32,
+    /// Milliseconds from the first query to the first reply.
+    pub answered_ms: Option<f64>,
 }
 
 /// Name the address pair, initiator first.
@@ -293,6 +301,11 @@ pub fn conversation(
     let mut retransmits = 0u32;
     let mut out_of_order = 0u32;
     let mut phase = Phase::Opening;
+    let mut fins = [false; 2];
+    let mut reset_by_initiator = None;
+    let mut syns = 0u32;
+    let mut asked_ns: Option<u64> = None;
+    let mut answered_ms: Option<f64> = None;
 
     let init_addr = stream.initiator.clone();
     let mut all: Vec<Rung> = Vec::with_capacity(mine.len());
@@ -313,7 +326,7 @@ pub fn conversation(
         // reason; the two must agree or the ladder contradicts the counter
         // printed directly above it.
         let mut note = None;
-        if let (Some(seq), true) = (pkt.tcp_seq, carries_payload(role)) {
+        if let (Some(seq), true) = (pkt.tcp_seq, crate::ui::packet_words::carries_payload(pkt)) {
             if !seen[dir].insert(seq) {
                 note = Some(Note::Retransmit);
                 retransmits += 1;
@@ -325,6 +338,22 @@ pub fn conversation(
         }
 
         phase = advance(phase, role);
+        match role {
+            Role::Fin => fins[dir] = true,
+            Role::Rst => {
+                reset_by_initiator.get_or_insert(from_initiator);
+            }
+            Role::Syn => syns += 1,
+            Role::Query => {
+                asked_ns.get_or_insert(pkt.timestamp_ns);
+            }
+            Role::Reply => {
+                if let (None, Some(q)) = (answered_ms, asked_ns) {
+                    answered_ms = Some(pkt.timestamp_ns.saturating_sub(q) as f64 / 1e6);
+                }
+            }
+            _ => {}
+        }
 
         all.push(Rung {
             packet_id: pkt.id,
@@ -371,12 +400,11 @@ pub fn conversation(
         duration_ms: (last_ns.saturating_sub(first_ns)) as f64 / 1_000_000.0,
         retransmits,
         out_of_order,
+        fins,
+        reset_by_initiator,
+        syns,
+        answered_ms,
     }
-}
-
-/// Whether a segment with this role occupies sequence space.
-fn carries_payload(role: Role) -> bool {
-    matches!(role, Role::Data | Role::Query | Role::Reply)
 }
 
 /// Advance the conversation phase. Reset is terminal — a flow that was reset

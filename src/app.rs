@@ -2126,6 +2126,35 @@ pub async fn run_headless(
     Ok(())
 }
 
+/// Put the cursor on the next finding the packet list shows, or the previous.
+///
+/// It searched the whole ring, so with a display filter on it could select a
+/// packet the list was hiding, and it scrolled to that packet's place in the
+/// ring rather than in the list.
+fn step_finding(app: &mut App, forward: bool) {
+    let found = {
+        let packets = app.packet_collector.get_packets();
+        let resends = ui::packets::resends(app, &packets);
+        let shown = ui::packets::visible_packets(app, &packets);
+        let mut findings = shown
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| ui::packets::is_finding(p, &resends))
+            .map(|(row, p)| (row, p.id));
+        match (app.ui.scroll.packet_selected, forward) {
+            (at, true) => findings.find(|(_, id)| *id > at.unwrap_or(0)),
+            (at, false) => findings
+                .take_while(|(_, id)| *id < at.unwrap_or(u64::MAX))
+                .last(),
+        }
+    };
+    if let Some((row, id)) = found {
+        app.ui.scroll.packet_selected = Some(id);
+        app.ui.scroll.packet_scroll = row;
+        app.ui.packet_follow = false;
+    }
+}
+
 /// Clamp a scroll position after applying a signed delta.
 /// `max` is the highest allowed index (inclusive).
 fn clamp_scroll(current: usize, delta: isize, max: usize) -> usize {
@@ -3906,17 +3935,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Char('n') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
-            let packets = app.packet_collector.get_packets();
-            let current_id = app.ui.scroll.packet_selected.unwrap_or(0);
-            if let Some((idx, pkt)) = packets
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.id > current_id && crate::ui::packets::is_expert(p))
-            {
-                app.ui.scroll.packet_selected = Some(pkt.id);
-                app.ui.scroll.packet_scroll = idx;
-                app.ui.packet_follow = false;
-            }
+            step_finding(app, true);
         }
         KeyCode::Char(']') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
             let packets = app.packet_collector.get_packets();
@@ -3946,18 +3965,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Char('N') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
-            let packets = app.packet_collector.get_packets();
-            let current_id = app.ui.scroll.packet_selected.unwrap_or(u64::MAX);
-            if let Some((idx, pkt)) = packets
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, p)| p.id < current_id && crate::ui::packets::is_expert(p))
-            {
-                app.ui.scroll.packet_selected = Some(pkt.id);
-                app.ui.scroll.packet_scroll = idx;
-                app.ui.packet_follow = false;
-            }
+            step_finding(app, false);
         }
         KeyCode::Char('f') if app.ui.current_tab == Tab::Packets => {
             app.ui.packet_follow = !app.ui.packet_follow;
@@ -4530,6 +4538,30 @@ mod quit_key_tests {
         assert!(app.caches.bookmarks.contains(&3));
         handle_key(&mut app, key(KeyCode::Char('s')));
         assert!(app.ui.stream_view_open);
+    }
+
+    /// `n` searched the whole ring, so with a filter on it put the cursor on
+    /// packets the list was hiding.
+    #[test]
+    fn n_walks_the_findings_the_list_shows() {
+        let mut app = app(false);
+        app.ui.view_mode = ViewMode::Full;
+        app.ui.current_tab = Tab::Packets;
+        app.packet_collector.seed_demo_capture();
+        let press = |app: &mut App, c| {
+            handle_key(app, key(KeyCode::Char(c)));
+            app.ui.scroll.packet_selected
+        };
+        // The resend, then the reset, and no further.
+        assert_eq!(press(&mut app, 'n'), Some(10));
+        assert_eq!(press(&mut app, 'n'), Some(11));
+        assert_eq!(press(&mut app, 'n'), Some(11));
+        assert_eq!(press(&mut app, 'N'), Some(10));
+        assert_eq!(press(&mut app, 'N'), Some(10));
+
+        app.ui.scroll.packet_selected = None;
+        app.ui.packet_filter_active = Some("dns".into());
+        assert_eq!(press(&mut app, 'n'), None);
     }
 
     #[test]
@@ -6102,7 +6134,7 @@ mod render_safety_tests {
 
         let screen = rows(&draw(&mut app));
         assert!(
-            screen.iter().any(|r| r.contains("╭ payload ")),
+            screen.iter().any(|r| r.contains("│ payload ")),
             "{screen:#?}"
         );
         for needle in ["id·name·status", "··indented"] {

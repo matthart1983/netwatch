@@ -9,6 +9,7 @@ pub mod interfaces;
 pub mod lite;
 pub mod memory_stats;
 pub mod monochrome;
+pub mod packet_words;
 pub mod packets;
 pub mod palette;
 pub mod processes;

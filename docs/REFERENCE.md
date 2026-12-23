@@ -96,7 +96,7 @@ NetWatch ships the FoxIO BSD-3 lookup database and lets you overlay your own ent
 ### Capture export
 
 Press `w` in the Packets tab to export the packets the list shows, after any display filter
-and `x` (expert findings only).
+and `x` (findings only).
 `Shift+E` does the same for a frozen [Flight Recorder](#flight-recorder) incident. Either one
 opens a preview first. The preview freezes the selection, counts what will be written and
 what will be left out, and says what the file will hold. `Enter` writes, `f` switches between
@@ -866,11 +866,22 @@ A filter of `local:` and an address keeps the connections from it.
 | `/` | Display filter |
 | `s` | Stream view |
 | `w` | Preview and export the shown packets as PCAPNG or PCAP |
-| `x` | Clear packets |
+| `d` | More rows for the selected packet |
+| `y` | Copy the selected packet |
+| `x` | Show only findings: warnings, errors and resends |
+| `n`/`N` | Next/previous finding |
 | `m` | Bookmark packet |
-| `n`/`N` | Next/prev bookmark |
+| `]`/`[` | Next/previous bookmark |
+| `X` | Clear packets |
 | `f` | Auto-follow |
 | `W` | Whois lookup for selected packet IPs |
+
+The info column says what a packet did before what it carries: `resend of #9, 250 ms later`,
+`rst, the server closed it`, `slow: 40 ms, usually 1.2 ms`. `gap` is the time since the packet on
+the row above, so with a filter on it is the time since the last packet that passed. "Client" and
+"server" are named only when the capture saw the connection open, and an answer is called slow only
+against what that resolver has been learned to take. A resend is data sent twice with one sequence
+number; the capture cannot say whether the data or its acknowledgement was lost.
 
 ### Stream View
 | Key | Action |
