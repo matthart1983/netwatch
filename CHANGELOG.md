@@ -75,9 +75,9 @@ All notable changes to NetWatch will be documented in this file.
   default, is as before: graphs take one step per sample. `smooth` slides every graph, in all three
   views, at up to 60 frames a second (30 over SSH) and eases into a new scale; on Linux its
   throughput graphs read the interface counters every 100 ms. In the config it is `graph_motion`.
-- **Graphs use the room they have.** A graph starts with a short window across its whole width and
-  the window grows as there is more to show, up to its full length; before, a five-minute graph
-  was blank on the left for its first five minutes. Heights are no longer capped on Processes,
+- **Graphs use the room they have.** In `smooth`, a graph starts with a short window across its
+  whole width and the window grows as there is more to show, up to its full length. In both modes
+  the graphs of a process have the width of their panel, and heights are no longer capped on Processes,
   Topology, Lite and the Timeline, whose tracks take the rows the event list does not need. The
   Timeline keeps round trips for the hour it can show, not ten minutes.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
@@ -92,13 +92,9 @@ All notable changes to NetWatch will be documented in this file.
   example.com`, like the data around it. `n` and `N` could select a packet the display filter was
   hiding.
 - `p` pauses the packet capture too. It stopped the refreshes, and packets went on filling the list.
-- The graphs of the selected process fill their panel. They start when the process was first
-  measured, not with the session.
-- Dashboard: the timeline covers the same time as the throughput graph and is scaled like it, so a
-  burst is at the same place in both. `avg` is of the direction the peak is in; it averaged
+- Dashboard: `avg` is of the direction the peak is in; it averaged
   received with sent, and halved a download. No packet loss is a flat line, not a raised one, and
   a probe that cannot be sent is not drawn as lost. The axis label for sent is no longer cut short.
-- The newest reading fills its columns at once. It was a sliver at the right edge until the next.
 - After the machine sleeps, graphs start again. They joined what came before the sleep to now, and
   the time netwatch started was wrong by as long as it slept.
 - Refreshes keep an even pace. Each one's lateness used to be added to the next, and one that was

@@ -145,15 +145,19 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
+    /// Its pace is [`Pace::Off`]. Apart from it, because a plot's scale asks
+    /// for this while the plot is being painted.
+    static STEPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Whether graphs take one step a refresh, each reading a column of its own.
 pub(super) fn stepped() -> bool {
-    STATE.with_borrow(|s| s.pace == Pace::Off)
+    STEPPED.get()
 }
 
 /// Start a full draw.
 pub fn begin(now: Instant, pace: Pace) {
+    STEPPED.set(pace == Pace::Off);
     STATE.with_borrow_mut(|s| {
         let wait = s.wait;
         *s = State {
@@ -376,6 +380,20 @@ mod tests {
             v.iter().copied().max().unwrap_or(0)
         });
         assert_eq!(dots(&full(at, MOVING, &again)), dots(&frame));
+    }
+
+    /// `settled` depends on the pace, and is called while a plot is painted.
+    #[test]
+    fn a_scale_can_ask_for_the_pace() {
+        let t0 = Instant::now();
+        begin(t0, MOVING);
+        let span = Stretch::new(t0 - S * 600, S * 24);
+        let signal = Signal::regular(noisy(), t0 + S * 8, S);
+        let scaled = Trace::single(t0, span, 24, signal, |v| {
+            crate::graph::settled(v.iter().copied().max().unwrap_or(0))
+        });
+        full(t0, MOVING, &scaled);
+        between(t0 + S / 2);
     }
 
     #[test]

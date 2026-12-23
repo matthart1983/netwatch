@@ -51,6 +51,10 @@ pub struct Stretch {
     from: i64,
     full: i64,
     shortest: i64,
+    /// Full length from the start.
+    fixed: bool,
+    /// Nothing from before this is shown.
+    after: i64,
 }
 
 impl Stretch {
@@ -59,7 +63,18 @@ impl Stretch {
             from: millis(from),
             full: (full.as_millis() as i64).max(1),
             shortest: SHORTEST_MS,
+            fixed: false,
+            after: i64::MIN,
         }
+    }
+
+    /// Full length from the start, as a graph that takes one step a refresh
+    /// has it. A sample then has one column all its life: it comes in at the
+    /// right edge and moves left, and the plot fills up behind it. Stretched
+    /// over the plot, a few samples are a few wide blocks.
+    pub fn fixed(mut self) -> Self {
+        self.fixed = true;
+        self
     }
 
     /// Full from the first reading on, for a graph of one thing that shares
@@ -69,7 +84,16 @@ impl Stretch {
         self
     }
 
+    /// Leave out what came before `at`.
+    pub fn after(mut self, at: Instant) -> Self {
+        self.after = millis(at);
+        self
+    }
+
     fn ms(&self, at: i64) -> i64 {
+        if self.fixed {
+            return self.full;
+        }
         (at - self.from).max(self.shortest).min(self.full)
     }
 
@@ -361,7 +385,7 @@ impl Trace {
             .into_iter()
             .map(|mut s| {
                 if stepped {
-                    s.points.retain(|p| p.0 <= at);
+                    s.points.retain(|p| p.0 <= at && p.0 >= span.after);
                     // A reading is of the time that ended at it, and stands
                     // still until the next. Drawn from its own moment on, the
                     // newest was a sliver at the edge, and the graph a reading
@@ -371,10 +395,16 @@ impl Trace {
                         s.points.iter_mut().for_each(|p| p.0 -= back);
                     }
                 }
-                s.back_to(span.from)
+                if span.fixed {
+                    s
+                } else {
+                    s.back_to(span.from)
+                }
             })
             .collect();
         let start = signals.iter().filter_map(Signal::start).min();
+        // The first cell of a reading is one it holds through all of.
+        let start = start.map(|at| if stepped { at - (cell - 1) } else { at });
         // Frames go on until the next full draw, at most a slow refresh away.
         let to = at + 12_000;
         let lines = signals
@@ -729,6 +759,26 @@ mod tests {
             for tick in 0..40 {
                 assert_eq!(at(tick), data[40 + tick..100 + tick], "{ms} ms, {tick}");
             }
+        }
+    }
+
+    /// Stepped, the plot is its full length from the start: a reading comes in
+    /// at the right edge, one slot wide, and what is left of the first is
+    /// blank.
+    #[test]
+    fn a_fixed_window_fills_from_the_right() {
+        let t0 = Instant::now();
+        let span = Stretch::new(t0, S * 60).fixed();
+        for secs in [1, 5, 40, 60, 90] {
+            let now = t0 + S * secs;
+            let data: Vec<u64> = (1..=u64::from(secs)).collect();
+            let signal = Signal::regular(data.clone(), now, S);
+            let shown = Trace::single(now, span, 60, signal.clone(), peak).values(0);
+            assert_eq!(shown, data[data.len().saturating_sub(60)..], "at {secs} s");
+            // What came before a sleep is not shown as if it led up to now.
+            let woke = span.after(now);
+            let shown = Trace::single(now, woke, 60, signal, peak).values(0);
+            assert_eq!(shown, [u64::from(secs)]);
         }
     }
 

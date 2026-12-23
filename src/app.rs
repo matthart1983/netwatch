@@ -928,7 +928,16 @@ impl App {
     /// until there is that much. Every graph has the same start, so graphs of
     /// one length share a time axis.
     pub fn graph_span(&self, full: std::time::Duration) -> crate::graph::Stretch {
-        crate::graph::Stretch::new(self.graph_from(), full)
+        self.stretch(crate::graph::Stretch::new(self.graph_from(), full))
+    }
+
+    fn stretch(&self, span: crate::graph::Stretch) -> crate::graph::Stretch {
+        if self.user_config.graph_motion {
+            span
+        } else {
+            let span = span.fixed();
+            self.woke_at.map_or(span, |woke| span.after(woke))
+        }
     }
 
     /// When the record starts: with the session, unless the histories go back
@@ -973,7 +982,8 @@ impl App {
         full: std::time::Duration,
     ) -> crate::graph::Stretch {
         let kept = self.history_kept();
-        crate::graph::Stretch::new(from.max(self.graph_from()), full.min(kept)).from_first()
+        let span = crate::graph::Stretch::new(from.max(self.graph_from()), full.min(kept));
+        self.stretch(span.from_first())
     }
 
     /// The window of a graph `slots` wide that shows a refresh a slot, or
@@ -5101,6 +5111,7 @@ mod tests {
         let t0 = app.clocks.0;
         let wall = app.clocks.1;
         let full = Duration::from_secs(300);
+        app.user_config.graph_motion = true;
         app.session_started_at = t0;
         app.graph_origin = t0;
         let later = |s: u64| t0 + Duration::from_secs(s);

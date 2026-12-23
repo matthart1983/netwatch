@@ -1082,7 +1082,14 @@ fn rtt_ceiling(shown: &[u64]) -> u64 {
 fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool, area: Rect) {
     let t = &app.theme;
     let muted = Style::default().fg(t.text_muted);
-    let full = std::time::Duration::from_secs(GRAPH_SECS);
+    let full = if app.user_config.graph_motion {
+        std::time::Duration::from_secs(GRAPH_SECS)
+    } else {
+        // A sample a column, or half of one.
+        let slots =
+            area.width.saturating_sub(4) * crate::graph::samples_per_column(app.graph_style) as u16;
+        app.refresh_interval() * u32::from(slots.max(1))
+    };
     let from = row.and_then(|row| known_since(row, app, no_rates));
     let span = app.graph_span_since(from.unwrap_or(app.graph_now()), full);
     let window = span.at(app.graph_now());
@@ -1498,24 +1505,29 @@ mod tests {
         let mut proc = pb("curl", 1, 1000.0);
         proc.rtt_ms = Some(11.0);
         let row = super::ProcRow::one(proc, &super::Extra::default(), super::Kind::Program);
-        let mut terminal = Terminal::new(TestBackend::new(100, 15)).unwrap();
-        terminal
-            .draw(|f| super::render_graphs(f, &app, Some(&row), false, Rect::new(0, 0, 100, 15)))
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let lines: Vec<String> = (0..15)
-            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
-            .collect();
-        assert!(lines[1].contains("received") && lines[1].contains("1 KB/s"));
-        assert!(lines[5].contains("sent"));
-        assert!(lines[9].contains("round trip") && lines[9].contains("11 ms"));
-        assert!(lines[13].contains("-1") && lines[13].contains("now"));
-        // The program turned up long after the session started: its graphs
-        // start with it, and fill their width.
-        for y in [3, 11] {
-            let plot: String = lines[y].chars().skip(12).take(74).collect();
-            let first = plot.chars().position(|c| c != ' ').unwrap();
-            assert!(first <= 1, "{y}: starts at {first}");
+        // Stepped, its 150 samples have half a column each, up to the right
+        // edge. Moving, they fill the width: the graphs start with the program.
+        for (motion, starts) in [(false, 11), (true, 0)] {
+            app.user_config.graph_motion = motion;
+            let mut terminal = Terminal::new(TestBackend::new(100, 15)).unwrap();
+            terminal
+                .draw(|f| {
+                    super::render_graphs(f, &app, Some(&row), false, Rect::new(0, 0, 100, 15))
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let lines: Vec<String> = (0..15)
+                .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            assert!(lines[1].contains("received") && lines[1].contains("1 KB/s"));
+            assert!(lines[5].contains("sent"));
+            assert!(lines[9].contains("round trip") && lines[9].contains("11 ms"));
+            assert!(lines[13].contains("-1") && lines[13].contains("now"));
+            for y in [3, 11] {
+                let plot: String = lines[y].chars().skip(12).take(74).collect();
+                let first = plot.chars().position(|c| c != ' ').unwrap();
+                assert!(first.abs_diff(starts) <= 1, "{y}: starts at {first}");
+            }
         }
     }
 }

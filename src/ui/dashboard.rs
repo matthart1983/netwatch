@@ -1788,6 +1788,14 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect, span: crate::graph::Str
     let plot_w = area.width.saturating_sub(2 + GUTTER + READING);
     let slots = plot_w as usize * crate::graph::samples_per_column(app.graph_style);
     let now = app.graph_now();
+    // Stepped, a sample a slot, so that everything moves together: several to
+    // a slot, and the shape changes as they cross from one to the next.
+    let moving = app.user_config.graph_motion;
+    let span = if moving {
+        span
+    } else {
+        app.graph_span_for(slots)
+    };
     let window_secs = span.at(now).as_secs();
 
     let inner = widgets::Panel::new("timeline")
@@ -1859,8 +1867,9 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect, span: crate::graph::Str
         // throughput. A ceiling one outlier cannot own — see
         // `graph::robust_max`. With a raw max, a single rtt excursion scaled
         // every other sample to the floor and the track read as a flat line.
-        // Throughput is scaled as in the graph above it, to its peak.
-        let trace = if i == 0 {
+        // Moving, throughput has the window of the graph above it, and so its
+        // scale.
+        let trace = if i == 0 && moving {
             let trace = Trace::single(now, span, slots, data, |v| {
                 v.iter().copied().max().unwrap_or(0).max(1)
             });

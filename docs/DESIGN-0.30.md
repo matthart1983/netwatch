@@ -279,7 +279,9 @@ Flattening it deletes the vocabulary and paints every nominal hop amber.
 - Two modes, `graph updates` in the settings. `tick`, the default, takes one
   step per sample and nothing moves in between, key presses included. `smooth`
   is the above. A plot must work in both.
-- A window starts short and grows (`App::graph_span`), so a plot is full-width
+- In `tick` a window has its full length from the start and a sample comes in at
+  the right edge, a column or half of one. In `smooth` a window starts short and
+  grows (`App::graph_span`), so a plot is full-width
   from the first seconds. Label it with what it covers now, not with its limit.
 - What marks a moment on a plot moves with it: draw it with `motion::over`,
   and change colour from a moment on with `GraphOpts::turning`.

@@ -314,7 +314,17 @@ pub fn robust_max(data: &[u64], percentile: f64) -> u64 {
 /// rises and falls all the time under traffic that is doing neither. This is
 /// for plots with no scale printed beside them, which can give up some height
 /// to hold still.
+///
+/// Only for a graph in motion. One that steps is redrawn whole each time, and
+/// uses the height it has.
 pub fn settled(max: u64) -> u64 {
+    if motion::stepped() {
+        return max;
+    }
+    next_step(max)
+}
+
+fn next_step(max: u64) -> u64 {
     let mut decade = 1u64;
     while max / decade >= 100 {
         decade *= 10;
