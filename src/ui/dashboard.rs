@@ -15,9 +15,19 @@ pub const DEFAULT_SORT: TabSortState = TabSortState {
     ascending: true,
 };
 
-/// Rows the hero row needs: value, baseline, `since`, and two borders — the
-/// title costs nothing now that it lives in the top border.
-const KPI_ROWS: u16 = 5;
+/// Narrowest health cell that puts a reading and its verdict on one row.
+const HEALTH_CELL_MIN_W: u16 = 27;
+
+/// Rows the health strip needs. Too narrow for a reading and its verdict side
+/// by side, a cell stacks them.
+fn health_rows(width: u16) -> u16 {
+    if width.saturating_sub(2) / 5 >= HEALTH_CELL_MIN_W {
+        4
+    } else {
+        5
+    }
+}
+
 /// Throughput and health side by side.
 const MID_ROWS: u16 = 14;
 /// The incident timeline, when the screen is tall enough to earn it.
@@ -26,7 +36,7 @@ const TIMELINE_ROWS: u16 = 6;
 /// Rows the interfaces panel needs to show its border, header and one
 /// interface. Below this it has nothing to say that its title does not.
 const IFACE_MIN_ROWS: u16 = 4;
-/// How far back the KPI tiles' sparklines look.
+/// How far back the health strip's graphs look.
 ///
 /// Fixed, and the same for every tile, because the five sit in one row and are
 /// read across. They used to plot "the last N samples" of whatever fed them —
@@ -65,36 +75,13 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     // full-width strip.
     let timeline_under_interfaces = show_timeline && iface_beside_conns;
     let timeline_full_width = show_timeline && !iface_beside_conns;
-    // A failed capture gets header rows of its own: the dashboard is the
-    // first screen, and the failure used to show only on the Packets tab. They
-    // come off the top before the layout runs, which could shrink a header
-    // and cut the fix short. The whole fix takes only rows the panels below
-    // can do without; anything shorter gets the pointer.
-    let spare = area.height.saturating_sub(
-        3 + KPI_ROWS
-            + MID_ROWS
-            + 6
-            + if timeline_full_width {
-                TIMELINE_ROWS
-            } else {
-                0
-            }
-            + 3,
-    );
-    let failure_rows = widgets::capture_failure(app).map_or(0, |error| {
-        widgets::capture_failure_lines(&app.theme, &error, area.width, spare).len() as u16
-    });
-    let (header, area) = if failure_rows > 0 {
-        let (header, rest) = widgets::take_top(area, 3 + failure_rows);
-        (Some(header), rest)
-    } else {
-        (None, area)
-    };
+    // Off the top before the layout runs, which shrinks a header on a short
+    // screen.
+    let (header, area) = widgets::take_top(area, 3);
     let mut constraints = vec![
-        Constraint::Length(if header.is_some() { 0 } else { 3 }), // header
-        Constraint::Length(KPI_ROWS),                             // hero row
-        Constraint::Length(MID_ROWS), // throughput, and interfaces when narrow
-        Constraint::Min(6),           // connections, interfaces and timeline
+        Constraint::Length(health_rows(area.width)), // health strip
+        Constraint::Length(MID_ROWS),                // throughput, and interfaces when narrow
+        Constraint::Min(6),                          // connections, interfaces and timeline
     ];
     if timeline_full_width {
         constraints.push(Constraint::Length(TIMELINE_ROWS));
@@ -106,47 +93,44 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .constraints(constraints)
         .split(area);
 
-    widgets::render_header(f, app, header.unwrap_or(chunks[0]));
-    render_kpi_strip(f, app, chunks[1]);
-    render_mid_section(f, app, chunks[2], iface_beside_conns);
+    widgets::render_header(f, app, header);
+    render_health(f, app, chunks[0]);
+    render_mid_section(f, app, chunks[1], iface_beside_conns);
     render_bottom_section(
         f,
         app,
-        chunks[3],
+        chunks[2],
         iface_beside_conns,
         timeline_under_interfaces,
     );
     if timeline_full_width {
-        render_timeline(f, app, chunks[4]);
+        render_timeline(f, app, chunks[3]);
     }
     render_footer(f, app, chunks[chunks.len() - 1]);
 }
 
-// ── KPI strip ───────────────────────────────────────────────
+// ── Health strip ────────────────────────────────────────────
 
-/// A hero-row number together with what netwatch knows about it.
+/// One cell of the health strip: a number together with what netwatch knows
+/// about it.
 ///
-/// The v0.29 tiles showed a value and a trend arrow, which says whether the
-/// last few samples went up — not whether the number is *wrong*. `41 ms` means
-/// nothing until you know the resolver normally answers in 1.2. So every tile
-/// that has a baseline carries `base · σ · nominal | N.Nσ`, and the one that
-/// is deviating says since when.
+/// `41 ms` means nothing until you know the resolver normally answers in 1.2,
+/// so the verdict is a word beside the value and the baseline is under it.
 struct Reading {
-    /// `base 1.2 · σ 0.5 · 3.2σ`, or a plain qualifier for metrics with no
-    /// learned distribution.
+    /// `nominal`, `33× base`, `learning`.
+    word: String,
+    /// `base 1.2 ±0.5`, or what the metric has in place of a baseline.
     detail: String,
-    /// Set when the metric is currently the subject of an open issue.
-    since: Option<String>,
     severity: Color,
 }
 
 impl Reading {
     /// A metric with no baseline: the qualifier is whatever the tile can say
     /// for itself.
-    fn plain(detail: impl Into<String>, severity: Color) -> Self {
+    fn plain(word: impl Into<String>, detail: impl Into<String>, severity: Color) -> Self {
         Self {
+            word: word.into(),
             detail: detail.into(),
-            since: None,
             severity,
         }
     }
@@ -161,15 +145,20 @@ impl Reading {
         let t = &app.theme;
         let store = &app.diagnose.baselines;
         let readiness = store.readiness(subject, metric);
-        let Some(base) = store.get(subject, metric) else {
-            return Reading::plain(readiness.label(), t.text_muted);
+        let base = store.get(subject, metric).filter(|_| readiness.is_ready());
+        let Some(base) = base else {
+            let label = readiness.label();
+            return match label.strip_prefix("learning ") {
+                Some(progress) => {
+                    Reading::plain("learning", progress.replace('/', " of "), t.text_muted)
+                }
+                None => Reading::plain("", label, t.text_muted),
+            };
         };
-        if !readiness.is_ready() {
-            return Reading::plain(readiness.label(), t.text_muted);
-        }
         let Some(v) = value else {
             return Reading::plain(
-                format!("base {} · no reading", fmt_ms(base.mean)),
+                "no reading",
+                format!("base {}", fmt_ms(base.mean)),
                 t.text_muted,
             );
         };
@@ -183,36 +172,28 @@ impl Reading {
         let above = base.sigma_above(v, floor).unwrap_or(0.0);
         // Only deviation upward is interesting for a latency metric: a
         // resolver answering faster than baseline is not a finding.
-        let (qualifier, severity) = if above >= 3.0 {
-            (format!("{above:.1}σ"), t.status_error)
+        let severity = if above >= 3.0 {
+            t.status_error
         } else if above >= 2.0 {
-            (format!("{above:.1}σ"), t.status_warn)
+            t.status_warn
         } else {
-            ("nominal".to_string(), t.status_good)
+            t.status_good
         };
-
-        // `since` comes from the open issue, not from a second clock — the
-        // tile and the Diagnose tab must not disagree about when this started.
-        let rule = crate::diagnose::live::BASELINED_METRICS
-            .iter()
-            .find(|(m, _)| *m == metric)
-            .map(|(_, r)| *r);
-        let since = rule.and_then(|r| {
-            app.diagnose
-                .engine
-                .issues()
-                .iter()
-                .find(|i| i.rule == r && i.state.is_open() && i.subject.label() == subject)
-                .map(|i| crate::diagnose::issue::short_time(&i.since).to_string())
-        });
-
+        // How many times the usual, which needs no statistics to read. A move
+        // that is large only against a tight baseline has no such number.
+        let ratio = v / base.mean;
+        let word = if above < 2.0 {
+            "nominal".to_string()
+        } else if ratio >= 10.0 {
+            format!("{ratio:.0}× base")
+        } else if ratio >= 2.0 {
+            format!("{ratio:.1}× base")
+        } else {
+            format!("{above:.1}σ high")
+        };
         Reading {
-            detail: format!(
-                "base {} · σ {} · {qualifier}",
-                fmt_ms(base.mean),
-                fmt_ms(sigma)
-            ),
-            since,
+            word,
+            detail: format!("base {} ±{}", fmt_ms(base.mean), fmt_ms(sigma)),
             severity,
         }
     }
@@ -237,162 +218,267 @@ fn fmt_ms(v: f64) -> String {
     }
 }
 
-/// The hero row: five tiles, each a number netwatch is prepared to defend.
-///
-/// The set changed from v0.29. `internet rtt` was already being probed and
-/// baselined and simply never drawn — the one measurement that separates "my
-/// router is fine, the line is down" from "my router is down". `retrans` took
-/// the slot `throughput` held, because throughput is the panel immediately
-/// below this row and a tile of the same number twice is a wasted fifth of the
 /// Wall-clock span covered by `samples` taken one per health probe.
 fn probe_window_secs(app: &App, samples: usize) -> u64 {
     let tick_secs = (app.user_config.refresh_rate_ms / 1000).max(1);
     samples as u64 * tick_secs * crate::app::HEALTH_PROBE_TICKS as u64
 }
 
-/// row.
-fn render_kpi_strip(f: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 5); 5])
-        .split(area);
+/// A cell of the strip, before it is drawn.
+struct HealthCell {
+    label: &'static str,
+    value: Option<String>,
+    unit: &'static str,
+    reading: Reading,
+    history: Vec<u64>,
+    /// Diagnose rules that would explain an alarm here, if one fired.
+    rules: &'static [&'static str],
+}
 
+/// The five readings, in one panel.
+///
+/// `internet` separates "my router is fine, the line is down" from "my router
+/// is down". Throughput is not here: it is the panel immediately below.
+fn health_cells(app: &App) -> Vec<HealthCell> {
     let t = &app.theme;
     let hs = app.health_prober.status();
     let cfg = &app.config_collector.config;
-    let gw_history = rtt_history_to_u64(hs.gateway_rtt_history.as_slices().0);
-    let dns_history = rtt_history_to_u64(hs.dns_rtt_history.as_slices().0);
-    let net_history = rtt_history_to_u64(hs.internet_rtt_history.as_slices().0);
-    let loss_history = rtt_history_to_loss(hs.gateway_rtt_history.as_slices().0);
-    // Health series advance once per probe; anything sampled per tick would
-    // pass `tick_secs` instead. Both land on `KPI_WINDOW_SECS`.
-    let tick_secs = (app.user_config.refresh_rate_ms / 1000).max(1);
-    let probe_secs = tick_secs * crate::app::HEALTH_PROBE_TICKS as u64;
-
-    let gw_subject = cfg.gateway.clone().unwrap_or_default();
-    let dns_subject = cfg.primary_dns().unwrap_or_default();
-
-    render_kpi_tile(
-        f,
-        app,
-        cols[0],
-        "gateway rtt",
-        hs.gateway_rtt_ms.map(fmt_ms),
-        "ms",
-        Reading::baselined(app, &gw_subject, "gateway.rtt", hs.gateway_rtt_ms),
-        &gw_history,
-        probe_secs,
-        &["gateway."],
-    );
-
-    render_kpi_tile(
-        f,
-        app,
-        cols[1],
-        "dns rtt",
-        hs.dns_rtt_ms.map(fmt_ms),
-        "ms",
-        Reading::baselined(app, &dns_subject, "dns.rtt_p50", hs.dns_rtt_ms),
-        &dns_history,
-        probe_secs,
-        &["dns."],
-    );
-
-    render_kpi_tile(
-        f,
-        app,
-        cols[2],
-        "internet rtt",
-        hs.internet_rtt_ms.map(fmt_ms),
-        "ms",
-        Reading::baselined(app, "internet", "path.rtt", hs.internet_rtt_ms),
-        &net_history,
-        probe_secs,
-        &["path."],
-    );
+    let gateway = cfg.gateway.clone().unwrap_or_default();
+    let dns = cfg.primary_dns().unwrap_or_default();
+    let rtt = |label, value: Option<f64>, subject: &str, metric, history: &_, rules| HealthCell {
+        label,
+        value: value.map(fmt_ms),
+        unit: "ms",
+        reading: Reading::baselined(app, subject, metric, value),
+        history: rtt_history_to_u64(history),
+        rules,
+    };
 
     // Loss has no learned distribution: the only healthy value is zero, so
     // there is nothing to be σ away from. It says what window it measured
     // over instead, which is the thing a reader would otherwise assume wrong.
     //
     // And a probe that has not completed, or could not be sent, has no loss
-    // figure at all. The tile says so — with the reason — instead of the 100%
+    // figure at all. The cell says so, with the reason, instead of the 100%
     // that used to greet every fresh start and every host with ICMP blocked.
     let measured = [hs.gateway_loss.pct(), hs.dns_loss.pct()]
         .into_iter()
         .flatten()
         .reduce(f64::max);
-    let (loss_value, loss_detail, loss_color) = match measured {
-        Some(max_loss) => {
-            let color = if max_loss < 1.0 {
-                t.status_good
-            } else if max_loss < 50.0 {
-                t.status_warn
+    let loss = match measured {
+        Some(pct) => {
+            let (word, color) = if pct <= 0.0 {
+                ("none", t.status_good)
+            } else if pct < 1.0 {
+                ("slight", t.status_good)
+            } else if pct < 50.0 {
+                ("losing", t.status_warn)
             } else {
-                t.status_error
+                ("heavy", t.status_error)
             };
-            // Health samples are one per probe, not one per second: counting
-            // them as seconds under-reported the window by the probe cadence,
-            // so a five-minute loss figure was labelled "60s".
-            // Clamped to the sparkline beside it: the label names the window
-            // the reader is looking at, not everything retained behind it.
-            let detail = format!(
-                "{}s window",
-                probe_window_secs(app, hs.gateway_rtt_history.len()).min(KPI_WINDOW_SECS)
-            );
-            (Some(format!("{max_loss:.0}")), detail, color)
+            // Clamped to the graph beside it: the label names the window the
+            // reader is looking at, not everything retained behind it.
+            let secs = probe_window_secs(app, hs.gateway_rtt_history.len()).min(KPI_WINDOW_SECS);
+            Reading::plain(word, format!("{} window", fmt_window(secs)), color)
         }
-        None => {
-            let detail = hs
-                .gateway_loss
-                .note()
-                .or(hs.dns_loss.note())
-                .map(|why| format!("unmeasured: {why}"))
-                .unwrap_or_else(|| "probing".to_string());
-            (None, detail, t.text_muted)
-        }
+        None => match hs.gateway_loss.note().or(hs.dns_loss.note()) {
+            Some(why) => Reading::plain("unmeasured", why, t.text_muted),
+            None => Reading::plain("", "probing", t.text_muted),
+        },
     };
-    render_kpi_tile(
-        f,
-        app,
-        cols[3],
-        "loss",
-        loss_value,
-        "%",
-        Reading::plain(loss_detail, loss_color),
-        &loss_history,
-        probe_secs,
-        &["path.high_loss", "gateway.unreachable"],
-    );
 
     // Retransmits per minute across every socket with tcp_info, and where they
     // are concentrated. "12/min spread over forty sockets" and "12/min all on
     // one" are different problems, and the second is the common one.
-    let (retrans_per_min, worst) = session_retrans(app);
-    let retrans_color = if retrans_per_min == 0.0 {
-        t.status_good
-    } else if retrans_per_min < 10.0 {
-        t.status_warn
+    let (per_min, worst) = session_retrans(app);
+    let retrans = match worst {
+        Some(w) => Reading::plain(
+            w.process,
+            format!(
+                "{} {}",
+                if w.share >= 0.8 { "all on" } else { "most on" },
+                w.peer
+            ),
+            if per_min < 10.0 {
+                t.status_warn
+            } else {
+                t.status_error
+            },
+        ),
+        None => Reading::plain("none", "open sockets", t.status_good),
+    };
+
+    vec![
+        rtt(
+            "gateway",
+            hs.gateway_rtt_ms,
+            &gateway,
+            "gateway.rtt",
+            &hs.gateway_rtt_history,
+            &["gateway."],
+        ),
+        rtt(
+            "dns",
+            hs.dns_rtt_ms,
+            &dns,
+            "dns.rtt_p50",
+            &hs.dns_rtt_history,
+            &["dns."],
+        ),
+        rtt(
+            "internet",
+            hs.internet_rtt_ms,
+            "internet",
+            "path.rtt",
+            &hs.internet_rtt_history,
+            &["path."],
+        ),
+        HealthCell {
+            label: "loss",
+            value: measured.map(|pct| format!("{pct:.0}")),
+            unit: "%",
+            reading: loss,
+            history: rtt_history_to_loss(&hs.gateway_rtt_history),
+            rules: &["path.high_loss", "gateway.unreachable"],
+        },
+        HealthCell {
+            label: "retrans",
+            value: Some(format!("{per_min:.0}")),
+            unit: "/min",
+            reading: retrans,
+            history: Vec::new(),
+            rules: &["tcp.retrans_burst"],
+        },
+    ]
+}
+
+/// ```text
+/// ╭ health ──────────────────────────────── last 5m against each baseline ╮
+/// │ gateway  1.1 ms      nominal │ dns      40 ms      33× base │ …       │
+/// │ ⣀⣠⣠⣀⣠⣀⣄⣄⣀      base 1.6 ±0.7 │ ⣀⣀⣀⣀⣴⣷⣿⣿⣿      base 1.2 ±0.4 │ …       │
+/// ╰───────────────────────────────────────────────────────────────────────╯
+/// ```
+fn render_health(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let cells = health_cells(app);
+    let inner = widgets::Panel::new("health")
+        .meta(format!(
+            "last {} against each baseline",
+            fmt_window(KPI_WINDOW_SECS)
+        ))
+        .fit(area.width)
+        .render(f, t, area);
+    if inner.height < 2 || inner.width < 40 {
+        return;
+    }
+    // Health series advance once per probe.
+    let probe_secs = probe_window_secs(app, 1);
+    let edge = |i: usize| inner.x + (usize::from(inner.width) * i / cells.len()) as u16;
+    for (i, cell) in cells.iter().enumerate() {
+        let from = edge(i);
+        if i > 0 {
+            for y in inner.y..inner.bottom() {
+                f.buffer_mut()[(from, y)]
+                    .set_symbol("│")
+                    .set_style(Style::default().fg(t.border));
+            }
+        }
+        // A column of padding either side, and one for the rule.
+        let x = from + if i > 0 { 2 } else { 1 };
+        let area = Rect::new(x, inner.y, edge(i + 1).saturating_sub(x + 1), inner.height);
+        render_health_cell(f, app, cell, probe_secs, area);
+    }
+}
+
+fn render_health_cell(f: &mut Frame, app: &App, cell: &HealthCell, probe_secs: u64, area: Rect) {
+    let t = &app.theme;
+    let r = &cell.reading;
+    let alarmed = r.severity == t.status_warn || r.severity == t.status_error;
+    let word = Style::default().fg(r.severity);
+    let word = if alarmed { word.bold() } else { word };
+    let muted = Style::default().fg(t.text_muted);
+    let value = vec![
+        Span::styled(
+            cell.value.clone().unwrap_or_else(|| "—".into()),
+            Style::default().fg(t.text_primary).bold(),
+        ),
+        Span::styled(format!(" {}", cell.unit), muted),
+    ];
+    let row = |n: u16| Rect::new(area.x, area.y + n, area.width, 1);
+    let width = usize::from(area.width);
+    // Alarmed on a threshold with no confirmed issue is normal, and beside a
+    // status line reading "no issues" it needs saying.
+    let detail = if alarmed && !issue_behind(app, cell.rules) {
+        "no issue raised"
     } else {
-        t.status_error
+        r.detail.as_str()
     };
-    let retrans_detail = match worst {
-        Some((peer, share)) if share >= 0.8 => format!("all on {peer}"),
-        Some((peer, _)) => format!("most on {peer}"),
-        None => "none in session".to_string(),
+
+    // Stacked: the reading, then its verdict, then the baseline.
+    if area.height >= 3 {
+        f.render_widget(Paragraph::new(cell.label).style(muted), row(0));
+        f.render_widget(Paragraph::new(Line::from(value)), row(1));
+        let last = if r.word.is_empty() { detail } else { &r.word };
+        let style = if r.word.is_empty() { muted } else { word };
+        f.render_widget(
+            Paragraph::new(truncate(last, width).to_string()).style(style),
+            row(2),
+        );
+        return;
+    }
+
+    let mut left = vec![Span::styled(
+        format!("{:<9}", cell.label),
+        if alarmed { word } else { muted },
+    )];
+    left.extend(value);
+    let used: usize = left
+        .iter()
+        .map(|s| crate::ui::text::width(&s.content))
+        .sum();
+    f.render_widget(Paragraph::new(Line::from(left)), row(0));
+    let right = |f: &mut Frame, n: u16, text: &str, style: Style, room: usize| {
+        let text = truncate(text, room);
+        let w = crate::ui::text::width(&text) as u16;
+        f.render_widget(
+            Paragraph::new(text.to_string()).style(style),
+            Rect::new(area.right() - w, area.y + n, w, 1),
+        );
+        w
     };
-    render_kpi_tile(
-        f,
-        app,
-        cols[4],
-        "retrans",
-        Some(format!("{retrans_per_min:.0}")),
-        "/min",
-        Reading::plain(retrans_detail, retrans_color),
-        &[],
+    right(f, 0, &r.word, word, width.saturating_sub(used + 1));
+    let detail_w = right(f, 1, detail, muted, width);
+
+    // The graph takes what the baseline left, down to a floor below which it
+    // is noise rather than a trend.
+    let spark_w = area.width.saturating_sub(detail_w + 2);
+    if cell.history.is_empty() || spark_w < 8 {
+        return;
+    }
+    // Onto the shared window, so a column is the same moment in every cell.
+    let data = crate::graph::resample_recorded(
+        &cell.history,
         probe_secs,
-        &["tcp.retrans_burst"],
+        KPI_WINDOW_SECS,
+        usize::from(spark_w),
     );
+    let drawn = data.len() as u16;
+    crate::graph::render_bucketed_with_max(
+        f,
+        Rect::new(area.x + spark_w - drawn, area.y + 1, drawn, 1),
+        &data,
+        crate::graph::robust_max(&data, 0.95),
+        app.graph_style,
+        if alarmed { r.severity } else { t.neutral() },
+        app.graph_opts(),
+    );
+}
+
+/// Where the session's retransmits are concentrated.
+struct RetransWorst {
+    process: String,
+    peer: String,
+    share: f64,
 }
 
 /// Session retransmits per minute, and the peer carrying most of them.
@@ -401,7 +487,7 @@ fn render_kpi_strip(f: &mut Frame, app: &App, area: Rect) {
 /// is that total over how long netwatch has been watching. Sockets that closed
 /// before this sample are not counted — the number describes what is open now,
 /// which is what the tile's second line says.
-fn session_retrans(app: &App) -> (f64, Option<(String, f64)>) {
+fn session_retrans(app: &App) -> (f64, Option<RetransWorst>) {
     let conns = app.connection_collector.connections();
     let total: u64 = conns.iter().map(|c| c.retransmits as u64).sum();
     if total == 0 {
@@ -413,32 +499,17 @@ fn session_retrans(app: &App) -> (f64, Option<(String, f64)>) {
         .iter()
         .filter(|c| c.retransmits > 0)
         .max_by_key(|c| c.retransmits)
-        .map(|c| {
-            (
-                remote_host_only(&c.remote_addr),
-                c.retransmits as f64 / total as f64,
-            )
+        .map(|c| RetransWorst {
+            process: owner(c.process_name.as_deref(), c.pid),
+            peer: remote_host_only(&c.remote_addr),
+            share: c.retransmits as f64 / total as f64,
         });
     (total as f64 / minutes, worst)
 }
 
-/// One hero tile.
+/// Whether Diagnose has an open Issue behind a cell's alarm colour.
 ///
-/// ```text
-/// ╭ dns rtt ─────────────────────╮   <- title in the border, severity-coloured
-/// │ 41 ms              ▁▂▃▂▁     │   <- value, unit, inline history
-/// │ base 1.2 · σ 0.5 · 3.2σ      │
-/// │ since 06:48                  │   <- only while it is deviating
-/// ╰──────────────────────────────╯
-/// ```
-///
-/// Status reaches the reader through the label and the border, not through a
-/// dot in front of the number: a coloured bullet is a fifth thing on the row
-/// competing with four that carry meaning, and the spec reserves status colour
-/// for the value's relationship to its threshold.
-/// Whether Diagnose has an open Issue behind a tile's alarm colour.
-///
-/// A tile alarms on a threshold; Diagnose opens an issue only once a
+/// A cell alarms on a threshold; Diagnose opens an issue only once a
 /// condition has been confirmed across samples and its rule has the evidence
 /// it needs. The two disagreeing is normal and often correct — but a red
 /// border beside a status line reading "no issues" is a contradiction on
@@ -451,128 +522,6 @@ fn issue_behind(app: &App, rules: &[&str]) -> bool {
         .primary_issues()
         .iter()
         .any(|i| rules.iter().any(|r| i.rule.starts_with(r)))
-}
-
-fn render_kpi_tile(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    label: &str,
-    value: Option<String>,
-    unit: &str,
-    reading: Reading,
-    history: &[u64],
-    secs_per_sample: u64,
-    // Diagnose rules that would explain this tile's alarm, if one fired.
-    rules: &[&str],
-) {
-    let t = &app.theme;
-    // A tile only takes a coloured border when it is actually saying
-    // something. Bordering every tile green makes the amber one no louder.
-    let alarmed = reading.severity == t.status_warn || reading.severity == t.status_error;
-    let (title, trend) = if alarmed {
-        (reading.severity, reading.severity)
-    } else {
-        (t.title(), t.neutral())
-    };
-    // The title rides in the border, like every other box in the tool. It used
-    // to sit on the first content row, which spent a row on a heading and made
-    // the hero tiles the one panel shape that did not match the rest.
-    let inner = widgets::Panel::styled(vec![Span::styled(
-        label.to_string(),
-        Style::default().fg(title).bold(),
-    )])
-    .border(if alarmed { reading.severity } else { t.border })
-    .fit(area.width)
-    .render(f, t, area);
-    if inner.height == 0 || inner.width < 4 {
-        return;
-    }
-
-    let row = |n: u16| Rect {
-        x: inner.x + 1,
-        y: inner.y + n,
-        width: inner.width.saturating_sub(2),
-        height: 1,
-    };
-
-    // Row 0 — value and unit on the left, the history sparkline on the right.
-    {
-        let value_line = Line::from(vec![
-            Span::styled(
-                value.clone().unwrap_or_else(|| "—".into()),
-                Style::default().fg(t.text_primary).bold(),
-            ),
-            Span::styled(format!(" {unit}"), Style::default().fg(t.text_muted)),
-        ]);
-        let used =
-            value.as_ref().map(|v| v.chars().count()).unwrap_or(1) + 1 + unit.chars().count();
-        f.render_widget(Paragraph::new(value_line), row(0));
-
-        // The sparkline takes whatever the number left, down to a floor below
-        // which it is noise rather than a trend.
-        let spark_w = (inner.width as usize).saturating_sub(used + 3);
-        if !history.is_empty() && spark_w >= 8 {
-            let spark = Rect {
-                x: inner.x + inner.width - 1 - spark_w as u16,
-                y: inner.y,
-                width: spark_w as u16,
-                height: 1,
-            };
-            // Onto the shared window, so a column is the same moment in every
-            // tile whatever cadence fed it.
-            let data = crate::graph::resample_to_window(
-                history,
-                secs_per_sample,
-                KPI_WINDOW_SECS,
-                spark_w,
-            );
-            let max = crate::graph::robust_max(&data, 0.95);
-            crate::graph::render_bucketed_with_max(
-                f,
-                spark,
-                &data,
-                max,
-                app.graph_style,
-                trend,
-                app.graph_opts(),
-            );
-        }
-    }
-
-    // Row 1 — the baseline. Row 2 — when it started, or why nothing has been
-    // raised about it.
-    if inner.height >= 2 {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                widgets::ellipsise(&reading.detail, inner.width.saturating_sub(2) as usize),
-                Style::default().fg(t.text_muted),
-            ))),
-            row(1),
-        );
-    }
-    if inner.height >= 3 {
-        // On its own row rather than appended to the detail: "most on
-        // 54.152.65.118" already fills a fifth of the screen's width, and the
-        // note is the half that got truncated when the two shared a line.
-        if let Some(since) = &reading.since {
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!("since {since}"),
-                    Style::default().fg(reading.severity),
-                ))),
-                row(2),
-            );
-        } else if alarmed && !issue_behind(app, rules) {
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "no issue raised",
-                    Style::default().fg(t.text_muted),
-                ))),
-                row(2),
-            );
-        }
-    }
 }
 
 // ── Mid section: Active Interface + Throughput ──────────────
@@ -896,6 +845,63 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
             height: 1,
         },
     );
+    render_onset(f, app, plot, axis_y);
+}
+
+/// Where the worst open issue began, on a chart whose right edge is now: did
+/// the traffic change when the trouble started?
+fn render_onset(f: &mut Frame, app: &App, plot: Rect, axis_y: u16) {
+    let t = &app.theme;
+    let Some(issue) = app
+        .diagnose
+        .engine
+        .primary_issues()
+        .into_iter()
+        .find(|i| !matches!(i.state, crate::diagnose::issue::IssueState::Muted { .. }))
+    else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let Some(opened) = crate::ui::timeline_tracks::issue_opened(app, issue, now) else {
+        return;
+    };
+    let tick = u128::from(app.user_config.refresh_rate_ms.max(1));
+    let samples = now.saturating_duration_since(opened).as_millis() / tick;
+    let back = samples / crate::graph::samples_per_column(app.graph_style) as u128;
+    let Some(x) = u16::try_from(back)
+        .ok()
+        .and_then(|back| (plot.width - 1).checked_sub(back))
+    else {
+        return;
+    };
+    let style = Style::default().fg(crate::ui::diagnose::severity_color(issue.severity, t));
+    let buf = f.buffer_mut();
+    for y in plot.y..plot.bottom() {
+        buf[(plot.x + x, y)].set_symbol("│").set_style(style);
+    }
+    let title = format!(
+        "{} {}",
+        crate::diagnose::issue::short_time(&issue.since),
+        issue.title
+    );
+    // Right of the mark, or left of it when the mark is new and by the edge.
+    let after = usize::from(plot.width - x);
+    let right = format!("▲ {title} ");
+    let left = format!(" {title} ▲");
+    let (text, at) = if crate::ui::text::width(&right) <= after {
+        (right, plot.x + x)
+    } else {
+        let w = crate::ui::text::width(&left) as u16;
+        match (x + 1).checked_sub(w) {
+            Some(from) => (left, plot.x + from),
+            None => ("▲".to_string(), plot.x + x),
+        }
+    };
+    let w = crate::ui::text::width(&text) as u16;
+    f.render_widget(
+        Paragraph::new(text).style(style),
+        Rect::new(at, axis_y, w, 1),
+    );
 }
 
 /// Connections, ordered by concern.
@@ -912,24 +918,37 @@ fn render_throughput_chart(f: &mut Frame, app: &App, area: Rect) {
 fn render_connections(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let groups = connection_groups(app);
-    let conns: usize = groups.iter().map(|g| g.conns.len()).sum();
+    let conns: usize = groups.iter().map(|g| g.count).sum();
     let no_rates = widgets::capture_failure(app).is_some()
         && groups
             .iter()
             .flat_map(|g| g.conns.iter())
             .all(|c| c.rx_rate.is_none() && c.tx_rate.is_none() && c.rtt_ms.is_none());
-    let mut meta = if groups.len() == conns {
-        format!("{conns} · sorted by concern")
+    let trouble: usize = groups
+        .iter()
+        .flat_map(|g| g.conns.iter())
+        .filter(|c| c.concern > 0)
+        .map(|c| c.count)
+        .sum();
+    let mut meta = vec![Span::styled(
+        format!("{conns} open"),
+        Style::default().fg(t.text_muted),
+    )];
+    meta.push(if trouble > 0 {
+        Span::styled(
+            format!(
+                " · {trouble} {} attention",
+                if trouble == 1 { "needs" } else { "need" }
+            ),
+            Style::default().fg(t.status_warn),
+        )
     } else {
-        format!("{conns} in {} processes · sorted by concern", groups.len())
-    };
-    if no_rates {
-        meta.push_str(" · rates and rtt need capture");
-    }
+        Span::styled(" · busiest first", Style::default().fg(t.text_muted))
+    });
 
     let inner = widgets::Panel::new("connections")
         .tab_badge(crate::app::Tab::Connections)
-        .meta_styled(vec![Span::styled(meta, Style::default().fg(t.text_muted))])
+        .meta_styled(meta)
         .fit(area.width)
         .render(f, t, area);
 
@@ -955,26 +974,32 @@ fn render_connections(f: &mut Frame, app: &App, area: Rect) {
     // than squeeze it, which at 80 columns left a titled, empty box as the
     // dashboard's largest panel. Columns now drop in the order a reader can
     // best do without them, and the table is drawn with what is left.
-    const NAMES: [&str; 8] = [
-        "process", "remote", "app", "rx/s", "tx/s", "rtt", "retr", "verdict",
+    const NAMES: [&str; 10] = [
+        "process", "remote", "app", "conns", "state", "rx/s", "tx/s", "rtt", "retr", "verdict",
     ];
-    const FIXED: [u16; 8] = [PROC, 0, 0, RATE, RATE, RTT, RETR, VERDICT];
-    let mut keep = [true; 8];
+    const CONNS: u16 = 7;
+    const STATE: u16 = 12;
+    const FIXED: [u16; 10] = [PROC, 0, 0, CONNS, STATE, RATE, RATE, RTT, RETR, VERDICT];
+    let any = |f: fn(&ConnRow) -> bool| groups.iter().flat_map(|g| g.conns.iter()).any(f);
+    let mut keep = [true; 10];
     if no_rates {
-        keep[3] = false;
-        keep[4] = false;
         keep[5] = false;
+        keep[6] = false;
+        keep[7] = false;
+    } else {
+        // The state is what is left to say about a socket nobody can measure.
+        keep[4] = false;
     }
-    // `retr 0` and `verdict —` on every row are two columns that say "nothing
-    // here" a dozen times. They appear when a row has something to put in
-    // them, which is also when they are worth reading.
-    let all = || groups.iter().flat_map(|g| g.conns.iter());
-    keep[6] = all().any(|c| c.retrans > 0);
-    keep[7] = all().any(|c| c.verdict.is_some());
+    // A column that would say "nothing here" on every row is left out until a
+    // row has something to put in it.
+    keep[2] = any(|c| !c.app.is_empty());
+    keep[3] = groups.iter().any(|g| g.count > 1);
+    keep[8] = any(|c| c.retrans > 0);
+    keep[9] = any(|c| c.verdict.is_some());
     let fixed_of =
-        |keep: &[bool; 8]| -> u16 { (0..8).filter(|&i| keep[i]).map(|i| FIXED[i]).sum() };
-    // retr, verdict, rtt, then the rates: least to most missed.
-    for drop in [6usize, 7, 5, 4, 3] {
+        |keep: &[bool; 10]| -> u16 { (0..10).filter(|&i| keep[i]).map(|i| FIXED[i]).sum() };
+    // Least to most missed.
+    for drop in [3usize, 4, 8, 9, 7, 6, 5] {
         if inner.width > fixed_of(&keep) + 20 {
             break;
         }
@@ -991,23 +1016,37 @@ fn render_connections(f: &mut Frame, app: &App, area: Rect) {
     let remote_w = if keep[2] { elastic * 2 / 5 } else { elastic };
     let app_w = elastic - remote_w;
 
-    let widths: Vec<Constraint> = [PROC, remote_w, app_w, RATE, RATE, RTT, RETR, VERDICT]
-        .into_iter()
-        .zip(keep)
-        .filter(|&(_, k)| k)
-        .map(|(w, _)| Constraint::Length(w))
-        .collect();
+    let widths: Vec<Constraint> = [
+        PROC, remote_w, app_w, CONNS, STATE, RATE, RATE, RTT, RETR, VERDICT,
+    ]
+    .into_iter()
+    .zip(keep)
+    .filter(|&(_, k)| k)
+    .map(|(w, _)| Constraint::Length(w))
+    .collect();
 
     let header = Row::new(
         NAMES
             .into_iter()
             .zip(keep)
             .filter(|&(_, k)| k)
-            .map(|(h, _)| Cell::from(h).style(Style::default().fg(t.text_muted))),
+            .map(|(h, _)| {
+                // Over their numbers, which are set from the right.
+                let right = matches!(h, "conns" | "rx/s" | "tx/s" | "rtt" | "retr");
+                let gap = if h == "conns" { "  " } else { "" };
+                Cell::from(Line::from(format!("{h}{gap}")).alignment(if right {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                }))
+                .style(Style::default().fg(t.text_muted))
+            }),
     );
 
-    let all = dash_rows(&groups, &app.ui.dashboard_collapsed);
     let height = inner.height.saturating_sub(1) as usize;
+    // The key handlers number the rows as they were drawn.
+    app.ui.dashboard_fold.rows.set(height);
+    let all = dash_rows(&groups, &app.ui.dashboard_fold);
     // Keep the cursor on screen, through the same windowing the tabs use.
     // With no cursor the panel stays anchored at the top, which is what a
     // reader who never pressed an arrow key expects to see.
@@ -1020,111 +1059,154 @@ fn render_connections(f: &mut Frame, app: &App, area: Rect) {
         .map(|i| crate::ui::tree::window_top(i, all.len(), height))
         .unwrap_or(0);
 
-    let body: Vec<Row> = all
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(height)
-        .map(|(i, dr)| {
-            let cells = ConnCells::new(dr, PROC as usize - 1);
-            let r = &cells;
-            let is_selected = selected == Some(i);
-            let rate = |v: Option<f64>, color: Color| match v {
-                Some(x) if x >= 1.0 => Cell::from(
-                    Line::from(Span::styled(
-                        widgets::format_bytes_rate(x),
-                        Style::default().fg(color),
-                    ))
-                    .alignment(Alignment::Right),
-                ),
-                _ => Cell::from(
-                    Line::from(Span::styled(
-                        widgets::NO_VALUE,
-                        Style::default().fg(t.text_muted),
-                    ))
-                    .alignment(Alignment::Right),
-                ),
-            };
-            let cells = vec![
-                Cell::from(r.process.clone()).style(if r.bold {
-                    Style::default().fg(t.text_primary).bold()
+    let body: Vec<Row> =
+        all.iter()
+            .enumerate()
+            .skip(first)
+            .take(height)
+            .map(|(i, dr)| {
+                let is_selected = selected == Some(i);
+                let highlight = if is_selected {
+                    Style::default().bg(t.selection_bg)
                 } else {
-                    Style::default().fg(t.text_primary)
-                }),
-                Cell::from(truncate(&r.remote, (remote_w as usize).saturating_sub(1))).style(
-                    Style::default().fg(if r.muted_remote {
-                        // A count is not an address. Dimming it keeps the
-                        // column scannable as "where is this going".
-                        t.text_muted
+                    Style::default()
+                };
+                if matches!(dr, DashRow::Note { .. }) {
+                    // Written across the columns once the table is down.
+                    return Row::new([Cell::default()]).style(highlight);
+                }
+                let cells = ConnCells::new(dr, PROC as usize - 1);
+                let r = &cells;
+                let rate = |v: Option<f64>, color: Color| match v {
+                    Some(x) if x >= 1.0 => Cell::from(
+                        Line::from(Span::styled(
+                            widgets::format_bytes_rate(x),
+                            Style::default().fg(color),
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                    _ => Cell::from(
+                        Line::from(Span::styled(
+                            widgets::NO_VALUE,
+                            Style::default().fg(t.text_muted),
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                };
+                let cells = vec![
+                    Cell::from(r.process.clone()).style(if r.bold {
+                        Style::default().fg(t.text_primary).bold()
                     } else {
-                        t.text_secondary
+                        Style::default().fg(t.text_primary)
                     }),
-                ),
-                Cell::from(truncate(&r.app, (app_w as usize).saturating_sub(1)))
-                    .style(Style::default().fg(t.text_muted)),
-                rate(r.rx_rate, t.rx_rate),
-                rate(r.tx_rate, t.tx_rate),
-                Cell::from(
-                    Line::from(Span::styled(
-                        match r.rtt_ms {
-                            Some(v) => format!("{}ms", fmt_ms(v)),
-                            None => widgets::NO_VALUE.to_string(),
-                        },
-                        Style::default().fg(t.text_primary),
-                    ))
-                    .alignment(Alignment::Right),
-                ),
-                Cell::from(
-                    Line::from(Span::styled(
-                        if r.retrans == 0 {
-                            "0".to_string()
+                    Cell::from(truncate(&r.remote, (remote_w as usize).saturating_sub(1))).style(
+                        Style::default().fg(if r.muted_remote {
+                            // A count is not an address. Dimming it keeps the
+                            // column scannable as "where is this going".
+                            t.text_muted
                         } else {
-                            r.retrans.to_string()
-                        },
-                        Style::default().fg(if r.retrans > 0 {
-                            t.status_warn
+                            t.text_secondary
+                        }),
+                    ),
+                    Cell::from(truncate(&r.app, (app_w as usize).saturating_sub(1)))
+                        .style(Style::default().fg(t.text_muted)),
+                    Cell::from(Line::from(format!("{}  ", r.count)).alignment(Alignment::Right))
+                        .style(Style::default().fg(if r.count > 1 {
+                            t.text_secondary
                         } else {
                             t.text_muted
-                        }),
-                    ))
-                    .alignment(Alignment::Right),
-                ),
-                match r.verdict {
-                    Some(v) => Cell::from(Line::from(widgets::socket_verdict_chip(t, v))),
-                    None => Cell::from(Line::from(Span::styled(
-                        widgets::NO_VALUE,
-                        Style::default().fg(t.text_muted),
-                    ))),
-                },
-            ];
-            Row::new(
-                cells
-                    .into_iter()
-                    .zip(keep)
-                    .filter(|&(_, k)| k)
-                    .map(|(c, _)| c),
-            )
-            .style(if is_selected {
-                Style::default().bg(t.selection_bg)
-            } else {
-                Style::default()
+                        })),
+                    Cell::from(r.state.clone()).style(Style::default().fg(t.text_muted)),
+                    rate(r.rx_rate, t.rx_rate),
+                    rate(r.tx_rate, t.tx_rate),
+                    Cell::from(
+                        Line::from(Span::styled(
+                            match r.rtt_ms {
+                                Some(v) => format!("{}ms", fmt_ms(v)),
+                                None => widgets::NO_VALUE.to_string(),
+                            },
+                            Style::default().fg(t.text_primary),
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(
+                            if r.retrans == 0 {
+                                "0".to_string()
+                            } else {
+                                r.retrans.to_string()
+                            },
+                            Style::default().fg(if r.retrans > 0 {
+                                t.status_warn
+                            } else {
+                                t.text_muted
+                            }),
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                    match r.verdict {
+                        Some(v) => Cell::from(Line::from(widgets::socket_verdict_chip(t, v))),
+                        None => Cell::from(Line::from(Span::styled(
+                            widgets::NO_VALUE,
+                            Style::default().fg(t.text_muted),
+                        ))),
+                    },
+                ];
+                Row::new(
+                    cells
+                        .into_iter()
+                        .zip(keep)
+                        .filter(|&(_, k)| k)
+                        .map(|(c, _)| c),
+                )
+                .style(highlight)
             })
-        })
-        .collect();
+            .collect();
 
-    f.render_widget(
-        Table::new(body, widths).header(header),
-        Rect {
-            x: inner.x + 1,
-            width: inner.width.saturating_sub(2),
-            ..inner
-        },
-    );
+    let table = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    f.render_widget(Table::new(body, widths).header(header), table);
+    for (n, row) in all.iter().skip(first).take(height).enumerate() {
+        let DashRow::Note { text, .. } = row else {
+            continue;
+        };
+        let at = Rect::new(table.x + 2, table.y + 1 + n as u16, table.width - 2, 1);
+        let text = format!("└ {text}");
+        f.render_widget(
+            Paragraph::new(truncate(&text, usize::from(at.width)).to_string())
+                .style(Style::default().fg(t.text_secondary)),
+            at,
+        );
+    }
 }
 
-/// One row of the dashboard's connections panel.
+/// The sockets that are nobody's news: folded at the bottom, by what they are.
+const CLOSING: &str = "closing";
+const NO_OWNER: &str = "no owner";
+const LOOPBACK: &str = "loopback";
+
+/// A process as this panel names it.
+fn owner(name: Option<&str>, pid: Option<u32>) -> String {
+    if name.is_none() && pid.is_none() {
+        NO_OWNER.to_string()
+    } else {
+        crate::collectors::connections::process_label(name, pid)
+    }
+}
+
+/// One row of the dashboard's connections panel: what a process has open to
+/// one remote.
 struct ConnRow {
     process: String,
+    /// One of the folded kinds rather than a process.
+    quiet: bool,
+    /// Sockets this row stands for.
+    count: usize,
+    /// The kernel's state, shortened. Blank when the sockets differ.
+    state: String,
     remote: String,
     app: String,
     rx_rate: Option<f64>,
@@ -1146,13 +1228,43 @@ fn connection_rows(app: &App) -> Vec<ConnRow> {
     let mut rows: Vec<ConnRow> = conns
         .iter()
         .filter(|c| c.state != "LISTEN" && c.state != "CLOSED" && !c.remote_addr.is_empty())
+        // A UDP socket open to anyone is not a connection to `0.0.0.0`.
+        .filter(|c| !c.remote_addr.ends_with(":*"))
         .map(|c| {
             let verdict = verdicts.for_row(c);
+            let concern = verdict
+                .filter(|v| widgets::needs_attention(*v))
+                .map_or(0, widgets::socket_verdict_concern);
+            // Trouble is never filed under a fold, whoever owns the socket.
+            let kind = if concern > 0 {
+                None
+            } else if matches!(
+                c.state.as_str(),
+                "TIME_WAIT"
+                    | "FIN_WAIT1"
+                    | "FIN_WAIT2"
+                    | "FIN_WAIT_1"
+                    | "FIN_WAIT_2"
+                    | "CLOSING"
+                    | "LAST_ACK"
+            ) {
+                Some(CLOSING)
+            } else if crate::app::addr_parts(&c.remote_addr)
+                .0
+                .is_some_and(crate::collectors::flow_log::is_loopback)
+            {
+                Some(LOOPBACK)
+            } else if c.process_name.is_none() && c.pid.is_none() {
+                Some(NO_OWNER)
+            } else {
+                None
+            };
             ConnRow {
-                process: crate::collectors::connections::process_label(
-                    c.process_name.as_deref(),
-                    c.pid,
-                ),
+                process: kind
+                    .map_or_else(|| owner(c.process_name.as_deref(), c.pid), str::to_string),
+                quiet: kind.is_some(),
+                count: 1,
+                state: short_state(&c.state),
                 remote: c.remote_addr.clone(),
                 app: dpi_hostname(&c.app_protocol).unwrap_or_default(),
                 rx_rate: c.rx_rate,
@@ -1160,7 +1272,7 @@ fn connection_rows(app: &App) -> Vec<ConnRow> {
                 rtt_ms: c.handshake_rtt_us.map(|us| us / 1000.0),
                 retrans: c.retransmits,
                 verdict,
-                concern: verdict.map(widgets::socket_verdict_concern).unwrap_or(0),
+                concern,
             }
         })
         .collect();
@@ -1169,11 +1281,66 @@ fn connection_rows(app: &App) -> Vec<ConnRow> {
     rows
 }
 
+fn short_state(state: &str) -> String {
+    match state {
+        "ESTABLISHED" => "estab".to_string(),
+        other => other.to_lowercase().replace('_', "-"),
+    }
+}
+
+/// One row per remote. Fifty sockets to one server were fifty rows with one
+/// address, so a group with them in could not be opened on this screen. A
+/// socket that needs attention keeps a row of its own.
+fn by_remote(conns: Vec<ConnRow>) -> Vec<ConnRow> {
+    let mut at: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    let mut out: Vec<ConnRow> = Vec::new();
+    let add = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    };
+    for c in conns {
+        if c.concern > 0 {
+            out.push(c);
+            continue;
+        }
+        let key = (c.remote.clone(), c.app.clone());
+        if let Some(row) = at.get(&key).map(|&i| &mut out[i]) {
+            row.count += c.count;
+            row.rx_rate = add(row.rx_rate, c.rx_rate);
+            row.tx_rate = add(row.tx_rate, c.tx_rate);
+            row.rtt_ms = match (row.rtt_ms, c.rtt_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            row.retrans += c.retrans;
+            if row.state != c.state {
+                row.state.clear();
+            }
+            if verdict_rank(c.verdict) > verdict_rank(row.verdict) {
+                row.verdict = c.verdict;
+            }
+            continue;
+        }
+        at.insert(key, out.len());
+        out.push(c);
+    }
+    out.sort_by(by_concern);
+    out
+}
+
+/// Any verdict over none, then by how loudly it asks to be looked at.
+fn verdict_rank(v: Option<crate::diagnose::detectors::SocketVerdict>) -> u8 {
+    v.map_or(0, |v| 1 + widgets::socket_verdict_concern(v))
+}
+
 /// The cells one panel line draws, whether it came from a group or a socket.
 ///
 /// Rendering reads this rather than branching on group-or-not at every
 /// column: the two shapes differ in three cells, not nine.
 struct ConnCells {
+    count: usize,
+    state: String,
     /// Already fitted to the column, chevron or indent included — truncating
     /// afterwards would eat the glyph that says the row is foldable.
     process: String,
@@ -1200,12 +1367,18 @@ impl ConnCells {
                     if *collapsed { "▶" } else { "▼" },
                     truncate(&group.process, proc_w.saturating_sub(2))
                 ),
-                remote: format!("{} conns", group.conns.len()),
-                app: if group.hosts == 1 {
-                    "1 host".to_string()
-                } else {
-                    format!("{} hosts", group.hosts)
+                remote: match group.process.as_str() {
+                    CLOSING if group.quiet => "finished, the kernel is waiting them out".into(),
+                    LOOPBACK if group.quiet => "within this machine".into(),
+                    _ => format!(
+                        "{} conns to {}",
+                        group.count,
+                        widgets::plural(group.hosts, "host")
+                    ),
                 },
+                app: String::new(),
+                count: group.count,
+                state: String::new(),
                 muted_remote: true,
                 bold: true,
                 rx_rate: group.rx_rate,
@@ -1223,15 +1396,19 @@ impl ConnCells {
             // The header already named the process. Restating it on every
             // child is exactly what the grouping removed.
             DashRow::Child { conn, .. } => Self {
-                process: "    ↳".to_string(),
+                process: String::new(),
                 ..Self::from_conn(conn)
             },
+            // Drawn across the columns, not in them.
+            DashRow::Note { .. } => unreachable!("a note has no cells"),
         }
     }
 
     fn from_conn(conn: &ConnRow) -> Self {
         Self {
             process: String::new(),
+            count: conn.count,
+            state: conn.state.clone(),
             remote: conn.remote.clone(),
             app: conn.app.clone(),
             muted_remote: false,
@@ -1255,10 +1432,13 @@ impl ConnCells {
 /// wrong", and the tab is where you go to open one up.
 struct ConnProcess {
     process: String,
-    /// The group's sockets, worst first. Length 1 renders as a plain
-    /// connection row — a `1 conn` rollup hides a remote address to say
-    /// nothing in its place.
+    /// A row per remote, worst first. Length 1 renders as a plain connection
+    /// row: a rollup of one hides an address to say nothing in its place.
     conns: Vec<ConnRow>,
+    /// Sockets in all of them.
+    count: usize,
+    /// Folded at the bottom, and never opened to fill the panel.
+    quiet: bool,
     rx_rate: Option<f64>,
     tx_rate: Option<f64>,
     /// Best (lowest) handshake RTT in the group.
@@ -1292,6 +1472,38 @@ enum DashRow<'a> {
         group: &'a ConnProcess,
         conn: &'a ConnRow,
     },
+    /// What the verdict on the row above means.
+    Note {
+        group: &'a ConnProcess,
+        text: String,
+    },
+}
+
+/// Which groups are open. What the reader said holds; otherwise the panel
+/// opens as many as it has rows for, busiest first. Folded, a quiet machine
+/// was six rows and a third of the screen with nothing in it.
+#[derive(Default)]
+pub struct DashFold {
+    all: Option<bool>,
+    said: std::collections::HashMap<String, bool>,
+    /// Rows the panel had when it was last drawn.
+    rows: std::cell::Cell<usize>,
+}
+
+impl DashFold {
+    /// Whether the reader closed (or opened) this group.
+    fn collapsed(&self, process: &str) -> Option<bool> {
+        self.said.get(process).copied().or(self.all)
+    }
+
+    fn set(&mut self, process: &str, collapsed: bool) {
+        self.said.insert(process.to_string(), collapsed);
+    }
+
+    fn set_all(&mut self, collapsed: bool) {
+        self.said.clear();
+        self.all = Some(collapsed);
+    }
 }
 
 impl DashRow<'_> {
@@ -1302,13 +1514,18 @@ impl DashRow<'_> {
         match self {
             DashRow::Group { group, .. }
             | DashRow::Solo { group, .. }
-            | DashRow::Child { group, .. } => &group.process,
+            | DashRow::Child { group, .. }
+            | DashRow::Note { group, .. } => &group.process,
         }
     }
 
     /// Whether folding this row's group does anything.
     fn foldable(&self) -> bool {
-        !matches!(self, DashRow::Solo { .. })
+        match self {
+            DashRow::Solo { .. } => false,
+            DashRow::Note { group, .. } => group.conns.len() > 1,
+            _ => true,
+        }
     }
 }
 
@@ -1316,30 +1533,94 @@ impl DashRow<'_> {
 ///
 /// Single definition of "what is row N" for the renderer and the key
 /// handlers, the same discipline `ui::tree::flatten` enforces on the tabs.
-fn dash_rows<'a>(groups: &'a [ConnProcess], fold: &crate::ui::tree::FoldState) -> Vec<DashRow<'a>> {
+fn dash_rows<'a>(groups: &'a [ConnProcess], fold: &DashFold) -> Vec<DashRow<'a>> {
+    let children = |g: &ConnProcess| if g.conns.len() > 1 { g.conns.len() } else { 0 };
+    let notes = |g: &ConnProcess| g.conns.iter().filter(|c| c.concern > 0).count();
+    // What is drawn whatever is decided below.
+    let drawn: usize = groups
+        .iter()
+        .map(|g| match fold.collapsed(&g.process) {
+            Some(false) => 1 + children(g) + notes(g),
+            _ => 1 + notes(g).min(1),
+        })
+        .sum();
+    let mut spare = fold.rows.get().saturating_sub(drawn);
+
     let mut rows = Vec::new();
     for group in groups {
+        let note = |c: &ConnRow| {
+            let verdict = c.verdict.filter(|_| c.concern > 0)?;
+            Some(DashRow::Note {
+                group,
+                text: crate::ui::diagnose_words::socket(verdict, c.rtt_ms)?,
+            })
+        };
         if let [conn] = group.conns.as_slice() {
             rows.push(DashRow::Solo { group, conn });
+            rows.extend(note(conn));
             continue;
         }
-        let collapsed = fold.is_collapsed(&group.process);
+        let collapsed = fold.collapsed(&group.process).unwrap_or_else(|| {
+            let needs = children(group) + notes(group).saturating_sub(1);
+            let fits = !group.quiet && needs <= spare;
+            if fits {
+                spare -= needs;
+            }
+            !fits
+        });
         rows.push(DashRow::Group { group, collapsed });
-        if !collapsed {
-            rows.extend(
-                group
-                    .conns
-                    .iter()
-                    .map(|conn| DashRow::Child { group, conn }),
-            );
+        if collapsed {
+            // The worst is first.
+            rows.extend(group.conns.first().and_then(note));
+        } else {
+            for conn in &group.conns {
+                rows.push(DashRow::Child { group, conn });
+                rows.extend(note(conn));
+            }
         }
     }
     rows
 }
 
+/// Fold or unfold the group under the cursor. A close parks the cursor on the
+/// header, as the rows below it have gone.
+pub fn toggle_fold(app: &mut App) {
+    let Some(process) = selected_group_key(app) else {
+        return;
+    };
+    let open = {
+        let groups = connection_groups(app);
+        dash_rows(&groups, &app.ui.dashboard_fold).iter().any(
+            |r| matches!(r, DashRow::Group { group, collapsed: false } if group.process == process),
+        )
+    };
+    app.ui.dashboard_fold.set(&process, open);
+    if let Some(idx) = open.then(|| group_header_index(app, &process)).flatten() {
+        app.ui.scroll.dashboard_conn_scroll = Some(idx);
+    }
+}
+
+/// Close every group if any is open, or open them all.
+pub fn toggle_every_fold(app: &mut App) {
+    let open = {
+        let groups = connection_groups(app);
+        dash_rows(&groups, &app.ui.dashboard_fold).iter().any(|r| {
+            matches!(
+                r,
+                DashRow::Group {
+                    collapsed: false,
+                    ..
+                }
+            )
+        })
+    };
+    app.ui.dashboard_fold.set_all(open);
+    app.ui.scroll.dashboard_conn_scroll = None;
+}
+
 /// Number of rows the panel currently draws, for clamping the cursor.
 pub fn visible_row_count(app: &App) -> usize {
-    dash_rows(&connection_groups(app), &app.ui.dashboard_collapsed).len()
+    dash_rows(&connection_groups(app), &app.ui.dashboard_fold).len()
 }
 
 /// The process under the cursor, if the cursor is on a foldable group.
@@ -1347,9 +1628,9 @@ pub fn visible_row_count(app: &App) -> usize {
 /// Returns `None` for a solo row so `space` on a one-socket process is a
 /// no-op rather than writing an invisible fold state that only shows up
 /// later, when that process opens a second connection.
-pub fn selected_group_key(app: &App) -> Option<String> {
+fn selected_group_key(app: &App) -> Option<String> {
     let groups = connection_groups(app);
-    let rows = dash_rows(&groups, &app.ui.dashboard_collapsed);
+    let rows = dash_rows(&groups, &app.ui.dashboard_fold);
     let idx = app.ui.scroll.dashboard_conn_scroll?;
     let row = rows.get(idx.min(rows.len().saturating_sub(1)))?;
     row.foldable().then(|| row.process().to_string())
@@ -1357,9 +1638,9 @@ pub fn selected_group_key(app: &App) -> Option<String> {
 
 /// Row index of `process`'s header, so a collapse can park the cursor on the
 /// row it just folded rather than on whatever slid up into its place.
-pub fn group_header_index(app: &App, process: &str) -> Option<usize> {
+fn group_header_index(app: &App, process: &str) -> Option<usize> {
     let groups = connection_groups(app);
-    dash_rows(&groups, &app.ui.dashboard_collapsed)
+    dash_rows(&groups, &app.ui.dashboard_fold)
         .iter()
         .position(|r| matches!(r, DashRow::Group { group, .. } if group.process == process))
 }
@@ -1375,10 +1656,11 @@ fn connection_groups(app: &App) -> Vec<ConnProcess> {
                 let vals: Vec<f64> = conns.iter().filter_map(f).collect();
                 (!vals.is_empty()).then(|| vals.iter().sum())
             };
-            let worst = conns.iter().max_by_key(|c| c.concern);
-            let hosts: std::collections::BTreeSet<String> =
+            let hosts: std::collections::HashSet<String> =
                 conns.iter().map(|c| remote_host_only(&c.remote)).collect();
             ConnProcess {
+                count: conns.len(),
+                quiet: conns.first().is_some_and(|c| c.quiet),
                 process,
                 rx_rate: sum(|c| c.rx_rate),
                 tx_rate: sum(|c| c.tx_rate),
@@ -1387,10 +1669,14 @@ fn connection_groups(app: &App) -> Vec<ConnProcess> {
                     .filter_map(|c| c.rtt_ms)
                     .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)),
                 retrans: conns.iter().map(|c| c.retrans).sum(),
-                verdict: worst.and_then(|c| c.verdict),
-                concern: worst.map(|c| c.concern).unwrap_or(0),
+                verdict: conns
+                    .iter()
+                    .map(|c| c.verdict)
+                    .max_by_key(|v| verdict_rank(*v))
+                    .flatten(),
+                concern: conns.iter().map(|c| c.concern).max().unwrap_or(0),
                 hosts: hosts.len(),
-                conns,
+                conns: by_remote(conns),
             }
         })
         .collect();
@@ -1400,15 +1686,21 @@ fn connection_groups(app: &App) -> Vec<ConnProcess> {
 
 /// Same ordering as [`by_concern`], applied to the rollup.
 fn group_by_concern(a: &ConnProcess, b: &ConnProcess) -> std::cmp::Ordering {
-    b.concern
-        .cmp(&a.concern)
+    a.quiet
+        .cmp(&b.quiet)
+        .then_with(|| b.concern.cmp(&a.concern))
         .then_with(|| b.retrans.cmp(&a.retrans))
-        .then_with(|| {
-            let ab = a.rx_rate.unwrap_or(0.0) + a.tx_rate.unwrap_or(0.0);
-            let bb = b.rx_rate.unwrap_or(0.0) + b.tx_rate.unwrap_or(0.0);
-            bb.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .then_with(|| busy(b.rx_rate, b.tx_rate).cmp(&busy(a.rx_rate, a.tx_rate)))
+        .then_with(|| b.count.cmp(&a.count))
         .then_with(|| a.process.cmp(&b.process))
+}
+
+/// A rate as a rank, in steps of four. Ordered by the rate itself, two groups
+/// about as busy as each other swapped places every second, and with their
+/// rows open that moves half the panel.
+fn busy(rx: Option<f64>, tx: Option<f64>) -> u32 {
+    let rate = rx.unwrap_or(0.0) + tx.unwrap_or(0.0);
+    (rate.max(0.0) as u64 + 1).ilog(4)
 }
 
 /// Worst first, then busiest, then a total order so equal rows do not
@@ -1417,11 +1709,8 @@ fn by_concern(a: &ConnRow, b: &ConnRow) -> std::cmp::Ordering {
     b.concern
         .cmp(&a.concern)
         .then_with(|| b.retrans.cmp(&a.retrans))
-        .then_with(|| {
-            let ab = a.rx_rate.unwrap_or(0.0) + a.tx_rate.unwrap_or(0.0);
-            let bb = b.rx_rate.unwrap_or(0.0) + b.tx_rate.unwrap_or(0.0);
-            bb.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .then_with(|| busy(b.rx_rate, b.tx_rate).cmp(&busy(a.rx_rate, a.tx_rate)))
+        .then_with(|| b.count.cmp(&a.count))
         .then_with(|| a.process.cmp(&b.process))
         .then_with(|| a.remote.cmp(&b.remote))
 }
@@ -1459,6 +1748,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     // useful to draw, so the panel stays empty rather than drawing a track
     // with no label or a label with no track.
     const GUTTER: u16 = 12;
+    const READING: u16 = 10;
     // The window is whatever the plot can show at one sample per tick — the
     // same rule the throughput chart above follows. It used to be a fixed ten
     // minutes squeezed onto ~134 columns, which is 4.5 seconds a column: the
@@ -1466,7 +1756,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
     // edges were anchored to "now" every sample crossed a column boundary on
     // its own tick, so the shape crawled and shimmered rather than scrolling.
     // One sample per slot, one slot per tick, everything moves together.
-    let plot_w = area.width.saturating_sub(2).saturating_sub(GUTTER);
+    let plot_w = area.width.saturating_sub(2 + GUTTER + READING);
     let window_secs =
         crate::graph::axis_window_secs(plot_w, app.graph_style, app.user_config.refresh_rate_ms);
     let slots = plot_w as usize * crate::graph::samples_per_column(app.graph_style);
@@ -1480,12 +1770,14 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
         .fit(area.width)
         .render(f, t, area);
 
-    if inner.height < 4 || inner.width < GUTTER + 20 {
+    if inner.height < 4 || inner.width < GUTTER + READING + 14 {
         return;
     }
     // The window above was sized from `area` before the panel existed; the
     // border is one column each side, so this is the same number.
-    debug_assert_eq!(plot_w, inner.width - GUTTER);
+    debug_assert_eq!(plot_w, inner.width - GUTTER - READING);
+    // Taller tracks where there is room, after a row for the marks.
+    let track_h = ((inner.height - 1) / 3).min(3);
 
     let throughput: Vec<u64> = aggregate_rx(&actives)
         .into_iter()
@@ -1502,6 +1794,9 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
             "throughput",
             crate::graph::resample_recorded(&throughput, tick_ms, window_ms, slots),
             t.rx_rate,
+            throughput
+                .last()
+                .map(|v| widgets::format_bytes_rate(*v as f64)),
         ),
         (
             "dns rtt",
@@ -1514,6 +1809,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 slots,
             ),
             track_color(app, "dns."),
+            hs.dns_rtt_ms.map(|v| format!("{} ms", fmt_ms(v))),
         ),
         (
             "gateway rtt",
@@ -1526,20 +1822,29 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 slots,
             ),
             track_color(app, "gateway."),
+            hs.gateway_rtt_ms.map(|v| format!("{} ms", fmt_ms(v))),
         ),
     ];
 
-    for (i, (label, data, color)) in tracks.into_iter().enumerate() {
-        let y = inner.y + i as u16;
+    for (i, (label, data, color, reading)) in tracks.into_iter().enumerate() {
+        let y = inner.y + i as u16 * track_h;
+        // Name and reading sit on the track's floor, where its line is.
+        let floor = y + track_h - 1;
+        f.render_widget(
+            Paragraph::new(reading.unwrap_or_else(|| widgets::NO_VALUE.to_string()))
+                .style(Style::default().fg(t.text_primary))
+                .alignment(Alignment::Right),
+            Rect::new(inner.x + GUTTER + plot_w, floor, READING - 1, 1),
+        );
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 truncate(label, GUTTER as usize - 1),
                 Style::default().fg(t.text_muted),
             ))),
             Rect {
-                x: inner.x,
-                y,
-                width: GUTTER,
+                x: inner.x + 1,
+                y: floor,
+                width: GUTTER - 1,
                 height: 1,
             },
         );
@@ -1562,7 +1867,7 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
                 x: inner.x + GUTTER,
                 y,
                 width: plot_w,
-                height: 1,
+                height: track_h,
             },
             data,
             max,
@@ -1621,8 +1926,8 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
         }
         spans.push(Span::styled(text, Style::default().fg(color)));
     }
-    let events_y = inner.y + 3;
-    if spans.is_empty() {
+    let events_y = inner.y + 3 * track_h;
+    if spans.is_empty() && inner.bottom() <= events_y + 1 {
         spans.push(Span::styled(
             "no events in this window",
             Style::default().fg(t.text_muted),
@@ -1637,6 +1942,43 @@ fn render_timeline(f: &mut Frame, app: &App, area: Rect) {
             height: 1,
         },
     );
+
+    // What is left lists them: newest first, down to netwatch's own start.
+    let left = inner.bottom().saturating_sub(events_y + 1);
+    let started = jiff::ZonedDateTime::now()
+        .checked_sub(jiff::SignedDuration::from_secs(
+            app.session_started_at.elapsed().as_secs() as i64,
+        ))
+        .map(|z| z.strftime("%H:%M:%S").to_string())
+        .unwrap_or_default();
+    let mut events: Vec<(String, String, Color)> = app
+        .diagnose
+        .engine
+        .issues()
+        .iter()
+        .map(|i| {
+            (
+                crate::diagnose::issue::short_time(&i.since).to_string(),
+                format!("{} · {}", i.title, i.subject.label()),
+                crate::ui::diagnose::severity_color(i.severity, t),
+            )
+        })
+        .collect();
+    events.sort_by(|a, b| b.0.cmp(&a.0));
+    events.push((started, "netwatch started".to_string(), t.text_secondary));
+    for (n, (at, text, color)) in events.into_iter().take(usize::from(left)).enumerate() {
+        let room = usize::from(inner.width.saturating_sub(12));
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{at}  "), Style::default().fg(t.text_muted)),
+                Span::styled(
+                    truncate(&text, room).to_string(),
+                    Style::default().fg(color),
+                ),
+            ])),
+            Rect::new(inner.x + 1, events_y + 1 + n as u16, inner.width - 2, 1),
+        );
+    }
 }
 
 /// Interfaces: which links are carrying traffic, and how much.
@@ -1943,7 +2285,7 @@ where
 /// integers, so the series became 0s and 1s and any non-zero sample rendered
 /// at full height. The plots only care about relative magnitude, so the unit
 /// is free — microseconds keep three more digits of the variation.
-fn rtt_history_to_u64(history: &[Option<f64>]) -> Vec<u64> {
+fn rtt_history_to_u64(history: &std::collections::VecDeque<Option<f64>>) -> Vec<u64> {
     history
         .iter()
         .map(|r| r.map(|v| (v * 1000.0).round().max(0.0) as u64).unwrap_or(0))
@@ -2003,7 +2345,7 @@ fn timed_rtt_track(
     out
 }
 
-fn rtt_history_to_loss(history: &[Option<f64>]) -> Vec<u64> {
+fn rtt_history_to_loss(history: &std::collections::VecDeque<Option<f64>>) -> Vec<u64> {
     history
         .iter()
         .map(|r| if r.is_none() { 100 } else { 0 })
@@ -2232,6 +2574,9 @@ mod tests {
     fn row(process: &str, verdict: Option<SocketVerdict>, rate: f64, retrans: u32) -> ConnRow {
         ConnRow {
             process: process.into(),
+            quiet: false,
+            count: 1,
+            state: "estab".into(),
             remote: format!("10.0.0.1:443 [{process}]"),
             app: String::new(),
             rx_rate: Some(rate),
@@ -2249,6 +2594,8 @@ mod tests {
             conns.iter().map(|c| remote_host_only(&c.remote)).collect();
         ConnProcess {
             process: process.into(),
+            count: conns.len(),
+            quiet: false,
             rx_rate: Some(conns.iter().filter_map(|c| c.rx_rate).sum()),
             tx_rate: None,
             rtt_ms: None,
@@ -2383,7 +2730,7 @@ mod tests {
             "curl",
             vec![row("curl", Some(SocketVerdict::Ok), 1.0, 0)],
         )];
-        let fold = crate::ui::tree::FoldState::new(true);
+        let fold = DashFold::default();
         let rows = dash_rows(&groups, &fold);
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows[0], DashRow::Solo { .. }));
@@ -2444,10 +2791,10 @@ mod tests {
                 row("claude", Some(SocketVerdict::Ok), 3.0, 0),
             ],
         )];
-        let mut fold = crate::ui::tree::FoldState::new(true);
+        let mut fold = DashFold::default();
         assert_eq!(dash_rows(&groups, &fold).len(), 1);
 
-        fold.toggle("claude");
+        fold.set("claude", false);
         let rows = dash_rows(&groups, &fold);
         assert_eq!(rows.len(), 4);
         assert!(matches!(
@@ -2461,6 +2808,134 @@ mod tests {
         // A child answers with its parent's name, which is what lets `space`
         // fold the group you are standing inside.
         assert!(rows.iter().all(|r| r.process() == "claude"));
+    }
+
+    /// The panel opens what it has rows for, never a folded kind, and what the
+    /// reader closed stays closed.
+    #[test]
+    fn groups_open_to_fill_the_panel() {
+        let three = |name: &str| {
+            group(
+                name,
+                vec![
+                    row(name, None, 1.0, 0),
+                    row(name, None, 2.0, 0),
+                    row(name, None, 3.0, 0),
+                ],
+            )
+        };
+        let mut groups = [three("claude"), three("firefox"), three(LOOPBACK)];
+        groups[2].quiet = true;
+        let mut fold = DashFold::default();
+        let open = |fold: &DashFold| -> Vec<bool> {
+            dash_rows(&groups, fold)
+                .iter()
+                .filter_map(|r| match r {
+                    DashRow::Group { collapsed, .. } => Some(!collapsed),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (rows, want) in [
+            (3, [false, false, false]),
+            (5, [false, false, false]),
+            (6, [true, false, false]),
+            (9, [true, true, false]),
+            (50, [true, true, false]),
+        ] {
+            fold.rows.set(rows);
+            assert_eq!(open(&fold), want, "{rows} rows");
+        }
+        fold.set("claude", true);
+        assert_eq!(open(&fold), [false, true, false]);
+        fold.set(LOOPBACK, false);
+        assert_eq!(open(&fold), [false, true, true]);
+    }
+
+    /// A socket in trouble says why under its row, in a closed group too.
+    #[test]
+    fn trouble_explains_itself() {
+        let groups = [group(
+            "ncat",
+            vec![
+                row("ncat", Some(SocketVerdict::ZeroWindow), 5.0, 3),
+                row("ncat", Some(SocketVerdict::Ok), 1.0, 0),
+            ],
+        )];
+        let mut fold = DashFold::default();
+        for (collapsed, at) in [(true, 1), (false, 2)] {
+            fold.set("ncat", collapsed);
+            let rows = dash_rows(&groups, &fold);
+            let notes: Vec<usize> = (0..rows.len())
+                .filter(|&i| matches!(rows[i], DashRow::Note { .. }))
+                .collect();
+            assert_eq!(notes, [at]);
+            assert!(rows[at].foldable());
+        }
+    }
+
+    /// Closing, unowned and loopback sockets are filed at the bottom; one that
+    /// needs attention stays with its process.
+    #[test]
+    fn sockets_nobody_asks_about_go_to_the_bottom() {
+        let mut closing = socket_row("curl", "192.0.2.1:1000", "192.0.2.9:443");
+        closing.state = "TIME_WAIT".into();
+        let mut unowned = socket_row("x", "192.0.2.1:1001", "192.0.2.9:443");
+        unowned.process_name = None;
+        unowned.pid = None;
+        let local = socket_row("db", "[::ffff:127.0.0.1]:5432", "[::ffff:127.0.0.1]:41000");
+        let stuck = socket_row("db", "127.0.0.1:5432", "127.0.0.1:41001");
+        let rows = vec![
+            closing,
+            unowned,
+            local,
+            stuck,
+            socket_row("curl", "192.0.2.1:1002", "192.0.2.9:443"),
+            socket_row("curl", "192.0.2.1:1003", "192.0.2.9:443"),
+        ];
+        let app = app_with_sockets(rows, &[("127.0.0.1:5432", "127.0.0.1:41001")]);
+        let groups = connection_groups(&app);
+        let seen: Vec<(&str, usize, usize)> = groups
+            .iter()
+            .map(|g| (g.process.as_str(), g.count, g.conns.len()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("db", 1, 1),
+                // Two sockets to one remote are one row.
+                ("curl", 2, 1),
+                (CLOSING, 1, 1),
+                (LOOPBACK, 1, 1),
+                (NO_OWNER, 1, 1),
+            ]
+        );
+    }
+
+    /// The marker stands at the moment the issue opened, with its name.
+    #[test]
+    fn an_open_issue_marks_the_throughput_chart() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = App::prepare_with_config(crate::config::NetwatchConfig::default());
+        let base = crate::diagnose::fixture::baselines();
+        let obs = crate::diagnose::fixture::observations_at(60);
+        for _ in 0..3 {
+            app.diagnose.engine.observe(&obs, &base);
+        }
+        let titles: Vec<String> = app
+            .diagnose
+            .engine
+            .primary_issues()
+            .iter()
+            .map(|i| i.title.clone())
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        terminal
+            .draw(|f| render_throughput_chart(f, &app, f.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let axis: String = (0..120).map(|x| buf[(x, 12)].symbol()).collect();
+        assert!(axis.contains('▲') && axis.contains(&titles[0]), "{axis}");
     }
 
     /// A rollup must not launder a problem. `claude` holding one zero-window
@@ -2666,11 +3141,15 @@ mod tests {
             .into_iter()
             .find(|(c, _)| *c == r.severity)
             .map(|(_, name)| name);
-            (r.detail, status)
+            (r.detail, r.word, status)
         };
         assert_eq!(
             tile(crate::config::NetwatchConfig::default()),
-            ("base 1.2 · σ 0.5 · nominal".to_string(), Some("good"))
+            (
+                "base 1.2 ±0.5".to_string(),
+                "nominal".to_string(),
+                Some("good")
+            )
         );
 
         // Both floors at 0 is the raw σ, on the tile as in Diagnose.
@@ -2679,7 +3158,11 @@ mod tests {
         unfloored.diagnose_thresholds.sigma_floor_pct = 0.0;
         assert_eq!(
             tile(unfloored),
-            ("base 1.2 · σ 0.1 · 16.0σ".to_string(), Some("error"))
+            (
+                "base 1.2 ±0.1".to_string(),
+                "16.0σ high".to_string(),
+                Some("error")
+            )
         );
     }
 }

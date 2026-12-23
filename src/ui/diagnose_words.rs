@@ -22,6 +22,30 @@ pub fn change(e: &Evidence) -> String {
     }
 }
 
+/// What a socket's verdict means for the program that owns it. `None` for a
+/// verdict that asks for nothing.
+pub fn socket(
+    verdict: crate::diagnose::detectors::SocketVerdict,
+    rtt_ms: Option<f64>,
+) -> Option<String> {
+    use crate::diagnose::detectors::SocketVerdict as V;
+    Some(match verdict {
+        V::ZeroWindow => {
+            "the receiver has no room left, so the sender waits until it reads".to_string()
+        }
+        V::RetransBurst => "data has to be sent again, so it stalls and slows down".to_string(),
+        V::Bufferbloat => match rtt_ms {
+            Some(ms) => format!(
+                "it is sending, and replies take {}: they wait behind its own queue",
+                amount(ms, "ms")
+            ),
+            None => "it is sending, and replies wait behind its own queue".to_string(),
+        },
+        V::Congestion => "it slowed itself down after losing packets".to_string(),
+        V::ReceiverLimited | V::AppLimited | V::Ok => return None,
+    })
+}
+
 /// What the issue does to whoever uses this machine. `None` for a rule with
 /// nothing written for it, which a test does not allow in the catalogue.
 pub fn impact(issue: &Issue) -> Option<String> {

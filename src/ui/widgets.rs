@@ -1074,22 +1074,45 @@ pub fn render_breadcrumb(f: &mut Frame, app: &App, header: Rect) {
 }
 
 pub fn render_header(f: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![
-        build_header_line(app, None, area.width),
-        build_verdict_line(app),
-    ];
-    if let Some(error) = capture_failure(app).filter(|_| area.height > 3) {
-        // Two rows above and the border below.
-        let spare = area.height.saturating_sub(3);
-        lines.extend(capture_failure_lines(&app.theme, &error, area.width, spare));
-    }
-    let header = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(app.theme.border)),
+    render_header_with_extra(f, app, area, Vec::new());
+}
+
+/// The one line that says capture was refused, at the right of the verdict's
+/// row on the tabs that lose something by it. `C` has the commands.
+fn render_capture_notice(f: &mut Frame, app: &App, header: Rect, verdict: usize) {
+    let loses = matches!(
+        app.ui.current_tab,
+        Tab::Dashboard | Tab::Connections | Tab::Packets | Tab::Processes
     );
-    f.render_widget(header, area);
-    render_breadcrumb(f, app, area);
+    if !loses
+        || header.height < 2
+        || !app.ui.drill_path.is_empty()
+        || capture_failure(app).is_none()
+    {
+        return;
+    }
+    let t = &app.theme;
+    let line = |what: &str| {
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled("capture off", Style::default().fg(t.status_warn).bold()),
+            Span::styled(format!("{what}   "), Style::default().fg(t.text_muted)),
+        ];
+        spans.extend(hint_spans(t, &[hint("C", "set up")]));
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    };
+    let full = line("  no packets, no per-connection rates or rtt");
+    let room = usize::from(header.width);
+    let notice = if verdict + 2 + full.width() <= room {
+        full
+    } else {
+        line("")
+    };
+    let w = notice.width().min(room) as u16;
+    let row = Rect::new(header.right() - w, header.y + 1, w, 1);
+    f.render_widget(ratatui::widgets::Clear, row);
+    f.render_widget(Paragraph::new(notice), row);
 }
 
 /// Header without the verdict row, for the Diagnose tab — which renders the
@@ -1108,6 +1131,7 @@ pub fn render_header_with_extra(f: &mut Frame, app: &App, area: Rect, extra: Vec
         build_header_line(app, Some(extra), area.width),
         build_verdict_line(app),
     ];
+    let verdict = lines[1].width();
     let header = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::BOTTOM)
@@ -1115,6 +1139,7 @@ pub fn render_header_with_extra(f: &mut Frame, app: &App, area: Rect, extra: Vec
     );
     f.render_widget(header, area);
     render_breadcrumb(f, app, area);
+    render_capture_notice(f, app, area, verdict);
 }
 
 /// Rows [`render_attribution_header`] needs: tabs, verdict, rule, coverage.

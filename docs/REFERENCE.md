@@ -822,6 +822,7 @@ start, so there is nothing to validate.
 | `t` | The tab's own time control: scale (Dashboard), range (Stats, Timeline), run test (Diagnose) |
 | `V` | Cycle view: full → lite → dense (all four dense boxes need 130×30, and grow to fit) |
 | `L` | Switch to the Lite view |
+| `C` | How to turn capture on, when it was refused. `y` copies the commands |
 | `,` | Settings |
 | `:` | Command palette: type part of an action's name, `↵` runs it |
 | `Esc` | Back to the tab `↵` drilled in from |
@@ -1073,9 +1074,9 @@ echo "After logging in again, run $bin"
 When capture is refused, netwatch prints a shorter form of this for a binary it can change in
 place, such as a package's. A binary on a read-only store stops
 it at `chown` before anything is granted, and needs the recipe above. `netwatch doctor
---check-capture` prints it with each command on its own row. The Dashboard and Packets headers
-draw it whole, or, when the terminal has too few rows or columns, point to doctor and to this
-section instead:
+--check-capture` prints it with each command on its own row. On screen, `C` shows it
+and `y` copies it; in a terminal too narrow to draw it whole, the panel points to doctor and to
+this section instead:
 
 ```bash
 b=$(readlink -f "$(which netwatch)") && [ -f "$b" ] && sudo groupadd -f netwatch && sudo usermod -aG netwatch "$USER" && sudo chown root:netwatch "$b" && sudo chmod 0750 "$b" && sudo setcap 'cap_net_raw,cap_bpf,cap_perfmon+eip' "$b" && echo 'Log in again to join the group: netwatch cannot start until you do'
@@ -1269,8 +1270,8 @@ graph_style = "bars"
 graph_fade  = false
 ```
 
-`graph_style` governs *every* chart routed through the graph module — the Dashboard's hero
-tiles and throughput plot, per-interface sparklines, in-row connection lines, RTT history,
+`graph_style` governs *every* chart routed through the graph module — the Dashboard's health
+strip and throughput plot, per-interface sparklines, in-row connection lines, RTT history,
 timeline tracks, and Lite's charts. There is one braille renderer behind it, shared with the
 Dense view's mirrored plot, so no two graphs in the tool can drift apart in texture or in
 colour. The Dense view is the one place that stays braille regardless of the setting: it has

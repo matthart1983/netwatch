@@ -203,7 +203,7 @@ pub struct AppUiState {
     /// half the time, and the two panels are different sizes with different
     /// jobs — folding a group to fit a summary panel should not silently
     /// fold it on the tab you opened to read it in full.
-    pub dashboard_collapsed: crate::ui::tree::FoldState,
+    pub dashboard_fold: crate::ui::dashboard::DashFold,
 
     /// Process whose rule removal is awaiting confirmation (`x`, then `y`).
     ///
@@ -242,6 +242,8 @@ pub struct AppUiState {
     // ── Modal / overlay flags ──
     pub show_help: bool,
     pub show_memory_stats: bool,
+    /// How to turn capture on, over the view (`C`).
+    pub show_capture_help: bool,
     /// `q` was pressed with `confirm_quit` on; the next key answers it.
     pub quit_pending: bool,
     pub show_geo: bool,
@@ -309,7 +311,7 @@ impl AppUiState {
             // Folded by default whatever the preference says: the panel is
             // eight rows tall and its question is "is anything wrong", which
             // the rollups answer. Expanding is one key away.
-            dashboard_collapsed: crate::ui::tree::FoldState::new(true),
+            dashboard_fold: Default::default(),
             egress_pending_removal: None,
 
             dashboard_log_scale: false,
@@ -325,6 +327,7 @@ impl AppUiState {
 
             show_help: false,
             show_memory_stats: false,
+            show_capture_help: false,
             quit_pending: false,
             show_geo: cfg.show_geo,
             show_settings: false,

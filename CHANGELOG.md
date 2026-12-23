@@ -37,6 +37,13 @@ All notable changes to NetWatch will be documented in this file.
   change against the same length of time before. They were totals since boot beside counts of
   whatever the capture ring held. A new panel draws the kernel's round trip to every open
   connection, which needs no capture, and names the slowest. The tab opens on `5m`.
+- **The Dashboard uses its whole screen.** The five latency tiles are one `health` strip, each
+  reading beside a word for it (`nominal`, `33× base`). Connections open their groups while there
+  are rows to fill, with one row per remote, and closing, unowned and loopback sockets are folded
+  at the bottom. A socket in trouble has a line under it that says what that means. With an issue
+  open, the throughput chart marks when it began.
+- **A refused capture is one line, and `C` has the commands.** They were up to four red rows at the
+  top of the Dashboard and Packets. `C` opens them in a panel, and `y` copies them.
 - **Diagnose opens on what an issue means for you.** The pane starts with a sentence, "Every new
   hostname waits 40 ms. It normally takes 1.2 ms.", then the readings against the line the issue
   closes on, the likely cause, the fix, and how long the closing condition has held. A fix that is

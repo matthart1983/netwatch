@@ -105,7 +105,7 @@ netwatch geoip update                    # download the offline GeoIP databases
 
 | # | Tab | Shows |
 |---|-----|-------|
-| 1 | Dashboard | Latency tiles, mirrored throughput, the link carrying it, connections rolled up per process |
+| 1 | Dashboard | Health against each baseline, mirrored throughput, the link carrying it, connections per process and remote |
 | 2 | Connections | Every socket with process, PID, state, GeoIP, RTT, retransmits |
 | 3 | Interfaces | Addresses, MTU, rates, errors, drops |
 | 4 | Packets | Live decode, TLS 1.3 and 1.2 decryption, JA4, stream tracking, display filters, PCAPNG and PCAP export |

@@ -248,6 +248,7 @@ const FULL_HELP: &[Section] = &[
                 "Promote observed egress baseline → egress-policy.toml (warn on drift)",
             ),
             (",", "Open settings menu (←→ / h/l to cycle theme)"),
+            ("C (shift)", "How to turn capture on, when it was refused"),
             (
                 "M (shift)",
                 "Memory overlay: sizes of the bounded collections",

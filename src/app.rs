@@ -1090,24 +1090,6 @@ impl App {
         }
     }
 
-    /// Collapse or expand the dashboard connection group under the cursor.
-    ///
-    /// Works from a child row as well as the header, like the Connections
-    /// tab. A solo row folds nothing: `selected_group_key` returns `None`
-    /// there, so the key is a no-op rather than a hidden state change.
-    fn toggle_dashboard_fold(&mut self) {
-        let Some(process) = crate::ui::dashboard::selected_group_key(self) else {
-            return;
-        };
-        if self.ui.dashboard_collapsed.toggle(&process) {
-            // Collapsing removes the rows below the cursor, so park it on the
-            // header to keep the selection on something visible.
-            if let Some(idx) = crate::ui::dashboard::group_header_index(self, &process) {
-                self.ui.scroll.dashboard_conn_scroll = Some(idx);
-            }
-        }
-    }
-
     /// Promote only the process under the cursor on the Egress tab —
     /// selective ratification, with a diff of what the promotion adds.
     fn promote_selected_egress(&mut self) {
@@ -1741,6 +1723,9 @@ pub fn draw_frame(f: &mut Frame, app: &mut App) {
     }
     if app.ui.show_memory_stats {
         ui::memory_stats::render(f, app, area);
+    }
+    if app.ui.show_capture_help {
+        ui::capture_help::render(f, app, area);
     }
     if let Some(dialog) = &app.capture_export {
         dialog.render(f, area, &app.theme);
@@ -2888,6 +2873,14 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
     if app.ui.show_help {
         return handle_help_key(app, key);
     }
+    if app.ui.show_capture_help {
+        // Capture may have started since, and then nothing is drawn: a key
+        // must not go to a panel that is not there.
+        if crate::ui::widgets::capture_failure(app).is_some() {
+            return handle_capture_help_key(app, key);
+        }
+        app.ui.show_capture_help = false;
+    }
     // The settings modal owns input whenever it is open, in every view. It has
     // to: the View row switches the live view, so if the per-view handlers ran
     // first, changing the setting to Lite would hand the next keystroke to
@@ -3066,6 +3059,27 @@ fn esc_steps_back(app: &App) -> bool {
 /// things they meant to keep.
 fn confirms_removal(code: KeyCode) -> bool {
     matches!(code, KeyCode::Char('y') | KeyCode::Char('Y'))
+}
+
+fn handle_capture_help_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    match key.code {
+        _ if is_ctrl_c(key) => return true,
+        KeyCode::Char('y') => {
+            if let Some(command) = crate::ui::capture_help::command(app) {
+                app.ui.export_status = Some(match crate::clipboard::copy(&command) {
+                    Ok(tool) => format!("Copied the commands via {tool}"),
+                    Err(e) => format!("Copy failed: {e}"),
+                });
+                app.ui.export_status_tick = 0;
+                app.ui.show_capture_help = false;
+            }
+        }
+        KeyCode::Char('C') | KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
+            app.ui.show_capture_help = false;
+        }
+        _ => {}
+    }
+    false
 }
 
 fn handle_help_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
@@ -3456,6 +3470,14 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             // Intentionally only the uppercase variant so it doesn't
             // collide with any future lowercase `m` binding.
             app.ui.show_memory_stats = !app.ui.show_memory_stats;
+        }
+        KeyCode::Char('C') => {
+            if crate::ui::widgets::capture_failure(app).is_some() {
+                app.ui.show_capture_help = true;
+            } else {
+                app.ui.export_status = Some("Nothing to set up: capture was not refused".into());
+                app.ui.export_status_tick = 0;
+            }
         }
         KeyCode::Char('g') => app.ui.show_geo = !app.ui.show_geo,
         KeyCode::Char('P') => {
@@ -4052,7 +4074,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.toggle_process_fold();
         }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Dashboard => {
-            app.toggle_dashboard_fold();
+            crate::ui::dashboard::toggle_fold(app);
         }
         // Fold/unfold everything. One key rather than two because the state
         // is binary at the screen level: either you want the overview or you
@@ -4077,8 +4099,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.scroll.process_scroll = 0;
         }
         KeyCode::Char('z') if app.ui.current_tab == Tab::Dashboard => {
-            app.ui.dashboard_collapsed.toggle_all();
-            app.ui.scroll.dashboard_conn_scroll = None;
+            crate::ui::dashboard::toggle_every_fold(app);
         }
         // Must stay ahead of the unguarded sort arms below — match arms are
         // ordered, and a guarded Egress arm placed after an unguarded one
@@ -4123,7 +4144,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Dashboard => {
-            app.toggle_dashboard_fold();
+            crate::ui::dashboard::toggle_fold(app);
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Connections => {
             // A group header has no single flow to drill into, so Enter does
@@ -5753,31 +5774,40 @@ mod render_safety_tests {
         }
     }
 
-    /// A refused capture shows on the first screen, with the fix, instead of
-    /// only on the Packets tab.
+    /// A refused capture is one line on the first screen, and `C` has the fix.
     #[test]
-    fn the_dashboard_names_a_refused_capture_and_its_fix() {
+    fn the_dashboard_names_a_refused_capture_and_c_has_its_fix() {
         let mut app = App::prepare_with_config(NetwatchConfig::default());
         app.ui.current_tab = Tab::Dashboard;
-        let banner = |app: &mut App| {
+        let key = |c| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let notice = |app: &mut App| {
             rows(&draw(app))
                 .into_iter()
                 .find(|r| r.contains("capture off"))
         };
-        assert_eq!(banner(&mut app), None);
+        assert_eq!(notice(&mut app), None);
+        route_key(&mut app, key('C'));
+        assert!(!app.ui.show_capture_help, "there is nothing to set up");
 
         *app.packet_collector.error.lock().unwrap() = Some(format!(
             "not permitted — {}",
             crate::platform::capture_fix()
         ));
-        let row = banner(&mut app).expect("no capture banner on the dashboard");
-        assert!(row.contains("capture off"), "{row}");
+        let row = notice(&mut app).expect("no capture notice on the dashboard");
+        assert!(row.trim_end().ends_with("C set up"), "{row}");
 
-        // With the room for it, this platform's whole fix.
-        let rows = rows(&draw_at(&mut app, 200, 60));
-        let first = rows.iter().position(|r| r.contains("capture off")).unwrap();
-        let shown = failure_rows_from(&rows, first).join(" ");
+        route_key(&mut app, key('C'));
+        let screen = rows(&draw_at(&mut app, 200, 60));
+        let shown = capture_help_rows(&screen).join(" ");
         assert!(shown.contains(crate::platform::capture_fix()), "{shown}");
+
+        // Keys stay in the panel, and it goes with the failure.
+        route_key(&mut app, key('2'));
+        assert_eq!(app.ui.current_tab, Tab::Dashboard);
+        *app.packet_collector.error.lock().unwrap() = None;
+        route_key(&mut app, key('2'));
+        assert_eq!(app.ui.current_tab, Tab::Connections);
+        assert!(!app.ui.show_capture_help);
     }
 
     /// stderr is behind the TUI, so the first moments of a session say it, in
@@ -5859,23 +5889,32 @@ mod render_safety_tests {
         terminal.draw(|f| draw_frame(f, app)).unwrap();
         terminal.backend().buffer().clone()
     }
-
-    /// The failure's rows, from the first down to the header's border, trimmed.
-    fn failure_rows_from(rows: &[String], first: usize) -> Vec<&str> {
-        rows[first..]
+    /// The rows inside the panel `C` opens.
+    fn capture_help_rows(screen: &[String]) -> Vec<String> {
+        let top = screen
             .iter()
-            .take_while(|r| !r.starts_with('─'))
-            .map(|r| r.trim())
+            .position(|r| r.contains("turn capture on"))
+            .unwrap_or_else(|| panic!("no panel:\n{}", screen.join("\n")));
+        let before = screen[top].split("turn capture on").next().unwrap();
+        let edge = before.chars().count() - 2;
+        let width = 1 + screen[top]
+            .chars()
+            .skip(edge)
+            .position(|c| c == '╮')
+            .unwrap();
+        screen[top + 1..]
+            .iter()
+            .map(|r| r.chars().skip(edge).take(width).collect::<String>())
+            .take_while(|r| r.starts_with('│'))
+            .map(|r| r.trim_matches(|c| c == '│' || c == ' ').to_string())
             .collect()
     }
 
     /// All of the recipe, broken only between commands, or a pointer to it.
-    /// Through `draw_frame`, so these are the rows the header really gets: the
-    /// layout used to shrink it, leaving 2 of the 4 rows at 80x24, ending in
-    /// `sudo usermod -aG netwatch "$USER" &&`, and no failure at all on Packets
-    /// at 26 rows and under. Below 56 columns rows broke inside commands, and
-    /// pasting those ran `netwatch` inside `$(...)`. The Linux recipe on every
-    /// OS, as the rows do not depend on which OS printed them.
+    /// Through `draw_frame`, so these are the rows a reader really gets. Below
+    /// 56 columns rows once broke inside commands, and pasting those ran
+    /// `netwatch` inside `$(...)`. The Linux recipe on every OS, as the rows do
+    /// not depend on which OS printed them.
     #[test]
     fn a_refused_capture_draws_the_whole_fix_or_a_pointer_at_every_size() {
         use crate::platform::{fix_commands, LINUX_CAPTURE_FIX};
@@ -5884,88 +5923,64 @@ mod render_safety_tests {
         let (_, commands) = fix_commands(&error).unwrap();
         let mut app = App::prepare_with_config(NetwatchConfig::default());
         *app.packet_collector.error.lock().unwrap() = Some(error.clone());
+        app.ui.current_tab = Tab::Packets;
 
         let mut drew = std::collections::HashMap::new();
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            app.ui.current_tab = tab;
-            for width in [
-                50u16, 56, 57, 58, 60, 70, 76, 77, 78, 80, 100, 120, 160, 200, 400,
-            ] {
-                for height in [
-                    10u16, 16, 20, 23, 24, 26, 27, 28, 30, 31, 33, 36, 37, 38, 40, 43, 50, 60,
-                ] {
-                    let rows = rows(&draw_at(&mut app, width, height));
-                    let at = format!("{tab:?} at {width}x{height}");
-                    let first = rows
-                        .iter()
-                        .position(|r| r.contains("capture off"))
-                        .unwrap_or_else(|| panic!("{at} shows no failure:\n{}", rows.join("\n")));
-                    let failure = failure_rows_from(&rows, first);
-                    let screen = rows.join("\n");
-                    let recipe = ["sudo ", "readlink", "setcap", "chown", "usermod"]
-                        .iter()
-                        .any(|word| screen.contains(word));
-                    if !recipe {
-                        assert!(
-                            failure.join(" ").contains(CAPTURE_FIX_POINTER),
-                            "{at} has neither the fix nor the pointer:\n{screen}"
-                        );
-                        drew.insert((tab, width, height), "pointer");
-                        continue;
-                    }
+        for width in [
+            50u16, 56, 57, 58, 60, 70, 76, 77, 78, 80, 90, 100, 120, 160, 200, 400,
+        ] {
+            for height in [10u16, 16, 20, 24, 30, 38, 43, 60] {
+                let at = format!("{width}x{height}");
+                app.ui.show_capture_help = false;
+                let screen = rows(&draw_at(&mut app, width, height));
+                assert!(
+                    screen[1].trim_end().ends_with("C set up"),
+                    "{at}: {}",
+                    screen[1]
+                );
+                app.ui.show_capture_help = true;
+                let screen = rows(&draw_at(&mut app, width, height));
+                let panel = capture_help_rows(&screen);
+                let screen = screen.join("\n");
+                assert!(
+                    panel.last().unwrap().ends_with("esc close"),
+                    "{at}:\n{screen}"
+                );
+                if !panel.iter().any(|r| r.contains("sudo ")) {
                     assert!(
-                        failure[0].ends_with("not permitted. Run:"),
-                        "{at}:\n{screen}"
+                        panel.join(" ").contains(CAPTURE_FIX_POINTER),
+                        "{at} has neither the fix nor the pointer:\n{screen}"
                     );
-                    assert_eq!(
-                        failure[1..].join(" "),
-                        LINUX_CAPTURE_FIX,
-                        "{at} draws part of the fix:\n{screen}"
-                    );
-                    // Every row is whole commands, so it ends in a command's
-                    // `&&` or is the last.
-                    let mut next = commands.iter();
-                    for row in &failure[1..] {
-                        let mut row = *row;
-                        while !row.is_empty() {
-                            let command = next.next().expect("a command");
-                            row = row
-                                .strip_prefix(command)
-                                .unwrap_or_else(|| {
-                                    panic!("{at} breaks inside {command}:\n{screen}")
-                                })
-                                .trim_start();
-                        }
-                    }
-                    assert!(next.next().is_none(), "{at}");
-                    drew.insert((tab, width, height), "whole");
+                    assert!(panel.last().unwrap().contains("y copy"), "{at}");
+                    drew.insert((width, height), "pointer");
+                    continue;
                 }
-            }
-        }
-        // Under 10 rows nothing below the header can spare any, so the rule is
-        // only that none of the recipe shows.
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            app.ui.current_tab = tab;
-            for width in [50u16, 80, 200] {
-                for height in 1u16..10 {
-                    let screen = rows(&draw_at(&mut app, width, height)).join("\n");
-                    for word in ["sudo ", "readlink", "setcap", "chown", "usermod"] {
-                        assert!(
-                            !screen.contains(word),
-                            "{tab:?} at {width}x{height}:\n{screen}"
-                        );
+                assert!(panel[0].ends_with("not permitted. Run:"), "{at}:\n{screen}");
+                // Every row is whole commands, so it ends in a command's `&&`
+                // or is the last.
+                let recipe: Vec<&String> =
+                    panel[1..].iter().take_while(|r| !r.is_empty()).collect();
+                let mut next = commands.iter();
+                for row in &recipe {
+                    let mut row = row.as_str();
+                    while !row.is_empty() {
+                        let command = next.next().expect("a command");
+                        row = row
+                            .strip_prefix(command)
+                            .unwrap_or_else(|| panic!("{at} breaks inside {command}:\n{screen}"))
+                            .trim_start();
                     }
                 }
+                assert!(next.next().is_none(), "{at}:\n{screen}");
+                drew.insert((width, height), "whole");
             }
         }
-        // Neither branch is vacuous, and the sizes named in the review land
-        // where they should.
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            assert_eq!(drew[&(tab, 80, 24)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 50, 60)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 50, 24)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 200, 60)], "whole", "{tab:?}");
-            assert_eq!(drew[&(tab, 80, 60)], "whole", "{tab:?}");
+        // Neither branch is vacuous.
+        assert_eq!(drew[&(50, 24)], "pointer");
+        assert_eq!(drew[&(120, 24)], "whole");
+        assert_eq!(drew[&(200, 60)], "whole");
+        for height in 1u16..10 {
+            draw_at(&mut app, 50, height);
         }
     }
 

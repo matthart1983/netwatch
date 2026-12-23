@@ -86,51 +86,36 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         let detail = 16.min(area.height.saturating_sub(3 + 1 + 8 + 3)).max(5);
         (Constraint::Min(4), Constraint::Length(detail))
     };
-    // The failure takes the verdict's row, and more for a fix that fits. Those
-    // rows come off the top before the layout runs, which could shrink a header
-    // and cut the fix short. The whole fix takes only rows the panes below can
-    // do without; anything shorter gets the pointer.
-    let spare = area.height.saturating_sub(2 + 1 + 10 + 16 + 3);
-    let failure_rows = crate::ui::widgets::capture_failure(app).map_or(0, |error| {
-        crate::ui::widgets::capture_failure_lines(&app.theme, &error, area.width, spare).len()
-            as u16
-    });
-    let (header, area) = if failure_rows > 0 {
-        let (header, rest) = crate::ui::widgets::take_top(area, 2 + failure_rows);
-        (Some(header), rest)
-    } else {
-        (None, area)
-    };
+    let (header, area) = crate::ui::widgets::take_top(area, 3);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(if header.is_some() { 0 } else { 3 }), // header
-            Constraint::Length(1),                                    // capture control strip
-            list_constraint,                                          // packet list
-            detail_constraint,                                        // detail pane
-            Constraint::Length(3),                                    // footer
+            Constraint::Length(1), // capture control strip
+            list_constraint,       // packet list
+            detail_constraint,     // detail pane
+            Constraint::Length(3), // footer
         ])
         .split(area);
 
     let packets = app.packet_collector.get_packets();
-    render_header(f, app, header.unwrap_or(chunks[0]), packets.len());
-    render_capture_strip(f, app, &packets, chunks[1]);
-    render_packet_list(f, app, &packets, chunks[2]);
+    render_header(f, app, header, packets.len());
+    render_capture_strip(f, app, &packets, chunks[0]);
+    render_packet_list(f, app, &packets, chunks[1]);
     if app.ui.stream_view_open {
         // `s` opens the full conversation, which wants the whole row.
-        render_stream_view(f, app, chunks[3]);
+        render_stream_view(f, app, chunks[2]);
     } else {
         // Decode on the left, the flow it belongs to on the right. A decoded
         // packet without its stream is a sentence without the paragraph: the
         // reply is 41ms, and whether that matters is a property of the other
         // thirty-seven queries this resolver answered in the last minute.
-        let (detail, stream) = lower_panes(chunks[3]);
+        let (detail, stream) = lower_panes(chunks[2]);
         render_detail(f, app, &packets, detail);
         if let Some(stream) = stream {
             render_stream_summary(f, app, &packets, stream);
         }
     }
-    render_footer(f, app, chunks[4]);
+    render_footer(f, app, chunks[3]);
 }
 
 /// What the capture is doing, on its own row.
@@ -263,29 +248,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, pkt_count: usize) {
         ));
     }
 
-    if let Some(e) = crate::ui::widgets::capture_failure(app) {
-        let line1 = crate::ui::widgets::build_header_line(app, Some(extra), area.width);
-        let mut lines = vec![line1];
-        // The tab row above and the border below.
-        lines.extend(crate::ui::widgets::capture_failure_lines(
-            &app.theme,
-            &e,
-            area.width,
-            area.height.saturating_sub(2),
-        ));
-        let header = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(app.theme.border)),
-        );
-        f.render_widget(header, area);
-    // No export-status branch here: the toast belongs to the footer, which
-    // draws it for every tab. Packets used to render its own because the
-    // header's copy was suppressed on this tab; with one owner, a second
-    // copy is just the same sentence twice on one screen.
-    } else {
-        crate::ui::widgets::render_header_with_extra(f, app, area, extra);
-    }
+    crate::ui::widgets::render_header_with_extra(f, app, area, extra);
 }
 
 /// A packet's summary without the `src → dst` it opens with.

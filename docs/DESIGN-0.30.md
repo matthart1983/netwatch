@@ -325,11 +325,14 @@ columns before the first sample are blank: a line there would claim a zero.
 
 Each entry lists the panels in badge order.
 
-**1 dashboard** — hero row of five stat cards (gateway rtt, dns rtt, internet
-rtt, loss, retrans), each titled in its own border, with value, unit, inline
-sparkline and a baseline line. Then `1 throughput` (mirrored graph) beside `2 health` (per-target rows
-with sparklines, then the findings as prose). Then `3 connections` (top rows,
-sorted by concern, verdict column). Then `4 timeline` (stacked tracks).
+**1 dashboard** — `health`, one strip of five cells (gateway, dns, internet,
+loss, retrans): the reading and a word for it on one row, a graph and the
+baseline under them. Below 27 columns a cell stacks. Then `3 throughput`, the
+mirrored graph, blank before netwatch started and marked where the worst open
+issue began. Then `2 connections`, grouped by process with a row per remote:
+trouble first with a line that explains it, groups opened while there are rows
+to fill, and closing, unowned and loopback sockets folded last. Beside it
+`3 interfaces` over `7 timeline`, whose tracks and events take the rest.
 
 **2 connections** — `1 connections` table: process, remote, app, state, rx/s,
 tx/s, rtt, retr, age, verdict, rtt 60s. Detail row beneath: `2` the socket's
@@ -477,6 +480,9 @@ and the selected host. 5 stats with the counters in one panel, each against the
 range before it, and the round-trip distribution beside throughput; protocols
 are not nested under their transport. netwatch keeps one trace at a time, so there is no
 superseded hop, and percentiles would be of three probes.
+
+1 dashboard as §7 has it. 9 diagnose as §9 has it. A refused capture is one line
+beside the verdict, and `C` has the commands.
 
 **Not built.** Per-column selection chips (§3.2). The mirrored/labelled graph contract on
 tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3, 8 and 0. Expert analysis for retransmission ordinals, SACK ranges, DNS

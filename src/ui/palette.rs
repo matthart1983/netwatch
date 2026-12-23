@@ -87,6 +87,7 @@ pub const COMMANDS: &[Command] = &[
     global("recorder: export the incident bundle", 'E'),
     global("geo: show or hide locations", 'g'),
     global("memory: sizes of the bounded collections", 'M'),
+    global("capture: how to turn it on", 'C'),
     global("quit", 'q'),
     on(Tab::Dashboard, "scale: linear or log", 't'),
     on(Tab::Dashboard, "fold or unfold every group", 'z'),

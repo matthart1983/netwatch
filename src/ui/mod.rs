@@ -27,3 +27,4 @@ pub mod tty;
 pub mod widgets;
 
 pub mod capture_export;
+pub mod capture_help;
