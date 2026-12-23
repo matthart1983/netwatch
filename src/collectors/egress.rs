@@ -741,6 +741,40 @@ impl EgressProfiler {
         self.profiles.get(process).map(rule_from_profile)
     }
 
+    /// The rule that allows one destination and leaves the rest of the
+    /// process's traffic to be reviewed on its own.
+    ///
+    /// An empty list means "any", so a list the declared rule leaves empty
+    /// stays empty: adding this destination's port to a rule that allows every
+    /// port would have allowed that one port only.
+    pub fn promote_dest(&self, process: &str, dest: &EgressDest) -> ProcessRule {
+        let one = EgressProfile {
+            process: process.to_string(),
+            dests: HashMap::from([((String::new(), dest.port), dest.clone())]),
+            last_seen: dest.last_seen,
+        };
+        let mut rule = rule_from_profile(&one);
+        if let Some(declared) = self.declared_rule(process) {
+            if declared.allow_ports.is_empty() {
+                rule.allow_ports.clear();
+            }
+            if declared.allow_sni.is_empty()
+                && declared.allow_asn.is_empty()
+                && declared.allow_ip.is_empty()
+            {
+                rule.allow_sni.clear();
+                rule.allow_asn.clear();
+                rule.allow_ip.clear();
+            }
+        }
+        rule
+    }
+
+    /// How many programs the policy has a rule for.
+    pub fn rule_count(&self) -> usize {
+        self.policy.as_ref().map_or(0, |p| p.process.len())
+    }
+
     /// The currently-declared rule for a process, if any (for promote diffs).
     pub fn declared_rule(&self, process: &str) -> Option<&ProcessRule> {
         self.policy.as_ref()?.process.get(process)
@@ -750,6 +784,18 @@ impl EgressProfiler {
     /// `observe` so the join/key/eviction logic is testable without the geo
     /// resolver. The destination identity prefers the most specific name we
     /// have: SNI, then ASN org, then the raw IP.
+    #[cfg(test)]
+    pub(crate) fn record_for_test(
+        &mut self,
+        process: &str,
+        ip: &str,
+        port: u16,
+        sni: Option<String>,
+        now: SystemTime,
+    ) {
+        self.record(process, ip, port, sni, None, now);
+    }
+
     /// Test-facing shorthand for `record_flow` with `ech: false`.
     #[cfg(test)]
     fn record(
@@ -3199,6 +3245,63 @@ block = {
         assert_eq!(v.process, "app");
         assert_eq!(v.dest, "evil.example.com");
         assert!(v.reason.contains("not in allowlist"));
+    }
+
+    #[test]
+    fn allowing_one_destination_never_narrows_the_rule() {
+        let mut p = EgressProfiler::new();
+        let now = SystemTime::now();
+        p.record(
+            "curl",
+            "192.0.2.1",
+            443,
+            Some("a.example".into()),
+            None,
+            now,
+        );
+        p.record(
+            "curl",
+            "192.0.2.2",
+            8443,
+            Some("b.example".into()),
+            None,
+            now,
+        );
+        let dest = |p: &EgressProfiler, port| {
+            p.profiles["curl"]
+                .dests
+                .values()
+                .find(|d| d.port == port)
+                .unwrap()
+                .clone()
+        };
+        let b = dest(&p, 8443);
+
+        // No rule: this name and port, not the other destination.
+        let rule = p.promote_dest("curl", &b);
+        assert_eq!(rule.allow_sni, ["b.example"]);
+        assert_eq!(rule.allow_ports, [8443]);
+
+        let mut declare = |rule: ProcessRule| {
+            let mut policy = EgressPolicy::default();
+            policy.process.insert("curl".into(), rule);
+            p.set_policy(Some(policy));
+            p.promote_dest("curl", &b)
+        };
+        // Any port is allowed already, and naming one would forbid the rest.
+        let rule = declare(ProcessRule {
+            allow_sni: vec!["a.example".into()],
+            ..Default::default()
+        });
+        assert_eq!(rule.allow_sni, ["b.example"]);
+        assert!(rule.allow_ports.is_empty());
+        // Any name is allowed already: only the port was in the way.
+        let rule = declare(ProcessRule {
+            allow_ports: vec![443],
+            ..Default::default()
+        });
+        assert!(rule.allow_sni.is_empty() && rule.allow_ip.is_empty());
+        assert_eq!(rule.allow_ports, [8443]);
     }
 
     #[test]

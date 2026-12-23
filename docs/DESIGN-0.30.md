@@ -482,9 +482,11 @@ are not nested under their transport. netwatch keeps one trace at a time, so the
 superseded hop, and percentiles would be of three probes.
 
 1 dashboard as §7 has it. 9 diagnose as §9 has it. A refused capture is one line
-beside the verdict, and `C` has the commands.
+beside the verdict, and `C` has the commands. 0 egress is two lists, what the policy does
+not cover and what it does, over the selected destination and the policy lines that
+allowing it adds; there is no deny action, since netwatch never blocks.
 
 **Not built.** Per-column selection chips (§3.2). The mirrored/labelled graph contract on
-tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3, 8 and 0. Expert analysis for retransmission ordinals, SACK ranges, DNS
+tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3 and 8. Expert analysis for retransmission ordinals, SACK ranges, DNS
 truncation and RTO (§7, `4 packets`) — the column and its navigation exist, the
 classifier does not yet produce those four findings.

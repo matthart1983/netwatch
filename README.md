@@ -114,7 +114,7 @@ netwatch geoip update                    # download the offline GeoIP databases
 | 7 | Timeline | Connections by TCP state, with alerts |
 | 8 | Processes | Bandwidth per process |
 | 9 | Diagnose | Issue, cause, fix, verified close. `report.md` from the same objects |
-| 0 | Egress | Learned destinations, promoted policy, drift |
+| 0 | Egress | Destinations to review, what is allowed and why, the policy lines a key would add |
 
 [Every keybinding](docs/REFERENCE.md#keyboard-controls), [display filters](docs/REFERENCE.md#display-filters), [decoders](docs/REFERENCE.md#deep-packet-inspection), [themes](docs/REFERENCE.md#themes), [configuration](docs/REFERENCE.md#configuration).
 

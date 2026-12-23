@@ -97,7 +97,7 @@ fn last_header(tab: Tab) -> Option<(&'static str, &'static [&'static str])> {
         // `age` goes in the compact layout; `rtt` never does.
         Tab::Connections => Some(("process", &["remote", "state", "rx/s", "tx/s", "rtt"])),
         Tab::Processes => Some(("process", &["pid", "conns", "cpu"])),
-        Tab::Egress => Some(("process / destination", &["policy"])),
+        Tab::Egress => Some(("destination", &["process", "sent"])),
         _ => None,
     }
 }

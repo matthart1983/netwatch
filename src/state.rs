@@ -191,6 +191,8 @@ pub struct AppUiState {
     pub egress_show_history: bool,
     /// Whether the destination detail pane is open (`d`).
     pub egress_detail: bool,
+    /// Programs with no rule start folded: each is one decision.
+    pub egress_review_collapsed: crate::ui::tree::FoldState,
     /// Which connection groups are folded. Keyed by group value (process
     /// name or remote host), so the fold survives re-sorting and the list
     /// churning between ticks.
@@ -305,7 +307,8 @@ impl AppUiState {
             egress_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             egress_sort: EgressSort::default(),
             egress_show_history: false,
-            egress_detail: false,
+            egress_detail: true,
+            egress_review_collapsed: crate::ui::tree::FoldState::new(true),
             connection_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             process_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             // Folded by default whatever the preference says: the panel is

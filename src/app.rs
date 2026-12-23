@@ -1005,28 +1005,6 @@ impl App {
         self.ui.export_status_tick = 0;
     }
 
-    /// Collapse or expand the process under the cursor.
-    ///
-    /// Works from a destination row too — folding the group you are inside
-    /// is the common case, and requiring the user to first navigate up to
-    /// the header would be busywork.
-    fn toggle_egress_fold(&mut self) {
-        let Some(process) = crate::ui::egress::selected_process(self) else {
-            return;
-        };
-        if self.ui.egress_collapsed.toggle(&process) {
-            // Folding removes rows below the cursor; park it on the header
-            // so the selection stays on something visible.
-            let rows = crate::ui::egress::visible_rows(self);
-            if let Some(idx) = rows.iter().position(|r| {
-                matches!(r, crate::ui::egress::EgressRow::Process { profile, .. }
-                         if profile.process == process)
-            }) {
-                self.ui.scroll.egress_scroll = idx;
-            }
-        }
-    }
-
     /// Collapse or expand the connection group under the cursor.
     ///
     /// Works from a child row as well as the header — folding the group you
@@ -1090,18 +1068,26 @@ impl App {
         }
     }
 
-    /// Promote only the process under the cursor on the Egress tab —
-    /// selective ratification, with a diff of what the promotion adds.
+    /// Allow what is under the cursor on the Egress tab: one destination, or
+    /// all a program has done. The panel beside it showed the same rule.
     fn promote_selected_egress(&mut self) {
         use crate::collectors::egress;
-        let Some(process) = crate::ui::egress::selected_process(self) else {
-            self.ui.export_status = Some("Egress promote: nothing selected".into());
+        self.ui.export_status_tick = 0;
+        let Some(crate::ui::egress::Proposal {
+            process,
+            dest,
+            rule,
+        }) = crate::ui::egress::proposal(self)
+        else {
+            self.ui.export_status = Some("Egress: nothing selected to allow".into());
             return;
         };
-        let Some(rule) = self.egress_profiler.promote_one(&process) else {
-            return;
-        };
+        let what = dest.map_or_else(|| process.clone(), |d| format!("{d} for {process}"));
         let diff = egress::rule_diff(self.egress_profiler.declared_rule(&process), &rule);
+        if diff == "no additions" {
+            self.ui.export_status = Some(format!("{what}: the rule already has it"));
+            return;
+        }
         let Some(path) = egress::default_policy_path() else {
             self.ui.export_status = Some("Egress promote failed: no config dir".into());
             return;
@@ -1111,9 +1097,9 @@ impl App {
                 self.egress_profiler.reload_policy(&path);
                 let ok = self.egress_profiler.has_policy();
                 self.ui.export_status = Some(if ok {
-                    format!("Promoted {process}: {diff} — now warning on drift")
+                    format!("Allowed {what}: {diff}")
                 } else {
-                    format!("Promoted {process} but reload failed — check file permissions")
+                    format!("Allowed {what}, but reload failed: check file permissions")
                 });
             }
             Err(e) => {
@@ -2653,44 +2639,14 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                         }
                     }
                     Tab::Egress => {
-                        // Map against the same window the renderer computes,
-                        // not `scroll + visible_row` — that was issue #28 on
-                        // the Connections tab and the bug is identical here.
-                        let inner = crate::ui::egress::table_inner_area(app, area);
-                        if row < inner.y || row >= inner.y + inner.height {
+                        let Some(at) = crate::ui::egress::row_at(app, area, row) else {
                             return;
-                        }
-                        let row_within = (row - inner.y) as usize;
-                        if row_within == 0 {
-                            return; // column-header row
-                        }
-                        let visible_row = row_within - 1;
-                        // Resolve the click to an index and whether that row
-                        // is a process header, then drop the borrow before
-                        // mutating — `visible_rows` borrows the whole App.
-                        let (idx, is_process) = {
-                            let rows = crate::ui::egress::visible_rows(app);
-                            if rows.is_empty() {
-                                return;
-                            }
-                            let body = inner.height.saturating_sub(1) as usize;
-                            let selected = app.ui.scroll.egress_scroll.min(rows.len() - 1);
-                            let start = (selected + 1).saturating_sub(body.max(1));
-                            let idx = (start + visible_row).min(rows.len() - 1);
-                            let is_process = matches!(
-                                rows.get(idx),
-                                Some(crate::ui::egress::EgressRow::Process { .. })
-                            );
-                            (idx, is_process)
                         };
-                        app.ui.scroll.egress_scroll = idx;
-
-                        // Clicking the chevron folds the group. The glyph is
-                        // drawn at the first cell of a process row, so a
-                        // click in the leading two columns is unambiguous —
-                        // anywhere else just selects.
-                        if is_process && col <= inner.x + 1 {
-                            app.toggle_egress_fold();
+                        app.ui.scroll.egress_scroll = at.index;
+                        // The chevron is in the leading columns of a row that
+                        // folds; anywhere else just selects.
+                        if at.folds && col <= area.x + 3 {
+                            crate::ui::egress::toggle_fold(app);
                         }
                     }
                     _ => {}
@@ -4065,7 +4021,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.egress_filter_text = app.ui.egress_filter_active.clone().unwrap_or_default();
         }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Egress => {
-            app.toggle_egress_fold();
+            crate::ui::egress::toggle_fold(app);
         }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Connections => {
             app.toggle_connection_fold();
@@ -4082,6 +4038,12 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         // almost certainly moved.
         KeyCode::Char('z') if app.ui.current_tab == Tab::Egress => {
             let collapsed = app.ui.egress_collapsed.toggle_all();
+            // Both lists go the same way.
+            if collapsed {
+                app.ui.egress_review_collapsed.collapse_all();
+            } else {
+                app.ui.egress_review_collapsed.expand_all();
+            }
             app.ui.scroll.egress_scroll = 0;
             app.ui.export_status = Some(if collapsed {
                 "Folded all processes".into()

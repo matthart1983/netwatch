@@ -452,11 +452,11 @@ const FULL_HELP: &[Section] = &[
                 "Sort picker (volume / active / process / last seen / risk) · S reverses",
             ),
             ("/", "Filter by process or destination"),
-            ("d", "Toggle destination detail pane"),
+            ("d", "Show or hide the detail and what allowing it changes"),
             ("H (shift)", "Include processes seen in earlier sessions"),
             (
                 "Enter",
-                "Add selected process to policy (from its observed baseline)",
+                "Allow what is selected: one destination, or all a process has done",
             ),
             ("P (shift)", "Add every observed process"),
             (
@@ -466,17 +466,11 @@ const FULL_HELP: &[Section] = &[
             ("z", "Fold/expand every process"),
             ("e", "Export baseline to NDJSON"),
             ("", ""),
-            ("✓ sni / ✓ ip", "Matched a declared name or address"),
+            ("to review", "Not covered by the policy, with the reason"),
+            ("name / address", "Allowed by a name or address in the rule"),
             (
-                "~ asn",
-                "Admitted by autonomous system — broad, not one endpoint",
-            ),
-            ("? ech", "Name encrypted (ECH) — cannot judge"),
-            ("✗ drift", "Outside the allowlist"),
-            ("— no rule", "Process undeclared — nothing was checked"),
-            (
-                "✗ undeclared",
-                "No rule, under strict = true — the absence is the finding",
+                "network only",
+                "Allowed by who runs the network, so broad, not one endpoint",
             ),
             ("", ""),
             (

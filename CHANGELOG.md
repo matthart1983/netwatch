@@ -50,6 +50,11 @@ All notable changes to NetWatch will be documented in this file.
   one command has it on its own row, and `Y` copies it; it is `command` in the JSON of
   `diagnose run`. Metric and rule names are at the end. The demo's banner is now a label on the
   verdict row, and both columns reach the footer.
+- **Egress starts with what there is to review.** Destinations the policy does not cover are listed
+  first, each with its owner, when it was first seen and the reason; what is allowed is under them
+  with what matched, `name`, `address` or `network only`. Beside the selected destination are the
+  policy lines that allowing it would add. `↵` on a destination now allows that one; on a program
+  it allows all it has done, as before.
 - **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
   health boxes whole; now the graph and the connection list give up the rows instead.
 - Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
@@ -57,7 +62,7 @@ All notable changes to NetWatch will be documented in this file.
 
 ### Fixed
 - Egress: the last-activity column showed "last seen" for a process and "seconds connected" for
-  its destinations. It is now `seen` and means last seen on both.
+  its destinations. It is `last seen` on both. Rows with equal traffic no longer change places.
 - Dashboard: the throughput panel names the scale in use instead of the one `t` switches to.
 - Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
   on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says

@@ -326,12 +326,13 @@ The loop is **observe → promote → warn**:
    SNI (read from the cleartext TLS/QUIC ClientHello — no decryption needed),
    ASN organization, and port. The learned baseline **persists across
    restarts** (`<state_dir>/netwatch/egress-profiles.json`; saved once a
-   minute and at quit) and ages out destinations not seen for 30 days. The
-   `First`/`Last` columns show how long each destination has been known —
-   the evidence you review before promoting.
-2. **Promote** — `Enter` ratifies just the selected process (the status line
-   reports what the promotion adds, e.g. `+2 SNI, +1 ports`); `Shift+P`
-   ratifies everything observed. Both **merge** into
+   minute and at quit) and ages out destinations not seen for 30 days. What the
+   policy does not cover is under `to review`, with who runs the network, when it was
+   first seen and the reason; the rest is under `allowed`, with what in the rule
+   matched it.
+2. **Promote** — `Enter` allows what is selected: one destination, or everything a
+   program has done when its row is selected. `what allowing it changes` shows the lines
+   first. `Shift+P` allows everything observed. Both **merge** into
    `<config_dir>/netwatch/egress-policy.toml` (e.g. `~/.config/netwatch/` on
    Linux) — hand edits, comments, and rules for other processes survive.
    Review before trusting: human ratification is what keeps a compromised
@@ -346,8 +347,8 @@ The loop is **observe → promote → warn**:
 Sharp edges handled for you:
 
 - **ECH**: a flow with Encrypted ClientHello has no readable inner SNI, so a policy
-  miss may be "name unreadable" rather than real drift — those rows show `? ech`
-  (and the alert says so) instead of a red `✗ drift`.
+  miss may be "name unreadable" rather than real drift — those rows say `name is
+  encrypted, cannot check` (and the alert says so) instead of `new, not in its rule`.
 - **Wildcard suggestions**: when ≥3 subdomains of one apex accumulate in a rule,
   promotion writes a `# suggestion: *.apex.tld would cover N entries` comment above
   the rule. It never collapses silently — widening the allowlist is your call.
@@ -358,7 +359,7 @@ Sharp edges handled for you:
   key and the file, on stderr when a session starts, in the log, in Settings, in the
   Egress tab and in `netwatch doctor`, as for [`config.toml`](#configuration). It
   matters more here. An empty list means unrestricted, so `allow_snis` for `allow_sni`
-  is a rule that restricts no name. The tab stops calling such a policy `all precise`.
+  is a rule that restricts no name. The tab does not say `● nothing to review` in green for such a policy.
   Promoting a rule keeps such a key, as it keeps the rule's `block` table.
 
 **Structured export.** Press `e` on the Egress tab to write the attributed
@@ -913,9 +914,13 @@ is drawn for the hops netwatch also probes continuously, the router and `1.1.1.1
 ### Egress
 | Key | Action |
 |-----|--------|
-| `↑` `↓` | Select / scroll profiles |
-| `Enter` | Promote selected process (merges; status line shows the diff) |
-| `P` | Promote all → `egress-policy.toml` |
+| `↑` `↓` | Move through `to review`, then `allowed` |
+| `Enter` | Allow the selected destination, or all the selected program has done |
+| `P` | Allow everything observed → `egress-policy.toml` |
+| `x` | Remove the selected program's rule, after a confirm |
+| `Space` `z` | Fold one program, or every one |
+| `d` | Show or hide the detail and what allowing it changes |
+| `H` | Include programs from earlier sessions |
 | `e` | Export attributed egress records → `~/netwatch_egress_<ts>.ndjson` |
 
 ### Dense view
