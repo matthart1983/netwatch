@@ -650,6 +650,27 @@ fn rtt_history(row: &ProcRow, app: &App) -> Vec<u64> {
     out
 }
 
+/// When the first of what [`render_graphs`] draws of a program was measured.
+fn known_since(row: &ProcRow, app: &App, no_rates: bool) -> Option<std::time::Instant> {
+    let timed = row.pids.iter().filter_map(|pid| {
+        let key = (row.proc.process_name.clone(), *pid);
+        app.caches.proc_tcp.get(&key)?.since
+    });
+    let rates = [
+        &app.caches.top_proc_rx_history,
+        &app.caches.top_proc_tx_history,
+    ]
+    .into_iter()
+    .filter(|_| !no_rates)
+    .map(|map| history(row, map).len() as u32)
+    .filter(|n| *n > 0)
+    .filter_map(|n| {
+        app.graph_tick()
+            .checked_sub(app.refresh_interval() * (n - 1))
+    });
+    timed.chain(rates).min()
+}
+
 fn spark_span(app: &App) -> crate::graph::Stretch {
     app.graph_span(std::time::Duration::from_secs(SPARK_SECS))
 }
@@ -1044,11 +1065,26 @@ const GRAPH_SECS: u64 = 300;
 const GRAPH_LABEL: u16 = 10;
 const GRAPH_VALUE: u16 = 12;
 
+/// A scale a lone slow answer cannot set, with a little room over one that
+/// holds steady: it would be a solid block, and with much more the top of the
+/// panel is blank.
+fn rtt_ceiling(shown: &[u64]) -> u64 {
+    let mut timed: Vec<u64> = shown.iter().copied().filter(|v| *v > 0).collect();
+    timed.sort_unstable();
+    let Some(last) = timed.len().checked_sub(1) else {
+        return 1;
+    };
+    let median = timed[timed.len() / 2];
+    timed[last * 98 / 100].max(median + median / 10)
+}
+
 /// The selected program's rates and round trip on one axis.
 fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool, area: Rect) {
     let t = &app.theme;
     let muted = Style::default().fg(t.text_muted);
-    let span = app.graph_span(std::time::Duration::from_secs(GRAPH_SECS));
+    let full = std::time::Duration::from_secs(GRAPH_SECS);
+    let from = row.and_then(|row| known_since(row, app, no_rates));
+    let span = app.graph_span_since(from.unwrap_or(app.graph_now()), full);
     let window = span.at(app.graph_now());
     let inner = widgets::Panel::new(if no_rates {
         "round trip"
@@ -1115,11 +1151,18 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
         return;
     }
     let slots = usize::from(plot_w) * crate::graph::samples_per_column(app.graph_style);
-    let rows = (inner.height - 1) / tracks.len() as u16;
+    let count = tracks.len() as u16;
     let mut y = inner.y;
-    for (name, data, every, value, color) in tracks {
-        // A blank under each, once they are tall enough to give one up.
-        let h = if rows >= 4 { rows - 1 } else { rows };
+    for (i, (name, data, every, value, color)) in tracks.into_iter().enumerate() {
+        // An even part of what is left, so that no row goes spare. A blank
+        // between two, once they are tall enough to give one up.
+        let left = count - i as u16;
+        let rows = (inner.bottom() - 1 - y) / left;
+        let h = if rows >= 4 && left > 1 {
+            rows - 1
+        } else {
+            rows
+        };
         if h == 0 {
             break;
         }
@@ -1131,9 +1174,8 @@ fn render_graphs(f: &mut Frame, app: &App, row: Option<&ProcRow>, no_rates: bool
             .read_every(app.refresh_interval());
         let plot = Rect::new(inner.x + GRAPH_LABEL, y, plot_w, h);
         let trace = crate::graph::Trace::single(app.graph_now(), span, slots, signal, move |v| {
-            // A round trip that holds steady would fill its plot to the top.
             let max = if steady {
-                crate::graph::robust_max(v, 0.98)
+                rtt_ceiling(v)
             } else {
                 crate::graph::spike_capped_max(v).0
             };
@@ -1399,6 +1441,7 @@ mod tests {
         let tcp = |ms: f64, retransmits, history: &[u64]| ProcTcp {
             rtt_ms: Some(ms),
             retransmits,
+            since: None,
             rtt_history: history.iter().copied().collect(),
         };
         app.caches
@@ -1444,6 +1487,7 @@ mod tests {
             crate::state::ProcTcp {
                 rtt_ms: Some(11.0),
                 retransmits: 0,
+                since: None,
                 rtt_history: vec![11_000; 30].into(),
             },
         );
@@ -1461,12 +1505,13 @@ mod tests {
         assert!(lines[1].contains("received") && lines[1].contains("1 KB/s"));
         assert!(lines[5].contains("sent"));
         assert!(lines[9].contains("round trip") && lines[9].contains("11 ms"));
-        assert!(lines[13].contains("-300s") && lines[13].contains("now"));
-        // Half of the five minutes is on record, for both.
+        assert!(lines[13].contains("-1") && lines[13].contains("now"));
+        // The program turned up long after the session started: its graphs
+        // start with it, and fill their width.
         for y in [3, 11] {
             let plot: String = lines[y].chars().skip(12).take(74).collect();
             let first = plot.chars().position(|c| c != ' ').unwrap();
-            assert!((36..=38).contains(&first), "{y}: starts at {first}");
+            assert!(first <= 1, "{y}: starts at {first}");
         }
     }
 }

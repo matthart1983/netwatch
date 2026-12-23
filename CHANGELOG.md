@@ -71,11 +71,10 @@ All notable changes to NetWatch will be documented in this file.
   it the conversation is a ladder between its two ends, under a line on how it turned out. Resends
   are findings, so `n` stops at them and `x` keeps them. The stream number has moved from the list
   to the conversation's title.
-- **Graphs move all the time.** Every graph, in all three views, slides at up to 60 frames a second
-  (30 over SSH) instead of stepping once a refresh, and a new scale is eased into. On Linux the
-  throughput graphs now read the interface counters every 100 ms. Only the graphs are repainted in
-  between, so the cost does not grow with the number of connections. `graph_motion = false`, or the
-  setting, turns it off.
+- **Graphs can move smoothly.** `graph updates` in the settings (`,`) has two modes. `tick`, the
+  default, is as before: graphs take one step per sample. `smooth` slides every graph, in all three
+  views, at up to 60 frames a second (30 over SSH) and eases into a new scale; on Linux its
+  throughput graphs read the interface counters every 100 ms. In the config it is `graph_motion`.
 - **Graphs use the room they have.** A graph starts with a short window across its whole width and
   the window grows as there is more to show, up to its full length; before, a five-minute graph
   was blank on the left for its first five minutes. Heights are no longer capped on Processes,
@@ -92,6 +91,9 @@ All notable changes to NetWatch will be documented in this file.
 - Packets: a reset, a close or an acknowledgement read as the flow's application, `HTTPS
   example.com`, like the data around it. `n` and `N` could select a packet the display filter was
   hiding.
+- `p` pauses the packet capture too. It stopped the refreshes, and packets went on filling the list.
+- The graphs of the selected process fill their panel. They start when the process was first
+  measured, not with the session.
 - Refreshes keep an even pace. Each one's lateness used to be added to the next, and one that was
   due waited for a gap in the input.
 - A graph with more columns than seconds in its range, such as Stats at `1m`, was drawn with gaps

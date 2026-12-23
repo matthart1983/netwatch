@@ -27,6 +27,8 @@ pub struct ProcTcp {
     /// The shortest round trip of the ones it has open.
     pub rtt_ms: Option<f64>,
     pub retransmits: u64,
+    /// When it was first timed.
+    pub since: Option<std::time::Instant>,
     /// `rtt_ms` in microseconds, one per dump.
     pub rtt_history: VecDeque<u64>,
 }

@@ -709,7 +709,10 @@ fn render_signal(
 ) {
     let t = &app.theme;
     let muted = Style::default().fg(t.text_muted);
-    let span = app.graph_span(std::time::Duration::from_secs(SIGNAL_SECS));
+    let span = app.graph_span_since(
+        app.session_started_at,
+        std::time::Duration::from_secs(SIGNAL_SECS),
+    );
     let window = span.at(app.graph_now());
     let inner = widgets::Panel::new("signal")
         .meta(widgets::last(window))

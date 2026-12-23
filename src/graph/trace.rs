@@ -50,6 +50,7 @@ pub fn millis(at: Instant) -> i64 {
 pub struct Stretch {
     from: i64,
     full: i64,
+    shortest: i64,
 }
 
 impl Stretch {
@@ -57,11 +58,19 @@ impl Stretch {
         Self {
             from: millis(from),
             full: (full.as_millis() as i64).max(1),
+            shortest: SHORTEST_MS,
         }
     }
 
+    /// Full from the first reading on, for a graph of one thing that shares
+    /// its time axis with nothing else.
+    pub fn from_first(mut self) -> Self {
+        self.shortest = 2000;
+        self
+    }
+
     fn ms(&self, at: i64) -> i64 {
-        (at - self.from).max(SHORTEST_MS).min(self.full)
+        (at - self.from).max(self.shortest).min(self.full)
     }
 
     /// How much of the past is on show at `at`.
@@ -320,20 +329,39 @@ impl Trace {
         let at = millis(now);
         let window = span.ms(at);
         let slot = window as f64 / slots as f64;
-        let mut cell = GRID_MS;
+        // One step a refresh puts each reading in its own columns, so the grid
+        // has to divide the time between readings: otherwise a reading falls
+        // in one cell more or less from one refresh to the next.
+        let stepped = super::motion::stepped();
+        let every = signals.iter().map(|s| s.every).min().unwrap_or(GRID_MS);
+        let divides = |cell: &i64| every % cell == 0;
+        let mut cell = match (20..=GRID_MS).rev().find(divides) {
+            Some(cell) if stepped => cell,
+            _ => GRID_MS,
+        };
         while (cell * 10) as f64 <= slot {
             cell *= 2;
         }
         let blend = (slot as i64).clamp(1000, 2000);
-        let signals: Vec<Signal> = signals.into_iter().map(|s| s.back_to(span.from)).collect();
+        let signals: Vec<Signal> = signals
+            .into_iter()
+            .map(|mut s| {
+                if stepped {
+                    s.points.retain(|p| p.0 <= at);
+                }
+                s.back_to(span.from)
+            })
+            .collect();
         let start = signals.iter().filter_map(Signal::start).min();
         // Frames go on until the next full draw, at most a slow refresh away.
         let to = at + 12_000;
         let lines = signals
             .into_iter()
             .map(|s| {
-                let reach = (slot as i64 + blend - s.every).max(cell);
+                let blend = if stepped { 0 } else { blend };
+                let reach = (slot as i64 + blend - s.every).max(0);
                 let reach = (reach as usize).div_ceil(cell as usize) + 1;
+                let reach = if stepped { reach } else { reach.max(2) };
                 let from = at - window - blend - (reach as i64 + 2) * cell;
                 Line::new(s, cell, from, to, reach)
             })
@@ -392,7 +420,7 @@ impl Trace {
     fn recorded(&self, at: i64) -> usize {
         let Some(start) = self.start else { return 0 };
         let slot = self.span.ms(at) as f64 / self.slots as f64;
-        (((at - start) as f64 / slot).ceil().max(0.0) as usize).min(self.slots)
+        (((at + 1 - start) as f64 / slot).ceil().max(0.0) as usize).min(self.slots)
     }
 
     /// What series `line` has on show, oldest first, without the part of the
@@ -547,6 +575,11 @@ mod tests {
             .collect()
     }
 
+    fn moving(now: Instant) {
+        let pace = super::super::motion::SMOOTHEST;
+        super::super::motion::begin(now, super::super::motion::Pace::Moving(pace));
+    }
+
     fn noisy(n: u64) -> Vec<u64> {
         (0..n).map(|i| (i * 7919) % 1000 * (i % 3)).collect()
     }
@@ -557,6 +590,7 @@ mod tests {
     #[test]
     fn no_column_ever_moves_faster_than_its_height_a_second() {
         let t0 = Instant::now();
+        moving(t0);
         let mut data = noisy(400);
         data[395] = 1_000_000;
         data[60] = 500_000;
@@ -580,6 +614,7 @@ mod tests {
     #[test]
     fn a_burst_does_not_pulse_as_it_travels() {
         let t0 = Instant::now();
+        moving(t0);
         let mut data = vec![10u64; 120];
         data[80] = 1000;
         for slots in [30, 60, 200] {
@@ -611,7 +646,8 @@ mod tests {
         let now = t0 + S * 100;
         let late = Signal::regular(vec![5; 26], now, S);
         let trace = Trace::single(now, span, 200, late, peak);
-        assert_eq!(trace.values(0).len(), 50);
+        // Twenty-five seconds of a hundred, and the reading just taken.
+        assert_eq!(trace.values(0).len(), 51);
     }
 
     /// Tracks drawn one above the other are read down as well as along: the
@@ -652,6 +688,26 @@ mod tests {
             "{at:?}"
         );
         assert_eq!(trace.ceilings(), [9]);
+    }
+
+    /// Stepped, a refresh moves every reading exactly one slot along and
+    /// changes nothing else about it, at any refresh rate.
+    #[test]
+    fn a_step_moves_every_reading_one_slot() {
+        let t0 = Instant::now();
+        let data = noisy(200);
+        for ms in [100, 250, 333, 1000, 1500, 5000] {
+            let every = Duration::from_millis(ms);
+            let at = |tick: usize| {
+                let now = t0 + every * tick as u32;
+                let signal = Signal::regular(data[..100 + tick].to_vec(), now, every);
+                let span = Stretch::new(t0 - every * 99, every * 60);
+                Trace::single(now, span, 60, signal, peak).values(0)
+            };
+            for tick in 0..40 {
+                assert_eq!(at(tick), data[40 + tick..100 + tick], "{ms} ms, {tick}");
+            }
+        }
     }
 
     /// A probe that got no answer, or a source that stopped, is not drawn as

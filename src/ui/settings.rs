@@ -326,11 +326,15 @@ const ROWS: &[Setting] = &[
     },
     Setting {
         at: cursor::GRAPH_MOTION,
-        label: "graph motion",
-        raw: |c| on_off(c.graph_motion),
+        label: "graph updates",
+        raw: |c| if c.graph_motion { "smooth" } else { "tick" }.into(),
         show: None,
         apply: |c, v| {
-            c.graph_motion = parse_on_off(v).ok_or("Use on / off")?;
+            c.graph_motion = match v.trim().to_ascii_lowercase().as_str() {
+                "tick" => false,
+                "smooth" => true,
+                _ => return Err("Use tick / smooth".into()),
+            };
             Ok(())
         },
         cycles: true,
@@ -867,7 +871,7 @@ pub(crate) mod fixture {
             insights_endpoint: "http://127.0.0.1:1".into(),
             graph_style: "bars".into(),
             graph_fade: false,
-            graph_motion: false,
+            graph_motion: true,
             sandbox: "strict".into(),
             groups_start_collapsed: false,
             confirm_quit: true,
@@ -897,7 +901,7 @@ pub(crate) mod fixture {
         (cursor::AI_ENDPOINT, "http://127.0.0.1:1"),
         (cursor::GRAPH_STYLE, "bars"),
         (cursor::GRAPH_FADE, "off"),
-        (cursor::GRAPH_MOTION, "off"),
+        (cursor::GRAPH_MOTION, "smooth"),
         (cursor::SANDBOX, "strict"),
         (cursor::GROUPS_COLLAPSED, "off"),
         (cursor::CONFIRM_QUIT, "on"),
@@ -1188,7 +1192,6 @@ mod tests {
             cursor::PACKET_FOLLOW => c.packet_follow = true,
             cursor::AI_INSIGHTS => c.insights_enabled = true,
             cursor::GRAPH_FADE => c.graph_fade = true,
-            cursor::GRAPH_MOTION => c.graph_motion = true,
             cursor::GROUPS_COLLAPSED => c.groups_start_collapsed = true,
             cursor::CONFIRM_QUIT => c.confirm_quit = true,
             _ => panic!("no flag to turn on for {}", ROWS[at].label),

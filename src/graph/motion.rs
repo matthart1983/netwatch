@@ -147,6 +147,11 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
+/// Whether graphs take one step a refresh, each reading a column of its own.
+pub(super) fn stepped() -> bool {
+    STATE.with_borrow(|s| s.pace == Pace::Off)
+}
+
 /// Start a full draw.
 pub fn begin(now: Instant, pace: Pace) {
     STATE.with_borrow_mut(|s| {
@@ -361,6 +366,7 @@ mod tests {
     #[test]
     fn a_full_draw_in_between_does_not_show() {
         let t0 = Instant::now();
+        begin(t0, MOVING);
         full(t0, MOVING, &trace(t0, noisy()));
         let at = t0 + Duration::from_millis(1370);
         let frame = between(at);

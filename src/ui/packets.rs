@@ -136,6 +136,11 @@ fn render_capture_strip(f: &mut Frame, app: &App, packets: &[CapturedPacket], ar
         // mistake for their own traffic are worse than no packets.
         if app.diagnose.is_demo() {
             crate::ui::widgets::Control::state("capture", "DEMO recorded conversation")
+        } else if capturing && app.ui.paused {
+            crate::ui::widgets::Control::state(
+                "capture",
+                format!("⏸ {} paused", app.capture_interface),
+            )
         } else if capturing {
             crate::ui::widgets::Control::state("capture", format!("● {}", app.capture_interface))
         } else {
@@ -195,7 +200,7 @@ fn render_capture_strip(f: &mut Frame, app: &App, packets: &[CapturedPacket], ar
             Style::default().fg(t.text_muted),
         ),
     ];
-    if capturing {
+    if capturing && !app.ui.paused {
         meta.push(Span::styled(
             format!(" · {} pkt/s", stats.rate_pps()),
             Style::default().fg(t.text_muted),

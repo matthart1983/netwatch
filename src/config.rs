@@ -90,9 +90,8 @@ pub struct NetwatchConfig {
     #[serde(default = "default_graph_fade")]
     pub graph_fade: bool,
 
-    /// Whether graphs glide between samples. When `false` they are drawn
-    /// once a refresh and step from one to the next, which sends less to the
-    /// terminal: for a slow link, or a reader who would rather nothing moved.
+    /// How graphs update: `graph updates` in the settings. `false`, `tick`:
+    /// one step a refresh. `true`, `smooth`: they move all the time.
     #[serde(default = "default_graph_motion")]
     pub graph_motion: bool,
 
@@ -290,11 +289,11 @@ fn default_graph_style() -> String {
     "dots".into()
 }
 
-/// On: the gradient is what makes a filled area read as depth.
 fn default_graph_motion() -> bool {
-    true
+    false
 }
 
+/// On: the gradient is what makes a filled area read as depth.
 fn default_graph_fade() -> bool {
     true
 }
@@ -3155,7 +3154,7 @@ api_only = 1
             view: "dense".into(),
             graph_style: "bars".into(),
             graph_fade: false,
-            graph_motion: false,
+            graph_motion: true,
             sandbox: "strict".into(),
             tls_keylog_path: "/tmp/sslkeylog.txt".into(),
             egress_violation_cooldown_secs: 120,

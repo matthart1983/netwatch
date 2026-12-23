@@ -276,6 +276,9 @@ Flattening it deletes the vocabulary and paints every nominal hop amber.
   over the last second or two, so none moves faster than its full height in
   that time. A reading may arrive late but must not change what is already
   drawn: say how late with `read_every`. Time comes from `App::graph_now`.
+- Two modes, `graph updates` in the settings. `tick`, the default, takes one
+  step per sample and nothing moves in between, key presses included. `smooth`
+  is the above. A plot must work in both.
 - A window starts short and grows (`App::graph_span`), so a plot is full-width
   from the first seconds. Label it with what it covers now, not with its limit.
 - What marks a moment on a plot moves with it: draw it with `motion::over`,

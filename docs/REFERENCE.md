@@ -809,7 +809,7 @@ start, so there is nothing to validate.
 | `1`–`9`, `0` | Switch tabs (`9` Diagnose, `0` Egress) |
 | `P` | Promote observed egress baseline → `egress-policy.toml` |
 | `↑` `↓` | Navigate |
-| `p` | Pause / resume |
+| `p` | Pause / resume collection, the packet capture included. Packets that arrive while paused are not kept, so the egress policy does not see them either |
 | `r` | Force refresh |
 | `R` | Arm / reset flight recorder |
 | `F` | Freeze current incident window |
@@ -1287,7 +1287,7 @@ defaults apply as before.
 | `default_tab` | `"dashboard"` | `dashboard` `connections` `interfaces` `packets` `stats` `topology` `timeline` `processes` `diagnose` `egress` `insights` | `insights` is a legacy alias for Diagnose. Tab shown on launch in the full view. |
 | `graph_style` | `"dots"` | `dots` `bars` | Chart rendering for every sparkline in the app. `dots` is the braille area plot: two samples per cell column and four times the vertical resolution, so a sparkline carries twice the history in the same width. `bars` is solid blocks, for terminals whose font has no braille coverage — there the area plot renders as empty boxes. |
 | `graph_fade` | `true` | `true` `false` | The magnitude gradient: every cell is coloured by how high it sits — dim at the baseline, the series colour in the middle, lightened at the peak. It is what makes a filled area read as depth rather than as a block. Under the `terminal` theme it steps from each series colour to its bright palette variant instead of blending, so no colour is invented. |
-| `graph_motion` | `true` | `true` `false` | Graphs move all the time instead of once a refresh, at up to 60 frames a second, or 30 over SSH, and a new scale is eased into. Only the graphs are repainted in between. On Linux the throughput graphs read the interface counters every 100 ms, whatever `refresh_rate_ms` is. `false` draws graphs once a refresh: for a slow link, or if you would rather nothing moved. |
+| `graph_motion` | `false` | `true` `false` | How graphs update; `graph updates` in the settings popup. `false` (`tick`): one step per sample, every `refresh_rate_ms`. `true` (`smooth`): graphs slide all the time, at up to 60 frames a second, or 30 over SSH, and ease into a new scale. Only the graphs are repainted in between. On Linux the smooth throughput graphs read the interface counters every 100 ms, whatever `refresh_rate_ms` is. |
 | `groups_start_collapsed` | `true` | `true` `false` | Whether the grouped tables (Connections, Egress) open folded. Folded answers "what is on this machine" in one glance; `false` is closer to the old flat tables. |
 | `confirm_quit` | `false` | `true` `false` | Ask "Quit netwatch?" before `q` quits; `y`, `q` or `Enter` confirms, any other key stays. `Ctrl+C` always quits at once. |
 

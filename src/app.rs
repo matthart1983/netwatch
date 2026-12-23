@@ -510,6 +510,8 @@ pub struct App {
     graph_clock: std::time::Instant,
     /// Where graphs that are still filling their window start.
     graph_origin: std::time::Instant,
+    /// When the latest refresh really was.
+    refreshed_at: Option<std::time::Instant>,
     /// What "now" is to the frame being drawn, set by the terminal loop. It
     /// stands still while paused.
     view_time: Option<std::time::Instant>,
@@ -708,6 +710,7 @@ impl App {
             pulse: Default::default(),
             graph_clock: std::time::Instant::now(),
             graph_origin: std::time::Instant::now(),
+            refreshed_at: None,
             view_time: None,
             capture_interface,
             bpf_filter_active,
@@ -890,6 +893,8 @@ impl App {
 
     fn start_frame(&mut self) -> std::time::Instant {
         let now = match self.view_time {
+            // A key press redraws the screen, and must not move its graphs.
+            _ if !self.user_config.graph_motion => self.graph_clock,
             Some(held) if self.ui.paused => held,
             _ => std::time::Instant::now(),
         };
@@ -930,6 +935,18 @@ impl App {
         }
     }
 
+    /// The window of a graph that shows up to `full` of one program or radio,
+    /// known since `from`. It starts there and not with the session, or most
+    /// of the graph would be blank for something that has just turned up.
+    pub fn graph_span_since(
+        &self,
+        from: std::time::Instant,
+        full: std::time::Duration,
+    ) -> crate::graph::Stretch {
+        let kept = self.refresh_interval() * TOP_PROC_HISTORY_LEN as u32;
+        crate::graph::Stretch::new(from.max(self.graph_from()), full.min(kept)).from_first()
+    }
+
     /// The window of a graph `slots` wide that shows a refresh a slot, or
     /// everything kept if that is less.
     pub fn graph_span_for(&self, slots: usize) -> crate::graph::Stretch {
@@ -966,7 +983,7 @@ impl App {
     ) -> crate::graph::Signal {
         use crate::collectors::pulse::Way;
         use crate::ui::dashboard::{aggregate_rx, aggregate_tx};
-        let values = match way {
+        let mut values = match way {
             Way::Rx => aggregate_rx(interfaces),
             Way::Tx => aggregate_tx(interfaces),
             Way::Both => aggregate_rx(interfaces)
@@ -975,8 +992,23 @@ impl App {
                 .map(|(rx, tx)| rx + tx)
                 .collect(),
         };
+        // A refresh starts the read of the counters and does not wait for it.
+        // The sample belongs to the next one: a key press must not show it
+        // early, a column ahead of its place.
+        let early = |i: &&crate::collectors::traffic::InterfaceTraffic| {
+            let times = i.sample_times.iter().rev();
+            let after = |t: &&std::time::Instant| self.refreshed_at.is_some_and(|r| **t > r);
+            times.take_while(after).count()
+        };
+        let early = interfaces.iter().map(early).max().unwrap_or(0);
+        values.truncate(values.len().saturating_sub(early));
         let names = interfaces.iter().map(|i| i.name.clone());
-        self.tick_signal(values).fed(self.pulse.feed(names, way))
+        let signal = self.tick_signal(values);
+        if self.user_config.graph_motion {
+            signal.fed(self.pulse.feed(names, way))
+        } else {
+            signal
+        }
     }
 
     /// Answers from a health probe, in microseconds.
@@ -1007,6 +1039,12 @@ impl App {
         std::time::Duration::from_millis(self.user_config.refresh_rate_ms.clamp(100, 5000))
     }
 
+    /// Stop or go on collecting: the refreshes, and the packet capture.
+    pub(crate) fn toggle_pause(&mut self) {
+        self.ui.paused = !self.ui.paused;
+        self.packet_collector.set_paused(self.ui.paused);
+    }
+
     fn advance_graph_clock(&mut self) {
         let now = std::time::Instant::now();
         let every = self.refresh_interval();
@@ -1015,6 +1053,7 @@ impl App {
             .saturating_duration_since(next)
             .max(next.saturating_duration_since(now));
         self.graph_clock = if out < every { next } else { now };
+        self.refreshed_at = Some(now);
         self.graph_origin = self.graph_from();
     }
 
@@ -2453,7 +2492,7 @@ fn handle_dense_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             };
         }
         KeyCode::Char('?') => app.ui.show_help = true,
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char(',') => {
             app.ui.show_settings = !app.ui.show_settings;
             app.ui.settings_editing = false;
@@ -2526,7 +2565,7 @@ fn handle_lite_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         }
         KeyCode::Char('V') | KeyCode::Char('v') => cycle_view(app),
         KeyCode::Char('?') => app.ui.show_help = true,
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char('/') => {
             app.ui.lite.filter_input = true;
             app.ui.lite.filter_text.clear();
@@ -2743,7 +2782,10 @@ fn update_proc_tcp(
         p.rtt_ms = rtt.map(|us| f64::from(us) / 1000.0);
         p.retransmits = retransmits;
         match rtt {
-            Some(us) => p.rtt_history.push_back(u64::from(us)),
+            Some(us) => {
+                p.since.get_or_insert_with(std::time::Instant::now);
+                p.rtt_history.push_back(u64::from(us));
+            }
             // No connection to time. A gap in the middle draws as one.
             None if !p.rtt_history.is_empty() => p.rtt_history.push_back(0),
             None => {}
@@ -3559,14 +3601,14 @@ fn handle_settings_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 if app.ui.settings_cursor == ui::settings::cursor::GRAPH_MOTION =>
             {
                 app.user_config.graph_motion = !app.user_config.graph_motion;
-                app.ui.settings_status = Some(format!(
-                    "Graph motion: {}",
+                app.ui.settings_status = Some(
                     if app.user_config.graph_motion {
-                        "on"
+                        "Graph updates: smooth, moving all the time"
                     } else {
-                        "off"
+                        "Graph updates: tick, one step per sample"
                     }
-                ));
+                    .to_string(),
+                );
                 app.ui.settings_status_tick = 0;
             }
             KeyCode::Left
@@ -3814,7 +3856,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 app.ui.settings_cursor = ui::settings::cursor::AI_INSIGHTS;
             }
         }
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char('r')
             if app.ui.current_tab != Tab::Diagnose || !app.diagnose.show_coverage =>
         {
@@ -5017,6 +5059,22 @@ mod tests {
                     "{view:?} never asked the kernel"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// `p` stopped the refreshes and left the capture filling the list.
+    #[test]
+    fn pause_reaches_the_capture_in_every_view() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = App::prepare_with_config(NetwatchConfig::default());
+            app.ui.view_mode = view;
+            for paused in [true, false] {
+                let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+                handle_key(&mut app, p);
+                assert_eq!(app.ui.paused, paused);
+                assert_eq!(app.packet_collector.is_paused(), paused);
             }
         }
     }
