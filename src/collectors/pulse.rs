@@ -12,10 +12,13 @@
 //! Linux only. Elsewhere the counters come from another program or a much
 //! larger call, and the graphs move between the refresh's own readings.
 
+// Elsewhere nothing fills the record, and the tests are all that does.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use crate::graph::trace::{millis, GRID_MS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The stretch each reading is a mean over.
 pub const MEAN_MS: i64 = 1000;
@@ -134,7 +137,7 @@ impl Pulse {
                     pulse.take(Instant::now(), bytes);
                 }
                 let past = millis(Instant::now()).rem_euclid(GRID_MS);
-                std::thread::sleep(Duration::from_millis((GRID_MS - past) as u64));
+                std::thread::sleep(std::time::Duration::from_millis((GRID_MS - past) as u64));
             }
         });
     }
