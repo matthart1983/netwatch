@@ -12,9 +12,9 @@
 # below 1.0.0 and allows, where it allows no hyphen). scripts/release.sh writes
 # both. `spec_version_matches_the_crate` in tests/packaging.rs fails the build
 # if they drift.
-%global upstream 1.1.0-rc.1
+%global upstream 1.1.0-rc.2
 Name:           netwatch
-Version:        1.1.0~rc.1
+Version:        1.1.0~rc.2
 Release:        1%{?dist}
 Summary:        Real-time network diagnostics in your terminal
 
@@ -100,6 +100,9 @@ MSG
 %{_unitdir}/%{name}.service
 
 %changelog
+* Thu Dec 24 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.2-1
+- the second 1.1 release candidate: graphs and process names stay on screen while paused
+
 * Thu Dec 24 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.1-1
 - a release candidate: every tab redesigned, colour that means health, and tick or smooth graphs
 

@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.1.0-rc.2] - 2026-12-24
 
 ### Fixed
 - Dense hid the main network graph while paused. It stays on screen, held where it was.
