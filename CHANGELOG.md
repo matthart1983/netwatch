@@ -2,6 +2,12 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Dense hid the main network graph while paused. It stays on screen, held where it was.
+- Connections lost their process names five seconds into a pause, in every view.
+
 ## [1.1.0-rc.1] - 2026-12-24
 
 ### Changed

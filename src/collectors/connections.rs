@@ -273,6 +273,8 @@ pub struct ConnectionCollector {
     /// What [`Self::connections`] last returned, reused until the next
     /// publish or until another of its rows goes stale.
     served: Mutex<Option<Served>>,
+    /// Set by a pause, and until the first publish after it.
+    held: Mutex<Option<Held>>,
     busy: Arc<AtomicBool>,
     stream_tracker: Arc<Mutex<StreamTracker>>,
     rate_state: Arc<Mutex<RateState>>,
@@ -301,6 +303,7 @@ impl ConnectionCollector {
         Self {
             snapshot: Arc::new(RwLock::new(Published::default())),
             served: Mutex::new(None),
+            held: Mutex::new(None),
             busy: Arc::new(AtomicBool::new(false)),
             stream_tracker,
             rate_state: Arc::new(Mutex::new(RateState::new())),
@@ -345,7 +348,7 @@ impl ConnectionCollector {
             let published = safe_read(&self.snapshot, "connections::snapshot");
             (Arc::clone(&published.rows), published.generation)
         };
-        let now = Instant::now();
+        let now = self.reading_time(published, Instant::now());
         if let Some(hit) = served
             .as_ref()
             .filter(|s| s.published == published && s.until.is_none_or(|until| now <= until))
@@ -367,6 +370,40 @@ impl ConnectionCollector {
         let rows = Arc::clone(&next.rows);
         *served = Some(next);
         (generation, rows)
+    }
+
+    /// Hold the table's age where it is, or let it go on. Nothing polls while
+    /// paused, so every row would go stale and lose its owner on screen.
+    pub fn set_paused(&self, paused: bool) {
+        self.set_paused_at(paused, Instant::now());
+    }
+
+    fn set_paused_at(&self, paused: bool, now: Instant) {
+        let published = safe_read(&self.snapshot, "connections::snapshot").generation;
+        // Paused again before a poll: the age goes on from where it was.
+        let at = self.reading_time(published, now);
+        *safe_lock(&self.held, "connections::held") = Some(Held {
+            at,
+            resumed: (!paused).then_some((now, published)),
+        });
+    }
+
+    /// The time by which a table's rows are judged stale: `now`, less a pause
+    /// that the table `published` was on show through.
+    fn reading_time(&self, published: u64, now: Instant) -> Instant {
+        let mut held = safe_lock(&self.held, "connections::held");
+        match *held {
+            None => now,
+            Some(Held { at, resumed: None }) => at,
+            Some(Held {
+                at,
+                resumed: Some((resumed, table)),
+            }) if table == published => at + now.saturating_duration_since(resumed),
+            Some(_) => {
+                *held = None;
+                now
+            }
+        }
     }
 
     /// Attach a PKTAP attribution cache. When set, `update()` will overlay
@@ -630,6 +667,15 @@ impl ConnectionCollector {
 struct Published {
     rows: Arc<Vec<Connection>>,
     generation: u64,
+}
+
+/// A pause, for [`ConnectionCollector::set_paused`].
+#[derive(Clone, Copy)]
+struct Held {
+    /// The time the table's age is held at.
+    at: Instant,
+    /// When the pause ended, and the [`Published::generation`] then on show.
+    resumed: Option<(Instant, u64)>,
 }
 
 /// What [`ConnectionCollector::connections`] returned for one publish.
@@ -3198,6 +3244,46 @@ udp   UNCONN    0      0                       [::1]:323             [::]:*
             &third,
             &safe_read(&collector.snapshot, "connections::snapshot").rows
         ));
+    }
+
+    /// Five seconds into a pause every connection lost its process.
+    #[test]
+    fn owners_stay_through_a_pause() {
+        use super::super::attribution::MAX_MATCH_AGE;
+        use std::time::Duration;
+        let collector = ConnectionCollector::new(Arc::new(Mutex::new(StreamTracker::new())));
+        let mut conn = make_conn("TCP", "127.0.0.1:1", "127.0.0.1:9", "ESTABLISHED", 7);
+        // The pause was a minute ago, one second after the poll.
+        let now = Instant::now();
+        let paused = now - Duration::from_secs(60);
+        conn.evidence.observed_at = Some(paused - Duration::from_secs(1));
+        collector.publish_for_test(vec![conn.clone()]);
+        let owner = || collector.connections()[0].pid;
+
+        collector.set_paused_at(true, paused);
+        assert_eq!(owner(), Some(7), "while paused");
+        // Until the next poll the row is as old as it was, and still ages.
+        collector.set_paused_at(false, now);
+        assert_eq!(owner(), Some(7), "just resumed");
+        let generation = 1;
+        let later = now + Duration::from_secs(3);
+        assert_eq!(
+            collector.reading_time(generation, later),
+            paused + Duration::from_secs(3)
+        );
+        collector.set_paused_at(true, later);
+        assert_eq!(
+            collector.reading_time(generation, now + Duration::from_secs(90)),
+            paused + Duration::from_secs(3),
+            "paused twice before a poll"
+        );
+        collector.set_paused_at(false, now - MAX_MATCH_AGE);
+        assert_eq!(owner(), None, "resumed, and no poll since");
+
+        // The next poll's rows are judged by the clock alone.
+        conn.evidence.observed_at = Some(now - MAX_MATCH_AGE - Duration::from_secs(1));
+        collector.publish_for_test(vec![conn]);
+        assert_eq!(owner(), None, "a stale row after a pause");
     }
 
     #[test]
