@@ -514,9 +514,10 @@ impl Trace {
         self.ceilings_at(self.latest(self.now), false)
     }
 
-    /// The cell under way at `now`, which a reading just taken starts at.
+    /// The first cell to start at `now` or after, where a reading just taken
+    /// begins.
     fn latest(&self, now: Instant) -> i64 {
-        millis(now).div_euclid(self.cell) + 1
+        (millis(now) - 1).div_euclid(self.cell) + 1
     }
 
     /// The column of a `width`-wide plot that shows `at`, or `None` when that
@@ -792,19 +793,23 @@ mod tests {
     }
 
     /// With several slots to a reading, the newest has as many as the others.
+    /// It had one more when it came exactly on a line of the grid.
     #[test]
     fn a_step_draws_the_newest_reading_in_full() {
-        let t0 = Instant::now();
-        for ms in [100, 250, 1000, 5000] {
-            let every = Duration::from_millis(ms);
-            let signal = Signal::regular((1..=40).collect::<Vec<_>>(), t0, every);
-            let span = Stretch::new(t0 - every * 100, every * 30);
-            // A slot is a cell of the time grid here, or more.
-            let each = if ms == 100 { 1 } else { 2 };
-            let v = Trace::single(t0, span, 30 * each, signal, peak).values(0);
-            let newest = v.iter().filter(|v| **v == 40).count();
-            assert_eq!(newest, each, "{ms} ms: {v:?}");
-            assert_eq!(v.iter().filter(|v| **v == 39).count(), each, "{ms} ms");
+        let now = Instant::now();
+        for past in 0..100 {
+            let t0 = now + Duration::from_millis(past);
+            for ms in [100, 250, 1000, 5000] {
+                let every = Duration::from_millis(ms);
+                let signal = Signal::regular((1..=40).collect::<Vec<_>>(), t0, every);
+                let span = Stretch::new(t0 - every * 100, every * 30);
+                // A slot is a cell of the time grid here, or more.
+                let each = if ms == 100 { 1 } else { 2 };
+                let v = Trace::single(t0, span, 30 * each, signal, peak).values(0);
+                let slots = |n| v.iter().filter(|v| **v == n).count();
+                assert_eq!(slots(40), each, "{ms} ms, {past} ms on: {v:?}");
+                assert_eq!(slots(39), each, "{ms} ms, {past} ms on: {v:?}");
+            }
         }
     }
 

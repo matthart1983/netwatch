@@ -1082,6 +1082,7 @@ impl App {
     pub(crate) fn toggle_pause(&mut self) {
         self.ui.paused = !self.ui.paused;
         self.packet_collector.set_paused(self.ui.paused);
+        self.connection_collector.set_paused(self.ui.paused);
     }
 
     fn advance_graph_clock(&mut self) {

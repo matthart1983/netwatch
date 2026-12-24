@@ -1304,7 +1304,6 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         app.capture_interface.clone()
     };
     let right = format!("netwatch {}", env!("CARGO_PKG_VERSION"));
-    let paused = app.ui.paused;
 
     let inner_opts = paint::PanelOpts {
         key: Some("1"),
@@ -1388,16 +1387,14 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
         put_right(f, GUTTER_TICK_X - 1, y, label, faint);
         put(f, GUTTER_TICK_X, y, "┤", faint);
     }
-    if !paused {
-        crate::graph::show_area(
-            f.buffer_mut(),
-            Rect::new(CHART_X, l.row_down_chart, l.chart_w, l.down_chart_h),
-            &trace,
-            0,
-            &ramps.down,
-            false,
-        );
-    }
+    crate::graph::show_area(
+        f.buffer_mut(),
+        Rect::new(CHART_X, l.row_down_chart, l.chart_w, l.down_chart_h),
+        &trace,
+        0,
+        &ramps.down,
+        false,
+    );
 
     // ── the shared axis ──
     let rule: String = "─".repeat(l.chart_w as usize);
@@ -1405,19 +1402,23 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
     let window = window_short(trace.window());
     put_right(f, GUTTER_TICK_X - 1, l.row_axis, &window, dim);
     put(f, GUTTER_TICK_X, l.row_axis, "┤", faint);
-    put_right(f, l.content_x_end, l.row_axis, "┤ now ├", dim);
+    // The graph stands still while paused, so its right edge is not now.
+    let (end, style) = if app.ui.paused {
+        ("┤ paused ├", Style::default().fg(t.status_warn))
+    } else {
+        ("┤ now ├", dim)
+    };
+    put_right(f, l.content_x_end, l.row_axis, end, style);
 
     // ── upload half, mirrored ──
-    if !paused {
-        crate::graph::show_area(
-            f.buffer_mut(),
-            Rect::new(CHART_X, l.row_up_chart, l.chart_w, l.up_chart_h),
-            &trace,
-            1,
-            &ramps.up,
-            true,
-        );
-    }
+    crate::graph::show_area(
+        f.buffer_mut(),
+        Rect::new(CHART_X, l.row_up_chart, l.chart_w, l.up_chart_h),
+        &trace,
+        1,
+        &ramps.up,
+        true,
+    );
     for (i, label) in ["0", &short_bytes(tx_max / 2), &short_bytes(tx_max)]
         .iter()
         .enumerate()
@@ -1474,15 +1475,6 @@ fn render_net(f: &mut Frame, app: &App, t: &Theme, ramps: &Ramps, l: &Layout) {
             } else {
                 dim
             },
-        );
-    }
-    if paused {
-        put_right(
-            f,
-            l.content_x_end - 2,
-            l.row_axis,
-            "  paused  ",
-            Style::default().fg(t.status_warn),
         );
     }
 }
@@ -3202,6 +3194,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Pausing emptied both halves of the net graph, in the view someone
+    /// pauses to read.
+    #[test]
+    fn the_net_graph_stays_while_paused() {
+        let mut app =
+            crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.capture_interface = "eth0".into();
+        app.traffic
+            .publish_for_test(vec![crate::collectors::traffic::InterfaceTraffic {
+                name: "eth0".into(),
+                rx_rate: 500.0,
+                tx_rate: 500.0,
+                rx_bytes_total: 0,
+                tx_bytes_total: 0,
+                rx_packets: 0,
+                tx_packets: 0,
+                rx_errors: 0,
+                tx_errors: 0,
+                rx_drops: 0,
+                tx_drops: 0,
+                signal_dbm: None,
+                tx_retries: None,
+                rx_history: vec![500; 600].into(),
+                tx_history: vec![500; 600].into(),
+                sample_times: Default::default(),
+            }]);
+        app.ui.paused = true;
+        let theme = crate::theme::nord();
+        let ramps = Ramps::from_theme(&theme);
+        let l = Layout::new(Rect::new(0, 0, 160, 44));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 44)).unwrap();
+        terminal
+            .draw(|f| render_net(f, &app, &theme, &ramps, &l))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in [l.row_down_chart + l.down_chart_h - 1, l.row_up_chart] {
+            for x in CHART_X..CHART_X + l.chart_w {
+                assert_eq!(buffer[(x, y)].symbol(), "⣿", "column {x} of row {y}");
+            }
+        }
+        let axis: String = (0..160).map(|x| buffer[(x, l.row_axis)].symbol()).collect();
+        assert!(axis.contains("┤ paused ├"), "{axis}");
     }
 
     /// An exact-max scale rescales the whole plot every time the peak moves.
