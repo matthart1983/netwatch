@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.1.0-rc.1] - 2026-12-24
 
 ### Changed
 - **Green, amber and red now mean health and nothing else, in all eight themes.** Received
