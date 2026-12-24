@@ -253,6 +253,7 @@ impl Redactor {
                     if matches!(
                         k.as_str(),
                         "detail"
+                            | "command"
                             | "note"
                             | "message"
                             | "text"

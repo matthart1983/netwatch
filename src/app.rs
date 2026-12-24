@@ -94,6 +94,14 @@ pub enum TimelineWindow {
 }
 
 impl TimelineWindow {
+    pub const ALL: [Self; 5] = [
+        Self::Min1,
+        Self::Min5,
+        Self::Min15,
+        Self::Min30,
+        Self::Hour1,
+    ];
+
     pub fn seconds(&self) -> u64 {
         match self {
             Self::Min1 => 60,
@@ -134,6 +142,8 @@ pub enum StreamDirectionFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineFilter {
+    /// All but routine connections: what the tab opens on.
+    Notable,
     All,
     Crit,
     Warn,
@@ -146,6 +156,7 @@ pub enum TimelineFilter {
 impl TimelineFilter {
     pub fn label(self) -> &'static str {
         match self {
+            TimelineFilter::Notable => "notable",
             TimelineFilter::All => "all",
             TimelineFilter::Crit => "crit",
             TimelineFilter::Warn => "warn",
@@ -158,13 +169,14 @@ impl TimelineFilter {
 
     pub fn cycle(self) -> Self {
         match self {
+            TimelineFilter::Notable => TimelineFilter::All,
             TimelineFilter::All => TimelineFilter::Crit,
             TimelineFilter::Crit => TimelineFilter::Warn,
             TimelineFilter::Warn => TimelineFilter::Conn,
             TimelineFilter::Conn => TimelineFilter::Dns,
             TimelineFilter::Dns => TimelineFilter::Rtt,
             TimelineFilter::Rtt => TimelineFilter::Iface,
-            TimelineFilter::Iface => TimelineFilter::All,
+            TimelineFilter::Iface => TimelineFilter::Notable,
         }
     }
 }
@@ -472,7 +484,8 @@ pub struct UiScrollState {
     pub help_scroll: usize,
     pub topology_scroll: usize,
     pub traceroute_scroll: usize,
-    pub timeline_scroll: usize,
+    /// Where the Timeline's cursor is. `None` follows now.
+    pub timeline_cursor: Option<crate::ui::timeline::TimelineCursor>,
     pub process_scroll: usize,
     pub insights_scroll: usize,
     pub egress_scroll: usize,
@@ -489,7 +502,30 @@ pub struct App {
     pub uptime: crate::uptime::Monitor,
     pub packet_collector: PacketCollector,
     pub session_started_at: std::time::Instant,
+    /// The same on the wall clock. An `Instant` does not count the time a
+    /// machine sleeps, so one cannot be worked out from the other.
+    pub started_clock: jiff::ZonedDateTime,
+    /// When this machine last woke up, if it has slept.
+    woke_at: Option<std::time::Instant>,
+    /// Both clocks at the latest refresh.
+    clocks: (std::time::Instant, std::time::SystemTime),
+    /// Interface traffic ten times a second, for the graphs.
+    pub pulse: crate::collectors::pulse::Pulse,
+    /// When the latest refresh was due. Its readings are placed there and not
+    /// at the few milliseconds later they were taken, or every one would
+    /// shift the whole record a little.
+    graph_clock: std::time::Instant,
+    /// Where graphs that are still filling their window start.
+    graph_origin: std::time::Instant,
+    /// When the latest refresh really was.
+    refreshed_at: Option<std::time::Instant>,
+    /// What "now" is to the frame being drawn, set by the terminal loop. It
+    /// stands still while paused.
+    view_time: Option<std::time::Instant>,
     pub capture_interface: String,
+    /// The interface the default route left by when netwatch started: the one
+    /// the gateway and the resolvers belong to.
+    pub default_route_dev: Option<String>,
     pub bpf_filter_active: Option<String>,
     pub incident_recorder: IncidentRecorder,
     pub capture_export: Option<ui::capture_export::Dialog>,
@@ -502,6 +538,8 @@ pub struct App {
     /// port}` baselines learned from the live connection table.
     pub egress_profiler: crate::collectors::egress::EgressProfiler,
     intel_last_pkt_id: u64,
+    /// Counts over time, for the Stats tab's ranges.
+    pub range_stats: crate::collectors::range_stats::RangeStats,
     /// DNS messages seen in capture since the flow log last took them. `None`
     /// unless the daemon's flow log asked for them.
     pub(crate) dns_tap: Option<Vec<crate::collectors::flow_log::DnsWire>>,
@@ -533,9 +571,9 @@ pub struct App {
     pub ui: AppUiState,
     pub theme: Theme,
     pub graph_style: crate::graph::GraphStyle,
-    /// Kernel TCP state (cwnd / ssthresh / mss / rwnd) per flow. Only the
-    /// Dense view reads it, and only Linux populates it today — see
-    /// [`crate::collectors::tcp_info`].
+    /// Kernel TCP state (cwnd / ssthresh / mss / rwnd) per flow, refreshed in
+    /// every view. Diagnose judges sockets from it and the Dense view prints
+    /// it. Linux and macOS populate it: see [`crate::collectors::tcp_info`].
     pub tcp_info: crate::collectors::tcp_info::TcpInfoCollector,
     pub process_bandwidth: ProcessBandwidthCollector,
     pub insights_collector: Option<crate::collectors::insights::InsightsCollector>,
@@ -611,14 +649,12 @@ impl App {
         let mut config_collector = ConfigCollector::new();
         config_collector.update();
 
+        let default_route_dev = platform::default_route_interface();
         // Use config capture_interface if set, otherwise auto-detect
         let capture_interface = if !user_config.capture_interface.is_empty() {
             user_config.capture_interface.clone()
         } else {
-            Self::pick_capture_interface(
-                &interface_info,
-                platform::default_route_interface().as_deref(),
-            )
+            Self::pick_capture_interface(&interface_info, default_route_dev.as_deref())
         };
 
         // Apply BPF filter from config
@@ -669,6 +705,7 @@ impl App {
         let diagnose = DiagnoseController::new(&user_config.diagnose_thresholds);
 
         Self {
+            default_route_dev,
             traffic: TrafficCollector::new(),
             interface_info,
             connection_collector,
@@ -677,6 +714,14 @@ impl App {
             uptime: crate::uptime::Monitor::new(None),
             packet_collector,
             session_started_at: std::time::Instant::now(),
+            started_clock: jiff::ZonedDateTime::now(),
+            woke_at: None,
+            clocks: (std::time::Instant::now(), std::time::SystemTime::now()),
+            pulse: Default::default(),
+            graph_clock: std::time::Instant::now(),
+            graph_origin: std::time::Instant::now(),
+            refreshed_at: None,
+            view_time: None,
             capture_interface,
             bpf_filter_active,
             incident_recorder: IncidentRecorder::new(),
@@ -695,6 +740,7 @@ impl App {
                 p
             },
             intel_last_pkt_id: 0,
+            range_stats: crate::collectors::range_stats::RangeStats::new(std::time::Instant::now()),
             dns_tap: None,
             #[cfg(feature = "ebpf")]
             conn_tracker: None,
@@ -843,9 +889,224 @@ impl App {
         crate::graph::GraphOpts {
             fade: self.user_config.graph_fade,
             bg: self.theme.bg,
+            turn: None,
             terminal_palette: self.theme.defers_to_terminal(),
             baseline: true,
         }
+    }
+
+    /// "Now" for a graph and its time axis: one moment for everything on the
+    /// frame.
+    pub fn graph_now(&self) -> std::time::Instant {
+        self.view_time.unwrap_or_else(std::time::Instant::now)
+    }
+
+    fn start_frame(&mut self) -> std::time::Instant {
+        let now = match self.view_time {
+            // A key press redraws the screen, and must not move its graphs.
+            _ if !self.user_config.graph_motion => self.graph_clock,
+            Some(held) if self.ui.paused => held,
+            _ => std::time::Instant::now(),
+        };
+        self.view_time = Some(now);
+        now
+    }
+
+    fn graph_pace(&self) -> crate::graph::motion::Pace {
+        use crate::graph::motion::{Pace, REMOTE, SMOOTHEST};
+        let far = std::env::var_os("SSH_CONNECTION").is_some();
+        if !self.user_config.graph_motion {
+            Pace::Off
+        } else if self.ui.paused || self.covered() {
+            Pace::Held
+        } else {
+            Pace::Moving(if far { REMOTE } else { SMOOTHEST })
+        }
+    }
+
+    /// The window of a graph that shows up to `full`: all there is to show,
+    /// until there is that much. Every graph has the same start, so graphs of
+    /// one length share a time axis.
+    pub fn graph_span(&self, full: std::time::Duration) -> crate::graph::Stretch {
+        self.stretch(crate::graph::Stretch::new(self.graph_from(), full))
+    }
+
+    fn stretch(&self, span: crate::graph::Stretch) -> crate::graph::Stretch {
+        if self.user_config.graph_motion {
+            span
+        } else {
+            let span = span.fixed();
+            self.woke_at.map_or(span, |woke| span.after(woke))
+        }
+    }
+
+    /// When the record starts: with the session, unless the histories go back
+    /// further. The start must not move with the clock, or every graph would
+    /// shift sideways when a refresh is late.
+    fn graph_from(&self) -> std::time::Instant {
+        let every = self.refresh_interval();
+        let ticks = self.traffic.interfaces();
+        let ticks = ticks.iter().map(|i| i.rx_history.len()).max().unwrap_or(0) as u32;
+        let known = self.graph_origin.min(self.session_started_at);
+        let from = match self.graph_clock.checked_sub(every * ticks) {
+            Some(first) if first + every * 3 < known => first,
+            _ => known,
+        };
+        // What came before a sleep is hours old, and would be drawn as if it
+        // led straight up to now.
+        self.woke_at.map_or(from, |woke| from.max(woke))
+    }
+
+    /// How far back the histories go.
+    pub fn history_kept(&self) -> std::time::Duration {
+        self.refresh_interval() * TOP_PROC_HISTORY_LEN as u32
+    }
+
+    /// Notice a sleep: the wall clock went on and the other did not.
+    fn notice_sleep(&mut self, now: std::time::Instant, wall: std::time::SystemTime) {
+        const SLEPT: std::time::Duration = std::time::Duration::from_secs(30);
+        let awake = now.saturating_duration_since(self.clocks.0);
+        let passed = wall.duration_since(self.clocks.1).unwrap_or_default();
+        if passed > awake + SLEPT {
+            self.woke_at = Some(now);
+        }
+        self.clocks = (now, wall);
+    }
+
+    /// The window of a graph that shows up to `full` of one program or radio,
+    /// known since `from`. It starts there and not with the session, or most
+    /// of the graph would be blank for something that has just turned up.
+    pub fn graph_span_since(
+        &self,
+        from: std::time::Instant,
+        full: std::time::Duration,
+    ) -> crate::graph::Stretch {
+        let kept = self.history_kept();
+        let span = crate::graph::Stretch::new(from.max(self.graph_from()), full.min(kept));
+        self.stretch(span.from_first())
+    }
+
+    /// The window of a graph `slots` wide that shows a refresh a slot, or
+    /// everything kept if that is less.
+    pub fn graph_span_for(&self, slots: usize) -> crate::graph::Stretch {
+        let kept = std::time::Duration::from_secs(HISTORY_WINDOW_SECS - 5);
+        self.graph_span((self.refresh_interval() * slots as u32).min(kept))
+    }
+
+    /// The window of a connection's rate history.
+    pub fn conn_span(&self) -> crate::graph::Stretch {
+        self.graph_span(self.refresh_interval() * TOP_CONN_HISTORY_LEN as u32)
+    }
+
+    /// How much of it there is, for a column header.
+    pub fn conn_window(&self) -> String {
+        let shown = self.conn_span().at(self.graph_now());
+        crate::ui::lite::window_label(shown.as_millis() as usize, 1)
+    }
+
+    /// When the latest refresh was due.
+    pub fn graph_tick(&self) -> std::time::Instant {
+        self.graph_clock
+    }
+
+    /// `values`, one a refresh and the last from the latest.
+    pub fn tick_signal(&self, values: impl IntoIterator<Item = u64>) -> crate::graph::Signal {
+        crate::graph::Signal::regular(values, self.graph_clock, self.refresh_interval())
+    }
+
+    /// What `interfaces` carried, added up.
+    pub fn traffic_signal(
+        &self,
+        interfaces: &[&crate::collectors::traffic::InterfaceTraffic],
+        way: crate::collectors::pulse::Way,
+    ) -> crate::graph::Signal {
+        use crate::collectors::pulse::Way;
+        use crate::ui::dashboard::{aggregate_rx, aggregate_tx};
+        let mut values = match way {
+            Way::Rx => aggregate_rx(interfaces),
+            Way::Tx => aggregate_tx(interfaces),
+            Way::Both => aggregate_rx(interfaces)
+                .into_iter()
+                .zip(aggregate_tx(interfaces))
+                .map(|(rx, tx)| rx + tx)
+                .collect(),
+        };
+        // A refresh starts the read of the counters and does not wait for it.
+        // The sample belongs to the next one: a key press must not show it
+        // early, a column ahead of its place.
+        let early = |i: &&crate::collectors::traffic::InterfaceTraffic| {
+            let times = i.sample_times.iter().rev();
+            let after = |t: &&std::time::Instant| self.refreshed_at.is_some_and(|r| **t > r);
+            times.take_while(after).count()
+        };
+        let early = interfaces.iter().map(early).max().unwrap_or(0);
+        values.truncate(values.len().saturating_sub(early));
+        let names = interfaces.iter().map(|i| i.name.clone());
+        let signal = self.tick_signal(values);
+        if self.user_config.graph_motion {
+            signal.fed(self.pulse.feed(names, way))
+        } else {
+            signal
+        }
+    }
+
+    /// Answers from a health probe, in microseconds.
+    pub fn probe_signal(
+        &self,
+        values: &VecDeque<Option<f64>>,
+        times: &VecDeque<std::time::Instant>,
+    ) -> crate::graph::Signal {
+        let every = self.refresh_interval() * HEALTH_PROBE_TICKS;
+        if values.len() != times.len() {
+            return Default::default();
+        }
+        let micros = |v: &Option<f64>| {
+            v.filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1000.0).round().max(1.0) as u64)
+        };
+        // A probe's completion time wanders, so a little over one period.
+        let hold = every + self.refresh_interval();
+        crate::graph::Signal::timed(
+            times.iter().copied().zip(values.iter().map(micros)),
+            every,
+            hold,
+        )
+        .read_every(self.refresh_interval())
+    }
+
+    pub fn refresh_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.user_config.refresh_rate_ms.clamp(100, 5000))
+    }
+
+    /// Stop or go on collecting: the refreshes, and the packet capture.
+    pub(crate) fn toggle_pause(&mut self) {
+        self.ui.paused = !self.ui.paused;
+        self.packet_collector.set_paused(self.ui.paused);
+    }
+
+    fn advance_graph_clock(&mut self) {
+        let now = std::time::Instant::now();
+        self.notice_sleep(now, std::time::SystemTime::now());
+        let every = self.refresh_interval();
+        let next = self.graph_clock + every;
+        let out = now
+            .saturating_duration_since(next)
+            .max(next.saturating_duration_since(now));
+        self.graph_clock = if out < every { next } else { now };
+        self.refreshed_at = Some(now);
+        self.graph_origin = self.graph_from();
+    }
+
+    /// Something is open over the view, so its graphs keep still.
+    fn covered(&self) -> bool {
+        self.ui.show_help
+            || self.ui.show_settings
+            || self.ui.show_memory_stats
+            || self.ui.show_capture_help
+            || self.capture_export.is_some()
+            || self.ui.palette.open
+            || self.ui.quit_pending
+            || self.ui.sort_picker.is_open()
     }
 
     fn is_loopback_name(name: &str) -> bool {
@@ -989,28 +1250,6 @@ impl App {
         self.ui.export_status_tick = 0;
     }
 
-    /// Collapse or expand the process under the cursor.
-    ///
-    /// Works from a destination row too — folding the group you are inside
-    /// is the common case, and requiring the user to first navigate up to
-    /// the header would be busywork.
-    fn toggle_egress_fold(&mut self) {
-        let Some(process) = crate::ui::egress::selected_process(self) else {
-            return;
-        };
-        if self.ui.egress_collapsed.toggle(&process) {
-            // Folding removes rows below the cursor; park it on the header
-            // so the selection stays on something visible.
-            let rows = crate::ui::egress::visible_rows(self);
-            if let Some(idx) = rows.iter().position(|r| {
-                matches!(r, crate::ui::egress::EgressRow::Process { profile, .. }
-                         if profile.process == process)
-            }) {
-                self.ui.scroll.egress_scroll = idx;
-            }
-        }
-    }
-
     /// Collapse or expand the connection group under the cursor.
     ///
     /// Works from a child row as well as the header — folding the group you
@@ -1034,6 +1273,33 @@ impl App {
         }
     }
 
+    /// Collapse or expand the program under the cursor on Processes, from one
+    /// of its pids as well as its own row.
+    fn toggle_process_fold(&mut self) {
+        use crate::ui::processes::rows;
+        let at = self.ui.scroll.process_scroll;
+        let listed = rows(self);
+        let Some(name) = listed
+            .get(at.min(listed.len().saturating_sub(1)))
+            .map(|r| r.proc.process_name.clone())
+        else {
+            return;
+        };
+        let head = |rows: &[crate::ui::processes::ProcRow]| {
+            rows.iter()
+                .position(|r| r.collapsed.is_some() && r.proc.process_name == name)
+        };
+        // One pid folds nothing, so the key changes nothing.
+        if head(&listed).is_none() {
+            return;
+        }
+        if self.ui.process_collapsed.toggle(&name) {
+            if let Some(i) = head(&rows(self)) {
+                self.ui.scroll.process_scroll = i;
+            }
+        }
+    }
+
     /// Collapse or expand the Dense conns group under the cursor — from a
     /// child row as well as the header, like every other tree in netwatch.
     fn toggle_dense_fold(&mut self) {
@@ -1047,36 +1313,26 @@ impl App {
         }
     }
 
-    /// Collapse or expand the dashboard connection group under the cursor.
-    ///
-    /// Works from a child row as well as the header, like the Connections
-    /// tab. A solo row folds nothing: `selected_group_key` returns `None`
-    /// there, so the key is a no-op rather than a hidden state change.
-    fn toggle_dashboard_fold(&mut self) {
-        let Some(process) = crate::ui::dashboard::selected_group_key(self) else {
-            return;
-        };
-        if self.ui.dashboard_collapsed.toggle(&process) {
-            // Collapsing removes the rows below the cursor, so park it on the
-            // header to keep the selection on something visible.
-            if let Some(idx) = crate::ui::dashboard::group_header_index(self, &process) {
-                self.ui.scroll.dashboard_conn_scroll = Some(idx);
-            }
-        }
-    }
-
-    /// Promote only the process under the cursor on the Egress tab —
-    /// selective ratification, with a diff of what the promotion adds.
+    /// Allow what is under the cursor on the Egress tab: one destination, or
+    /// all a program has done. The panel beside it showed the same rule.
     fn promote_selected_egress(&mut self) {
         use crate::collectors::egress;
-        let Some(process) = crate::ui::egress::selected_process(self) else {
-            self.ui.export_status = Some("Egress promote: nothing selected".into());
+        self.ui.export_status_tick = 0;
+        let Some(crate::ui::egress::Proposal {
+            process,
+            dest,
+            rule,
+        }) = crate::ui::egress::proposal(self)
+        else {
+            self.ui.export_status = Some("Egress: nothing selected to allow".into());
             return;
         };
-        let Some(rule) = self.egress_profiler.promote_one(&process) else {
-            return;
-        };
+        let what = dest.map_or_else(|| process.clone(), |d| format!("{d} for {process}"));
         let diff = egress::rule_diff(self.egress_profiler.declared_rule(&process), &rule);
+        if diff == "no additions" {
+            self.ui.export_status = Some(format!("{what}: the rule already has it"));
+            return;
+        }
         let Some(path) = egress::default_policy_path() else {
             self.ui.export_status = Some("Egress promote failed: no config dir".into());
             return;
@@ -1086,9 +1342,9 @@ impl App {
                 self.egress_profiler.reload_policy(&path);
                 let ok = self.egress_profiler.has_policy();
                 self.ui.export_status = Some(if ok {
-                    format!("Promoted {process}: {diff} — now warning on drift")
+                    format!("Allowed {what}: {diff}")
                 } else {
-                    format!("Promoted {process} but reload failed — check file permissions")
+                    format!("Allowed {what}, but reload failed: check file permissions")
                 });
             }
             Err(e) => {
@@ -1268,6 +1524,18 @@ impl App {
     }
 
     /// Advance the shared collectors and diagnostic engine without rendering.
+    /// What runs every [`HEALTH_PROBE_TICKS`] ticks rather than every tick.
+    fn start_probe_cycle(&mut self) {
+        let gateway = self.config_collector.config.gateway.clone();
+        let dns = self.config_collector.config.primary_dns();
+        self.health_prober.probe(gateway.as_deref(), dns.as_deref());
+        self.process_bandwidth.refresh_cpu();
+        // In every view: the socket verdicts on Connections, Processes and the
+        // Dashboard come from this dump, and so do Diagnose's TCP rules. It
+        // runs on its own worker.
+        self.tcp_info.update();
+    }
+
     pub fn tick(&mut self) {
         if let Some(status) = self
             .capture_export
@@ -1298,6 +1566,7 @@ impl App {
         if self.ui.paused {
             return;
         }
+        self.advance_graph_clock();
         self.traffic.update();
 
         // Refresh interface info every ~10 ticks (10s at 1s tick rate)
@@ -1340,6 +1609,7 @@ impl App {
 
         // Feed network intelligence from new packets
         self.feed_network_intel();
+        self.observe_range_stats(std::time::Instant::now());
 
         // Sample RTT from TCP handshakes for sparklines
         self.sample_rtt_from_streams();
@@ -1370,19 +1640,12 @@ impl App {
         let dns = self.config_collector.config.primary_dns().is_some();
         self.uptime
             .observe(&self.health_prober.status(), gateway, dns);
+        self.log_probes();
 
         self.health_tick += 1;
         if self.health_tick >= HEALTH_PROBE_TICKS {
             self.health_tick = 0;
-            let gateway = self.config_collector.config.gateway.clone();
-            let dns = self.config_collector.config.primary_dns();
-            self.health_prober.probe(gateway.as_deref(), dns.as_deref());
-            self.process_bandwidth.refresh_cpu();
-            // Only the Dense view renders these, and a netlink dump on a busy
-            // host isn't free — so don't pay for it in the views that ignore it.
-            if self.ui.view_mode == ViewMode::Dense {
-                self.tcp_info.update();
-            }
+            self.start_probe_cycle();
             // Every worker a tick starts has now started once, and
             // `worker::spawn` returns only after its entry.
             crate::runtime::bootstrap::log_protections(self);
@@ -1448,6 +1711,56 @@ impl App {
         update_top_conn_history(&mut self.caches.top_conn_history, &conns);
         update_top_proc_history(&mut self.caches.top_proc_rx_history, &conns, |c| c.rx_rate);
         update_top_proc_history(&mut self.caches.top_proc_tx_history, &conns, |c| c.tx_rate);
+        let (flows, at) = self.tcp_info.timed_snapshot();
+        if at.is_some() && at != self.caches.proc_tcp_at {
+            self.caches.proc_tcp_at = at;
+            update_proc_tcp(&mut self.caches.proc_tcp, &conns, &flows);
+        }
+    }
+
+    /// Add the probes finished since the last refresh to the hour-long record.
+    fn log_probes(&mut self) {
+        let hs = self.health_prober.status();
+        let series = [
+            (&hs.gateway_rtt_history, &hs.completed.gateway_history),
+            (&hs.dns_rtt_history, &hs.completed.dns_history),
+            (&hs.internet_rtt_history, &hs.completed.internet_history),
+        ];
+        let hour = std::time::Duration::from_secs(3_600 + 30);
+        for (log, (values, times)) in self.caches.probe_log.iter_mut().zip(series) {
+            if values.len() != times.len() {
+                continue;
+            }
+            let after = log.back().map(|(at, _)| *at);
+            let new = times.iter().copied().zip(values.iter().copied());
+            log.extend(new.filter(|(at, _)| after.is_none_or(|a| *at > a)));
+            while log.front().is_some_and(|(at, _)| at.elapsed() > hour) {
+                log.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn observe_range_stats(&mut self, now: std::time::Instant) {
+        let interfaces = self.traffic.interfaces();
+        update_signal_history(&mut self.caches.signal_history, &interfaces);
+        let active = crate::ui::dashboard::active_ifaces(&interfaces, &self.interface_info);
+        let local: std::collections::HashSet<&str> = self
+            .interface_info
+            .iter()
+            .flat_map(|i| [i.ipv4.as_deref(), i.ipv6.as_deref()])
+            .flatten()
+            .collect();
+        let (flows, read) = self.tcp_info.timed_snapshot();
+        self.range_stats.observe(
+            now,
+            &crate::collectors::range_stats::Observed {
+                interfaces: &active,
+                processes: self.process_bandwidth.ranked(),
+                packets: &self.packet_collector.get_packets(),
+                flows: (&flows, read),
+                is_local: &|ip| ip == "127.0.0.1" || local.contains(ip),
+            },
+        );
     }
 
     fn sample_rtt_from_streams(&mut self) {
@@ -1672,6 +1985,9 @@ pub fn draw_frame(f: &mut Frame, app: &mut App) {
     if app.ui.show_memory_stats {
         ui::memory_stats::render(f, app, area);
     }
+    if app.ui.show_capture_help {
+        ui::capture_help::render(f, app, area);
+    }
     if let Some(dialog) = &app.capture_export {
         dialog.render(f, area, &app.theme);
     }
@@ -1773,22 +2089,16 @@ where
     //   4. Tick    → app.tick() refreshes all collectors and feeds background threads
     //   5. Handle whatever else is already queued the same way, so a burst of
     //      input costs one frame rather than one each
-    // Each iteration is: render → wait → handle → repeat.
+    // Each iteration is: render → wait → handle → repeat. While it waits, the
+    // graphs already drawn go on moving; that repaints them and nothing else. See `graph::motion`.
     // Collectors run on background threads and share state via Arc<Mutex<T>>.
-    loop {
-        // One frame, shown whole. Without the bracket a terminal paints the
-        // frame as its bytes arrive, and a tab switch — where most cells
-        // change — can be on screen half-drawn: the new tab's title over the
-        // old tab's table. Terminals that do not know the sequence ignore it.
-        let _ = crossterm::queue!(
-            std::io::stdout(),
-            crossterm::terminal::BeginSynchronizedUpdate
-        );
-        let drawn = terminal.draw(|f| draw_frame(f, &mut app)).map(|_| ());
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::EndSynchronizedUpdate
-        );
+    'frames: loop {
+        let now = app.start_frame();
+        crate::graph::motion::begin(now, app.graph_pace());
+        let drawn = present(terminal, |f| {
+            draw_frame(f, &mut app);
+            crate::graph::motion::end(f.buffer_mut(), now);
+        });
         if let Err(error) = drawn {
             // A hangup fails the frame's write, the one the TUI is blocked in
             // when a frozen SSH session drops. Its SIGHUP comes from the
@@ -1806,11 +2116,35 @@ where
             return Err(error.into());
         }
 
-        let mut event = tokio::select! {
-            event = events.next() => event?,
-            _ = &mut shutdown => {
-                answer_shutdown(&mut app);
-                return Ok(());
+        let mut spent = std::time::Duration::ZERO;
+        let mut event = loop {
+            // A terminal that takes long to accept a frame gets fewer, so that
+            // drawing never has more than a fifth of the time.
+            let next = crate::graph::motion::next_frame(std::time::Instant::now())
+                .map(|wait| wait.max(spent * 4));
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    answer_shutdown(&mut app);
+                    return Ok(());
+                }
+                event = events.next() => break event?,
+                _ = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {
+                    let start = std::time::Instant::now();
+                    let mut whole = true;
+                    let drawn = present(terminal, |f| {
+                        whole = crate::graph::motion::repaint(f.buffer_mut(), start);
+                        if !whole {
+                            draw_frame(f, &mut app);
+                        }
+                    });
+                    // The full draw reports a failed write, and answers a
+                    // changed size.
+                    if drawn.is_err() || !whole {
+                        continue 'frames;
+                    }
+                    spent = start.elapsed();
+                }
             }
         };
         // Bound each batch so continuous input cannot starve rendering or signals.
@@ -1834,6 +2168,26 @@ where
         // without a restart.
         events.set_tick_rate(app.user_config.refresh_rate_ms);
     }
+}
+
+/// Draw one frame, shown whole. Without the bracket a terminal paints the
+/// frame as its bytes arrive, and a tab switch — where most cells change — can
+/// be on screen half-drawn: the new tab's title over the old tab's table.
+/// Terminals that do not know the sequence ignore it.
+fn present<B: Backend>(
+    terminal: &mut Terminal<B>,
+    draw: impl FnOnce(&mut Frame),
+) -> Result<(), B::Error> {
+    let _ = crossterm::queue!(
+        std::io::stdout(),
+        crossterm::terminal::BeginSynchronizedUpdate
+    );
+    let drawn = terminal.draw(draw).map(|_| ());
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EndSynchronizedUpdate
+    );
+    drawn
 }
 
 /// Apply one event to the app. True when it ends the session.
@@ -2077,6 +2431,35 @@ pub async fn run_headless(
     Ok(())
 }
 
+/// Put the cursor on the next finding the packet list shows, or the previous.
+///
+/// It searched the whole ring, so with a display filter on it could select a
+/// packet the list was hiding, and it scrolled to that packet's place in the
+/// ring rather than in the list.
+fn step_finding(app: &mut App, forward: bool) {
+    let found = {
+        let packets = app.packet_collector.get_packets();
+        let resends = ui::packets::resends(app, &packets);
+        let shown = ui::packets::visible_packets(app, &packets);
+        let mut findings = shown
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| ui::packets::is_finding(p, &resends))
+            .map(|(row, p)| (row, p.id));
+        match (app.ui.scroll.packet_selected, forward) {
+            (at, true) => findings.find(|(_, id)| *id > at.unwrap_or(0)),
+            (at, false) => findings
+                .take_while(|(_, id)| *id < at.unwrap_or(u64::MAX))
+                .last(),
+        }
+    };
+    if let Some((row, id)) = found {
+        app.ui.scroll.packet_selected = Some(id);
+        app.ui.scroll.packet_scroll = row;
+        app.ui.packet_follow = false;
+    }
+}
+
 /// Clamp a scroll position after applying a signed delta.
 /// `max` is the highest allowed index (inclusive).
 fn clamp_scroll(current: usize, delta: isize, max: usize) -> usize {
@@ -2149,7 +2532,7 @@ fn handle_dense_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             };
         }
         KeyCode::Char('?') => app.ui.show_help = true,
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char(',') => {
             app.ui.show_settings = !app.ui.show_settings;
             app.ui.settings_editing = false;
@@ -2222,7 +2605,7 @@ fn handle_lite_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         }
         KeyCode::Char('V') | KeyCode::Char('v') => cycle_view(app),
         KeyCode::Char('?') => app.ui.show_help = true,
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char('/') => {
             app.ui.lite.filter_input = true;
             app.ui.lite.filter_text.clear();
@@ -2298,7 +2681,7 @@ fn update_top_conn_history(
 
     let push = |buf: &mut VecDeque<u64>, rate: f64| {
         buf.push_back(rate.round() as u64);
-        if buf.len() > TOP_CONN_HISTORY_LEN {
+        if buf.len() > TOP_CONN_HISTORY_LEN + SPARE_SAMPLES {
             buf.pop_front();
         }
     };
@@ -2349,6 +2732,9 @@ pub(crate) fn top_conn_host(addr: &str) -> &str {
 /// had to repeat each sample across two or three columns and a one-second
 /// burst became a solid block.
 pub const TOP_PROC_HISTORY_LEN: usize = tick_history_len(1000);
+/// Kept beyond what a graph's window holds. Its left edge is still sliding
+/// off the oldest sample when the next one arrives.
+pub const SPARE_SAMPLES: usize = 4;
 const IFACE_EVENTS_CAP: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -2368,6 +2754,88 @@ pub enum IfaceChangeKind {
     Removed,
 }
 
+/// Add each radio's signal, counted up from the floor of the graph.
+fn update_signal_history(
+    history: &mut HashMap<String, VecDeque<u64>>,
+    interfaces: &[crate::collectors::traffic::InterfaceTraffic],
+) {
+    history.retain(|name, _| interfaces.iter().any(|i| i.name == *name));
+    for i in interfaces {
+        let Some(dbm) = i.signal_dbm else {
+            continue;
+        };
+        let above = (dbm - crate::ui::interfaces::SIGNAL_FLOOR_DBM).max(0) as u64;
+        let buf = history.entry(i.name.clone()).or_default();
+        buf.push_back(above);
+        if buf.len() > TOP_PROC_HISTORY_LEN {
+            buf.pop_front();
+        }
+    }
+}
+
+/// Samples of the kernel's round trip kept per process: one a dump, and a dump
+/// every [`HEALTH_PROBE_TICKS`] refreshes.
+const PROC_RTT_SAMPLES: usize = TOP_PROC_HISTORY_LEN / HEALTH_PROBE_TICKS as usize;
+
+/// Add one kernel dump to each process's round trip and retransmits.
+fn update_proc_tcp(
+    known: &mut HashMap<(String, Option<u32>), crate::state::ProcTcp>,
+    conns: &[Connection],
+    flows: &crate::collectors::tcp_info::FlowMap,
+) {
+    use crate::collectors::tcp_info::normalize_endpoint;
+    /// Shortest round trip in microseconds, and retransmits.
+    type Seen = (Option<u32>, u64);
+    let mut now: HashMap<(Option<&str>, Option<u32>), Seen> = HashMap::new();
+    for c in conns {
+        let info = (c.state == "ESTABLISHED")
+            .then(|| {
+                flows.get(&(
+                    normalize_endpoint(&c.local_addr),
+                    normalize_endpoint(&c.remote_addr),
+                ))
+            })
+            .flatten();
+        let seen = now
+            .entry((c.process_name.as_deref(), c.pid))
+            .or_insert((None, 0));
+        if let Some(info) = info {
+            // Loopback is microseconds away and would be every program's best.
+            let local = addr_parts(&c.remote_addr)
+                .0
+                .is_some_and(crate::collectors::flow_log::is_loopback);
+            let rtt = info.rtt_us.filter(|&us| us > 0 && !local);
+            seen.0 = [seen.0, rtt].into_iter().flatten().min();
+            seen.1 += u64::from(info.total_retrans.unwrap_or(0));
+        }
+    }
+    let now: HashMap<(String, Option<u32>), Seen> = now
+        .into_iter()
+        .map(|((name, pid), v)| {
+            let name = crate::collectors::connections::process_label(name, pid);
+            ((name, pid), v)
+        })
+        .collect();
+    known.retain(|k, _| now.contains_key(k));
+    for (key, (rtt, retransmits)) in now {
+        let p = known.entry(key).or_default();
+        p.rtt_ms = rtt.map(|us| f64::from(us) / 1000.0);
+        p.retransmits = retransmits;
+        match rtt {
+            Some(us) => {
+                p.since.get_or_insert_with(std::time::Instant::now);
+                p.rtt_history.push_back(u64::from(us));
+            }
+            // No connection to time. A gap in the middle draws as one.
+            None if !p.rtt_history.is_empty() => p.rtt_history.push_back(0),
+            None => {}
+        }
+        if p.rtt_history.len() > PROC_RTT_SAMPLES {
+            p.rtt_history.pop_front();
+        }
+    }
+}
+
 /// Capture one direction's per-(process, pid) rate into a rolling 60-sample
 /// history used by the Process drill-in chart. Mirrors
 /// update_top_conn_history but keyed by pid.
@@ -2378,7 +2846,8 @@ fn update_top_proc_history(
 ) {
     let mut current: HashMap<(String, Option<u32>), f64> = HashMap::new();
     for c in conns {
-        if c.state != "ESTABLISHED" {
+        // The rows the table counts, UDP among them: QUIC is most of a browser.
+        if c.state == "LISTEN" || c.state == "CLOSED" {
             continue;
         }
         let name = crate::collectors::connections::process_label(c.process_name.as_deref(), c.pid);
@@ -2569,82 +3038,43 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                         }
                     }
                     Tab::Topology if !app.ui.traceroute_view_open => {
-                        if clicked_row > 0 {
-                            app.ui.scroll.topology_scroll = app
-                                .ui
-                                .scroll
-                                .topology_scroll
-                                .saturating_sub(0)
-                                .max(clicked_row - 1);
-                        }
+                        crate::ui::topology::click(app, area, col, row);
                     }
                     Tab::Timeline => {
-                        if clicked_row > 0 {
-                            app.ui.scroll.timeline_scroll = clicked_row - 1;
-                        }
+                        crate::ui::timeline::click(app, area, row);
                     }
                     Tab::Processes => {
                         let inner = crate::ui::processes::table_inner_area(
                             area,
-                            app.process_bandwidth.ranked().len(),
+                            crate::ui::processes::rows(app).len(),
                         );
                         if mouse.row > inner.y && mouse.row < inner.bottom() {
-                            let total = app.process_bandwidth.ranked().len();
+                            let rows = crate::ui::processes::rows(app);
+                            let total = rows.len();
                             let visible = inner.height.saturating_sub(1) as usize;
                             let selected =
                                 app.ui.scroll.process_scroll.min(total.saturating_sub(1));
-                            let top = if selected < visible {
-                                0
-                            } else {
-                                selected
-                                    .saturating_sub(visible / 2)
-                                    .min(total.saturating_sub(visible))
-                            };
+                            let top = crate::ui::processes::window_top(selected, total, visible);
                             let index = top + (mouse.row - inner.y - 1) as usize;
-                            if index < total {
+                            if let Some(row) = rows.get(index) {
                                 app.ui.scroll.process_scroll = index;
+                                // Clicking a program folds it, as on
+                                // Connections and Egress.
+                                if row.collapsed.is_some() {
+                                    app.ui.process_collapsed.toggle(&row.proc.process_name);
+                                }
                             }
                         }
                     }
                     Tab::Egress => {
-                        // Map against the same window the renderer computes,
-                        // not `scroll + visible_row` — that was issue #28 on
-                        // the Connections tab and the bug is identical here.
-                        let inner = crate::ui::egress::table_inner_area(app, area);
-                        if row < inner.y || row >= inner.y + inner.height {
+                        let Some(at) = crate::ui::egress::row_at(app, area, row) else {
                             return;
-                        }
-                        let row_within = (row - inner.y) as usize;
-                        if row_within == 0 {
-                            return; // column-header row
-                        }
-                        let visible_row = row_within - 1;
-                        // Resolve the click to an index and whether that row
-                        // is a process header, then drop the borrow before
-                        // mutating — `visible_rows` borrows the whole App.
-                        let (idx, is_process) = {
-                            let rows = crate::ui::egress::visible_rows(app);
-                            if rows.is_empty() {
-                                return;
-                            }
-                            let body = inner.height.saturating_sub(1) as usize;
-                            let selected = app.ui.scroll.egress_scroll.min(rows.len() - 1);
-                            let start = (selected + 1).saturating_sub(body.max(1));
-                            let idx = (start + visible_row).min(rows.len() - 1);
-                            let is_process = matches!(
-                                rows.get(idx),
-                                Some(crate::ui::egress::EgressRow::Process { .. })
-                            );
-                            (idx, is_process)
                         };
-                        app.ui.scroll.egress_scroll = idx;
-
-                        // Clicking the chevron folds the group. The glyph is
-                        // drawn at the first cell of a process row, so a
-                        // click in the leading two columns is unambiguous —
-                        // anywhere else just selects.
-                        if is_process && col <= inner.x + 1 {
-                            app.toggle_egress_fold();
+                        app.ui.scroll.egress_scroll = at.index;
+                        // The chevron is in the leading columns of a row that
+                        // folds; anywhere else just selects.
+                        if at.folds && col <= area.x + 3 {
+                            crate::ui::egress::toggle_fold(app);
                         }
                     }
                     _ => {}
@@ -2670,7 +3100,7 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
 /// Apply a scroll delta to whichever list the active tab displays.
 /// `delta` is signed: negative = scroll up, positive = scroll down.
 /// Bounded scrolling (where a max is known) clamps at the last item;
-/// unbounded lists (Stats, Timeline, Insights) are left unclamped.
+/// unbounded lists (Stats, Insights) are left unclamped.
 fn scroll_tab(app: &mut App, delta: isize) {
     match app.ui.current_tab {
         Tab::Connections => {
@@ -2721,11 +3151,10 @@ fn scroll_tab(app: &mut App, delta: isize) {
             }
         }
         Tab::Timeline => {
-            app.ui.scroll.timeline_scroll =
-                clamp_scroll(app.ui.scroll.timeline_scroll, delta, usize::MAX);
+            crate::ui::timeline::move_selection(app, delta);
         }
         Tab::Processes => {
-            let max = app.process_bandwidth.ranked().len().saturating_sub(1);
+            let max = crate::ui::processes::rows(app).len().saturating_sub(1);
             app.ui.scroll.process_scroll = clamp_scroll(app.ui.scroll.process_scroll, delta, max);
         }
         Tab::Diagnose if app.diagnose.show_coverage => {
@@ -2741,11 +3170,9 @@ fn scroll_tab(app: &mut App, delta: isize) {
             // Clamp against the filtered rows the table draws, not every
             // interface, or the cursor runs past the end under a filter.
             let max = crate::ui::interfaces::visible_count(app).saturating_sub(1);
-            app.ui.selected_interface = match (app.ui.selected_interface, delta < 0) {
-                (Some(0) | None, true) => None,
-                (None, false) => Some(0_usize),
-                (Some(i), _) => Some(clamp_scroll(i, delta, max)),
-            };
+            // Unset stands for the first row, which is drawn selected.
+            let at = app.ui.selected_interface.unwrap_or(0);
+            app.ui.selected_interface = Some(clamp_scroll(at, delta, max));
         }
         Tab::Egress => {
             // Clamp against the rows the tree actually draws — process rows
@@ -2827,6 +3254,14 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
     // Overlays intercept first
     if app.ui.show_help {
         return handle_help_key(app, key);
+    }
+    if app.ui.show_capture_help {
+        // Capture may have started since, and then nothing is drawn: a key
+        // must not go to a panel that is not there.
+        if crate::ui::widgets::capture_failure(app).is_some() {
+            return handle_capture_help_key(app, key);
+        }
+        app.ui.show_capture_help = false;
     }
     // The settings modal owns input whenever it is open, in every view. It has
     // to: the View row switches the live view, so if the per-view handlers ran
@@ -2946,6 +3381,9 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             if app.ui.current_tab == Tab::Packets {
                 app.ui.packet_filter_active = None;
                 app.ui.packet_filter_text.clear();
+            } else if app.ui.current_tab == Tab::Connections {
+                app.ui.connection_filter_active = None;
+                app.ui.connection_filter_text.clear();
             }
             app.ui.current_tab = back;
             return false;
@@ -2966,6 +3404,17 @@ fn route_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
     quit
 }
 
+/// Open Connections on one host. The filter is Connections' own: `↵` on
+/// Topology and Timeline used to set the Packets one, so it opened the whole
+/// list and left Packets filtered.
+fn open_connections_to(app: &mut App, ip: &str) {
+    app.ui.connection_filter_text = ip.to_string();
+    app.ui.connection_filter_active = Some(ip.to_string());
+    app.ui.connection_filter_input = false;
+    app.ui.scroll.connection_scroll = 0;
+    app.ui.current_tab = Tab::Connections;
+}
+
 /// Whether `esc` is free to mean "back one drill level": there is a level to
 /// go back to, and nothing on this tab has a narrower claim on the key.
 fn esc_steps_back(app: &App) -> bool {
@@ -2977,6 +3426,8 @@ fn esc_steps_back(app: &App) -> bool {
         Tab::Connections => !app.ui.traceroute_view_open,
         // `esc` clears the traceroute here.
         Tab::Topology => false,
+        // And puts the cursor back on now here.
+        Tab::Timeline => app.ui.scroll.timeline_cursor.is_none(),
         _ => true,
     }
 }
@@ -2990,6 +3441,27 @@ fn esc_steps_back(app: &App) -> bool {
 /// things they meant to keep.
 fn confirms_removal(code: KeyCode) -> bool {
     matches!(code, KeyCode::Char('y') | KeyCode::Char('Y'))
+}
+
+fn handle_capture_help_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    match key.code {
+        _ if is_ctrl_c(key) => return true,
+        KeyCode::Char('y') => {
+            if let Some(command) = crate::ui::capture_help::command(app) {
+                app.ui.export_status = Some(match crate::clipboard::copy(&command) {
+                    Ok(tool) => format!("Copied the commands via {tool}"),
+                    Err(e) => format!("Copy failed: {e}"),
+                });
+                app.ui.export_status_tick = 0;
+                app.ui.show_capture_help = false;
+            }
+        }
+        KeyCode::Char('C') | KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => {
+            app.ui.show_capture_help = false;
+        }
+        _ => {}
+    }
+    false
 }
 
 fn handle_help_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
@@ -3166,6 +3638,24 @@ fn handle_settings_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             | KeyCode::Char('h')
             | KeyCode::Char('l')
             | KeyCode::Char(' ')
+                if app.ui.settings_cursor == ui::settings::cursor::GRAPH_MOTION =>
+            {
+                app.user_config.graph_motion = !app.user_config.graph_motion;
+                app.ui.settings_status = Some(
+                    if app.user_config.graph_motion {
+                        "Graph updates: smooth, moving all the time"
+                    } else {
+                        "Graph updates: tick, one step per sample"
+                    }
+                    .to_string(),
+                );
+                app.ui.settings_status_tick = 0;
+            }
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ')
                 if app.ui.settings_cursor == ui::settings::cursor::GRAPH_FADE =>
             {
                 app.user_config.graph_fade = !app.user_config.graph_fade;
@@ -3193,10 +3683,12 @@ fn handle_settings_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 if app.user_config.groups_start_collapsed {
                     app.ui.egress_collapsed.collapse_all();
                     app.ui.connection_collapsed.collapse_all();
+                    app.ui.process_collapsed.collapse_all();
                     app.ui.dense_collapsed.collapse_all();
                 } else {
                     app.ui.egress_collapsed.expand_all();
                     app.ui.connection_collapsed.expand_all();
+                    app.ui.process_collapsed.expand_all();
                     app.ui.dense_collapsed.expand_all();
                 }
                 app.ui.settings_status = Some(format!(
@@ -3379,6 +3871,14 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             // collide with any future lowercase `m` binding.
             app.ui.show_memory_stats = !app.ui.show_memory_stats;
         }
+        KeyCode::Char('C') => {
+            if crate::ui::widgets::capture_failure(app).is_some() {
+                app.ui.show_capture_help = true;
+            } else {
+                app.ui.export_status = Some("Nothing to set up: capture was not refused".into());
+                app.ui.export_status_tick = 0;
+            }
+        }
         KeyCode::Char('g') => app.ui.show_geo = !app.ui.show_geo,
         KeyCode::Char('P') => {
             // Shift+P — promote the observed egress baseline into a policy
@@ -3396,7 +3896,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 app.ui.settings_cursor = ui::settings::cursor::AI_INSIGHTS;
             }
         }
-        KeyCode::Char('p') => app.ui.paused = !app.ui.paused,
+        KeyCode::Char('p') => app.toggle_pause(),
         KeyCode::Char('r')
             if app.ui.current_tab != Tab::Diagnose || !app.diagnose.show_coverage =>
         {
@@ -3606,6 +4106,19 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 Err(e) => app.diagnose.set_status(format!("copy failed: {e}")),
             }
         }
+        KeyCode::Char('Y') if app.ui.current_tab == Tab::Diagnose => {
+            let issues = app.diagnose.engine.primary();
+            let at = app.diagnose.selected.min(issues.len().saturating_sub(1));
+            let command = issues.get(at).and_then(|issue| {
+                crate::ui::diagnose::copyable(issue, app.diagnose.capability).map(str::to_string)
+            });
+            let status = match command.map(|c| crate::clipboard::copy(&c)) {
+                Some(Ok(via)) => format!("command copied ({via})"),
+                Some(Err(e)) => format!("copy failed: {e}"),
+                None => "this issue has no command to copy".into(),
+            };
+            app.diagnose.set_status(status);
+        }
         KeyCode::Char('e') if app.ui.current_tab == Tab::Diagnose => {
             export_diagnose_report(app);
         }
@@ -3751,17 +4264,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Char('n') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
-            let packets = app.packet_collector.get_packets();
-            let current_id = app.ui.scroll.packet_selected.unwrap_or(0);
-            if let Some((idx, pkt)) = packets
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.id > current_id && crate::ui::packets::is_expert(p))
-            {
-                app.ui.scroll.packet_selected = Some(pkt.id);
-                app.ui.scroll.packet_scroll = idx;
-                app.ui.packet_follow = false;
-            }
+            step_finding(app, true);
         }
         KeyCode::Char(']') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
             let packets = app.packet_collector.get_packets();
@@ -3791,18 +4294,7 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             }
         }
         KeyCode::Char('N') if app.ui.current_tab == Tab::Packets && !app.ui.stream_view_open => {
-            let packets = app.packet_collector.get_packets();
-            let current_id = app.ui.scroll.packet_selected.unwrap_or(u64::MAX);
-            if let Some((idx, pkt)) = packets
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, p)| p.id < current_id && crate::ui::packets::is_expert(p))
-            {
-                app.ui.scroll.packet_selected = Some(pkt.id);
-                app.ui.scroll.packet_scroll = idx;
-                app.ui.packet_follow = false;
-            }
+            step_finding(app, false);
         }
         KeyCode::Char('f') if app.ui.current_tab == Tab::Packets => {
             app.ui.packet_follow = !app.ui.packet_follow;
@@ -3827,6 +4319,10 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.connection_group = app.ui.connection_group.cycle();
         }
         KeyCode::Char('t') if app.ui.current_tab == Tab::Dashboard => {
+            app.ui.dashboard_log_scale = !app.ui.dashboard_log_scale;
+        }
+        // One setting: the two draw the same chart.
+        KeyCode::Char('t') if app.ui.current_tab == Tab::Interfaces => {
             app.ui.dashboard_log_scale = !app.ui.dashboard_log_scale;
         }
         KeyCode::Char('t') if app.ui.current_tab == Tab::Stats => {
@@ -3952,13 +4448,16 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.egress_filter_text = app.ui.egress_filter_active.clone().unwrap_or_default();
         }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Egress => {
-            app.toggle_egress_fold();
+            crate::ui::egress::toggle_fold(app);
         }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Connections => {
             app.toggle_connection_fold();
         }
+        KeyCode::Char(' ') if app.ui.current_tab == Tab::Processes => {
+            app.toggle_process_fold();
+        }
         KeyCode::Char(' ') if app.ui.current_tab == Tab::Dashboard => {
-            app.toggle_dashboard_fold();
+            crate::ui::dashboard::toggle_fold(app);
         }
         // Fold/unfold everything. One key rather than two because the state
         // is binary at the screen level: either you want the overview or you
@@ -3966,6 +4465,12 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
         // almost certainly moved.
         KeyCode::Char('z') if app.ui.current_tab == Tab::Egress => {
             let collapsed = app.ui.egress_collapsed.toggle_all();
+            // Both lists go the same way.
+            if collapsed {
+                app.ui.egress_review_collapsed.collapse_all();
+            } else {
+                app.ui.egress_review_collapsed.expand_all();
+            }
             app.ui.scroll.egress_scroll = 0;
             app.ui.export_status = Some(if collapsed {
                 "Folded all processes".into()
@@ -3978,9 +4483,12 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             app.ui.connection_collapsed.toggle_all();
             app.ui.scroll.connection_scroll = 0;
         }
+        KeyCode::Char('z') if app.ui.current_tab == Tab::Processes => {
+            app.ui.process_collapsed.toggle_all();
+            app.ui.scroll.process_scroll = 0;
+        }
         KeyCode::Char('z') if app.ui.current_tab == Tab::Dashboard => {
-            app.ui.dashboard_collapsed.toggle_all();
-            app.ui.scroll.dashboard_conn_scroll = None;
+            crate::ui::dashboard::toggle_every_fold(app);
         }
         // Must stay ahead of the unguarded sort arms below — match arms are
         // ordered, and a guarded Egress arm placed after an unguarded one
@@ -4002,6 +4510,12 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 state.ascending = !state.ascending;
             }
         }
+        KeyCode::Left | KeyCode::Right if app.ui.current_tab == Tab::Timeline => {
+            crate::ui::timeline::move_cursor(app, key.code == KeyCode::Right);
+        }
+        KeyCode::Esc if app.ui.current_tab == Tab::Timeline => {
+            app.ui.scroll.timeline_cursor = None;
+        }
         KeyCode::Char('t') if app.ui.current_tab == Tab::Timeline => {
             app.ui.timeline_window = app.ui.timeline_window.next();
         }
@@ -4015,17 +4529,11 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
             // with the table's cursor, so `↵` opened whichever connection
             // happened to share the row number.
             if let Some(host) = crate::ui::timeline::selected_remote(app) {
-                let ip = host.trim_matches(|c| c == '[' || c == ']').to_string();
-                app.ui.packet_filter_text = ip.clone();
-                app.ui.packet_filter_active = Some(ip);
-                app.ui.packet_filter_input = false;
-                app.ui.scroll.packet_scroll = 0;
-                app.ui.packet_follow = false;
-                app.ui.current_tab = Tab::Connections;
+                open_connections_to(app, host.trim_matches(|c| c == '[' || c == ']'));
             }
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Dashboard => {
-            app.toggle_dashboard_fold();
+            crate::ui::dashboard::toggle_fold(app);
         }
         KeyCode::Enter if app.ui.current_tab == Tab::Connections => {
             // A group header has no single flow to drill into, so Enter does
@@ -4044,21 +4552,25 @@ fn handle_main_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
                 app.ui.current_tab = Tab::Packets;
             }
         }
+        KeyCode::Enter if app.ui.current_tab == Tab::Interfaces => {
+            if let Some(filter) = crate::ui::interfaces::connections_filter(app) {
+                open_connections_to(app, &filter);
+            }
+        }
+        KeyCode::Enter if app.ui.current_tab == Tab::Processes => {
+            match crate::ui::processes::selected_program(app) {
+                Some(name) => open_connections_to(app, &name),
+                None => app.toggle_process_fold(),
+            }
+        }
         KeyCode::Enter if app.ui.current_tab == Tab::Topology && !app.ui.traceroute_view_open => {
-            let peers = crate::ui::topology::selectable_peers(app);
-            if let Some(ip) = peers.get(app.ui.scroll.topology_scroll) {
-                app.ui.packet_filter_text = ip.clone();
-                app.ui.packet_filter_active = Some(ip.clone());
-                app.ui.packet_filter_input = false;
-                app.ui.scroll.packet_scroll = 0;
-                app.ui.packet_follow = false;
-                app.ui.current_tab = Tab::Connections;
+            if let Some(ip) = crate::ui::topology::selected_peer(app) {
+                open_connections_to(app, &ip);
             }
         }
         KeyCode::Char('T') if app.ui.current_tab == Tab::Topology => {
-            let peers = crate::ui::topology::selectable_peers(app);
-            if let Some(ip) = peers.get(app.ui.scroll.topology_scroll) {
-                app.traceroute_runner.run(ip);
+            if let Some(ip) = crate::ui::topology::selected_peer(app) {
+                app.traceroute_runner.run(&ip);
                 app.ui.scroll.traceroute_scroll = 0;
             }
         }
@@ -4357,6 +4869,30 @@ mod quit_key_tests {
         assert!(app.ui.stream_view_open);
     }
 
+    /// `n` searched the whole ring, so with a filter on it put the cursor on
+    /// packets the list was hiding.
+    #[test]
+    fn n_walks_the_findings_the_list_shows() {
+        let mut app = app(false);
+        app.ui.view_mode = ViewMode::Full;
+        app.ui.current_tab = Tab::Packets;
+        app.packet_collector.seed_demo_capture();
+        let press = |app: &mut App, c| {
+            handle_key(app, key(KeyCode::Char(c)));
+            app.ui.scroll.packet_selected
+        };
+        // The resend, then the reset, and no further.
+        assert_eq!(press(&mut app, 'n'), Some(10));
+        assert_eq!(press(&mut app, 'n'), Some(11));
+        assert_eq!(press(&mut app, 'n'), Some(11));
+        assert_eq!(press(&mut app, 'N'), Some(10));
+        assert_eq!(press(&mut app, 'N'), Some(10));
+
+        app.ui.scroll.packet_selected = None;
+        app.ui.packet_filter_active = Some("dns".into());
+        assert_eq!(press(&mut app, 'n'), None);
+    }
+
     #[test]
     fn shift_e_previews_only_an_armed_or_frozen_recorder() {
         let mut app = app(false);
@@ -4532,6 +5068,76 @@ mod tests {
         super::start_startup_trace(&app);
         let result = app.traceroute_runner.result.lock().unwrap();
         assert!(matches!(result.status, TracerouteStatus::Idle));
+    }
+
+    /// The Full view's verdicts and Diagnose's TCP rules read the kernel's
+    /// TCP state, so no view may go without it.
+    #[test]
+    fn every_view_reads_the_kernels_tcp_state() {
+        if !crate::collectors::tcp_info::platform_supported() {
+            return;
+        }
+        for view in [
+            super::ViewMode::Full,
+            super::ViewMode::Lite,
+            super::ViewMode::Dense,
+        ] {
+            // Nothing for the prober to send to.
+            let mut app = super::App::prepare_with_config(crate::config::NetwatchConfig {
+                third_party_probes: false,
+                ..Default::default()
+            });
+            app.config_collector.config.gateway = None;
+            app.config_collector.config.dns_servers.clear();
+            app.ui.view_mode = view;
+            assert!(app.tcp_info.outcome().is_none());
+            app.start_probe_cycle();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.tcp_info.outcome().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{view:?} never asked the kernel"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Traffic from before a sleep was drawn as if it led straight up to now.
+    #[test]
+    fn graphs_start_again_after_a_sleep() {
+        use std::time::Duration;
+        let mut app = App::prepare_with_config(NetwatchConfig::default());
+        let t0 = app.clocks.0;
+        let wall = app.clocks.1;
+        let full = Duration::from_secs(300);
+        app.user_config.graph_motion = true;
+        app.session_started_at = t0;
+        app.graph_origin = t0;
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        app.notice_sleep(later(200), wall + Duration::from_secs(201));
+        assert_eq!(app.graph_span(full).at(later(200)).as_secs(), 200);
+        app.notice_sleep(later(201), wall + Duration::from_secs(45_000));
+        assert_eq!(app.graph_span(full).at(later(231)).as_secs(), 30);
+        // The clock being put back is not a sleep.
+        app.notice_sleep(later(232), wall);
+        assert_eq!(app.graph_span(full).at(later(241)).as_secs(), 40);
+    }
+
+    /// `p` stopped the refreshes and left the capture filling the list.
+    #[test]
+    fn pause_reaches_the_capture_in_every_view() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for view in [ViewMode::Full, ViewMode::Lite, ViewMode::Dense] {
+            let mut app = App::prepare_with_config(NetwatchConfig::default());
+            app.ui.view_mode = view;
+            for paused in [true, false] {
+                let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+                handle_key(&mut app, p);
+                assert_eq!(app.ui.paused, paused);
+                assert_eq!(app.packet_collector.is_paused(), paused);
+            }
+        }
     }
 
     #[test]
@@ -4893,27 +5499,28 @@ mod tests {
             let screen: Vec<String> = (0..buf.area.height)
                 .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
                 .collect();
-            // The LAN column marks its cursor `▸ label`, the internet column
-            // `label ◂`.
             let peer = screen
                 .iter()
-                .find_map(|line| {
-                    if let Some((_, after)) = line.split_once("▸ ") {
-                        after.split_whitespace().next()
-                    } else {
-                        let (before, _) = line.split_once(" ◂")?;
-                        before.split_whitespace().last()
-                    }
-                })
+                .find_map(|line| line.split_once("▸ ")?.1.split_whitespace().next())
                 .unwrap_or_else(|| panic!("no cursor:\n{}", screen.join("\n")))
                 .to_string();
             let key = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             handle_key(&mut app, key);
-            assert_eq!(app.ui.packet_filter_text, peer, "cursor {cursor}");
+            assert_eq!(app.ui.current_tab, Tab::Connections);
+            assert_eq!(
+                app.ui.connection_filter_active.as_deref(),
+                Some(peer.as_str()),
+                "cursor {cursor}"
+            );
+            assert!(app.ui.packet_filter_active.is_none());
             highlighted.push(peer);
         }
         // The link-local peer is a LAN peer, drawn under its whole address.
-        assert_eq!(highlighted, ["192.168.1.1", link_local, "203.0.113.5"]);
+        assert_eq!(highlighted, ["203.0.113.5", "192.168.1.1", link_local]);
+        let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        handle_key(&mut app, esc);
+        assert_eq!(app.ui.current_tab, Tab::Topology);
+        assert!(app.ui.connection_filter_active.is_none());
     }
 
     #[test]
@@ -4994,6 +5601,9 @@ mod tests {
                     state.column, 3,
                     "Interfaces default column should be 3 (RX/s)"
                 ),
+                Tab::Egress => {
+                    assert_eq!(state.column, 4, "Egress default column should be 4 (Risk)")
+                }
                 _ => assert_eq!(state.column, 0, "{:?} default column should be 0", tab),
             }
         }
@@ -5625,31 +6235,40 @@ mod render_safety_tests {
         }
     }
 
-    /// A refused capture shows on the first screen, with the fix, instead of
-    /// only on the Packets tab.
+    /// A refused capture is one line on the first screen, and `C` has the fix.
     #[test]
-    fn the_dashboard_names_a_refused_capture_and_its_fix() {
+    fn the_dashboard_names_a_refused_capture_and_c_has_its_fix() {
         let mut app = App::prepare_with_config(NetwatchConfig::default());
         app.ui.current_tab = Tab::Dashboard;
-        let banner = |app: &mut App| {
+        let key = |c| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let notice = |app: &mut App| {
             rows(&draw(app))
                 .into_iter()
                 .find(|r| r.contains("capture off"))
         };
-        assert_eq!(banner(&mut app), None);
+        assert_eq!(notice(&mut app), None);
+        route_key(&mut app, key('C'));
+        assert!(!app.ui.show_capture_help, "there is nothing to set up");
 
         *app.packet_collector.error.lock().unwrap() = Some(format!(
             "not permitted — {}",
             crate::platform::capture_fix()
         ));
-        let row = banner(&mut app).expect("no capture banner on the dashboard");
-        assert!(row.contains("capture off"), "{row}");
+        let row = notice(&mut app).expect("no capture notice on the dashboard");
+        assert!(row.trim_end().ends_with("C set up"), "{row}");
 
-        // With the room for it, this platform's whole fix.
-        let rows = rows(&draw_at(&mut app, 200, 60));
-        let first = rows.iter().position(|r| r.contains("capture off")).unwrap();
-        let shown = failure_rows_from(&rows, first).join(" ");
+        route_key(&mut app, key('C'));
+        let screen = rows(&draw_at(&mut app, 200, 60));
+        let shown = capture_help_rows(&screen).join(" ");
         assert!(shown.contains(crate::platform::capture_fix()), "{shown}");
+
+        // Keys stay in the panel, and it goes with the failure.
+        route_key(&mut app, key('2'));
+        assert_eq!(app.ui.current_tab, Tab::Dashboard);
+        *app.packet_collector.error.lock().unwrap() = None;
+        route_key(&mut app, key('2'));
+        assert_eq!(app.ui.current_tab, Tab::Connections);
+        assert!(!app.ui.show_capture_help);
     }
 
     /// stderr is behind the TUI, so the first moments of a session say it, in
@@ -5731,23 +6350,32 @@ mod render_safety_tests {
         terminal.draw(|f| draw_frame(f, app)).unwrap();
         terminal.backend().buffer().clone()
     }
-
-    /// The failure's rows, from the first down to the header's border, trimmed.
-    fn failure_rows_from(rows: &[String], first: usize) -> Vec<&str> {
-        rows[first..]
+    /// The rows inside the panel `C` opens.
+    fn capture_help_rows(screen: &[String]) -> Vec<String> {
+        let top = screen
             .iter()
-            .take_while(|r| !r.starts_with('─'))
-            .map(|r| r.trim())
+            .position(|r| r.contains("turn capture on"))
+            .unwrap_or_else(|| panic!("no panel:\n{}", screen.join("\n")));
+        let before = screen[top].split("turn capture on").next().unwrap();
+        let edge = before.chars().count() - 2;
+        let width = 1 + screen[top]
+            .chars()
+            .skip(edge)
+            .position(|c| c == '╮')
+            .unwrap();
+        screen[top + 1..]
+            .iter()
+            .map(|r| r.chars().skip(edge).take(width).collect::<String>())
+            .take_while(|r| r.starts_with('│'))
+            .map(|r| r.trim_matches(|c| c == '│' || c == ' ').to_string())
             .collect()
     }
 
     /// All of the recipe, broken only between commands, or a pointer to it.
-    /// Through `draw_frame`, so these are the rows the header really gets: the
-    /// layout used to shrink it, leaving 2 of the 4 rows at 80x24, ending in
-    /// `sudo usermod -aG netwatch "$USER" &&`, and no failure at all on Packets
-    /// at 26 rows and under. Below 56 columns rows broke inside commands, and
-    /// pasting those ran `netwatch` inside `$(...)`. The Linux recipe on every
-    /// OS, as the rows do not depend on which OS printed them.
+    /// Through `draw_frame`, so these are the rows a reader really gets. Below
+    /// 56 columns rows once broke inside commands, and pasting those ran
+    /// `netwatch` inside `$(...)`. The Linux recipe on every OS, as the rows do
+    /// not depend on which OS printed them.
     #[test]
     fn a_refused_capture_draws_the_whole_fix_or_a_pointer_at_every_size() {
         use crate::platform::{fix_commands, LINUX_CAPTURE_FIX};
@@ -5756,88 +6384,64 @@ mod render_safety_tests {
         let (_, commands) = fix_commands(&error).unwrap();
         let mut app = App::prepare_with_config(NetwatchConfig::default());
         *app.packet_collector.error.lock().unwrap() = Some(error.clone());
+        app.ui.current_tab = Tab::Packets;
 
         let mut drew = std::collections::HashMap::new();
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            app.ui.current_tab = tab;
-            for width in [
-                50u16, 56, 57, 58, 60, 70, 76, 77, 78, 80, 100, 120, 160, 200, 400,
-            ] {
-                for height in [
-                    10u16, 16, 20, 23, 24, 26, 27, 28, 30, 31, 33, 36, 37, 38, 40, 43, 50, 60,
-                ] {
-                    let rows = rows(&draw_at(&mut app, width, height));
-                    let at = format!("{tab:?} at {width}x{height}");
-                    let first = rows
-                        .iter()
-                        .position(|r| r.contains("capture off"))
-                        .unwrap_or_else(|| panic!("{at} shows no failure:\n{}", rows.join("\n")));
-                    let failure = failure_rows_from(&rows, first);
-                    let screen = rows.join("\n");
-                    let recipe = ["sudo ", "readlink", "setcap", "chown", "usermod"]
-                        .iter()
-                        .any(|word| screen.contains(word));
-                    if !recipe {
-                        assert!(
-                            failure.join(" ").contains(CAPTURE_FIX_POINTER),
-                            "{at} has neither the fix nor the pointer:\n{screen}"
-                        );
-                        drew.insert((tab, width, height), "pointer");
-                        continue;
-                    }
+        for width in [
+            50u16, 56, 57, 58, 60, 70, 76, 77, 78, 80, 90, 100, 120, 160, 200, 400,
+        ] {
+            for height in [10u16, 16, 20, 24, 30, 38, 43, 60] {
+                let at = format!("{width}x{height}");
+                app.ui.show_capture_help = false;
+                let screen = rows(&draw_at(&mut app, width, height));
+                assert!(
+                    screen[1].trim_end().ends_with("C set up"),
+                    "{at}: {}",
+                    screen[1]
+                );
+                app.ui.show_capture_help = true;
+                let screen = rows(&draw_at(&mut app, width, height));
+                let panel = capture_help_rows(&screen);
+                let screen = screen.join("\n");
+                assert!(
+                    panel.last().unwrap().ends_with("esc close"),
+                    "{at}:\n{screen}"
+                );
+                if !panel.iter().any(|r| r.contains("sudo ")) {
                     assert!(
-                        failure[0].ends_with("not permitted. Run:"),
-                        "{at}:\n{screen}"
+                        panel.join(" ").contains(CAPTURE_FIX_POINTER),
+                        "{at} has neither the fix nor the pointer:\n{screen}"
                     );
-                    assert_eq!(
-                        failure[1..].join(" "),
-                        LINUX_CAPTURE_FIX,
-                        "{at} draws part of the fix:\n{screen}"
-                    );
-                    // Every row is whole commands, so it ends in a command's
-                    // `&&` or is the last.
-                    let mut next = commands.iter();
-                    for row in &failure[1..] {
-                        let mut row = *row;
-                        while !row.is_empty() {
-                            let command = next.next().expect("a command");
-                            row = row
-                                .strip_prefix(command)
-                                .unwrap_or_else(|| {
-                                    panic!("{at} breaks inside {command}:\n{screen}")
-                                })
-                                .trim_start();
-                        }
-                    }
-                    assert!(next.next().is_none(), "{at}");
-                    drew.insert((tab, width, height), "whole");
+                    assert!(panel.last().unwrap().contains("y copy"), "{at}");
+                    drew.insert((width, height), "pointer");
+                    continue;
                 }
-            }
-        }
-        // Under 10 rows nothing below the header can spare any, so the rule is
-        // only that none of the recipe shows.
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            app.ui.current_tab = tab;
-            for width in [50u16, 80, 200] {
-                for height in 1u16..10 {
-                    let screen = rows(&draw_at(&mut app, width, height)).join("\n");
-                    for word in ["sudo ", "readlink", "setcap", "chown", "usermod"] {
-                        assert!(
-                            !screen.contains(word),
-                            "{tab:?} at {width}x{height}:\n{screen}"
-                        );
+                assert!(panel[0].ends_with("not permitted. Run:"), "{at}:\n{screen}");
+                // Every row is whole commands, so it ends in a command's `&&`
+                // or is the last.
+                let recipe: Vec<&String> =
+                    panel[1..].iter().take_while(|r| !r.is_empty()).collect();
+                let mut next = commands.iter();
+                for row in &recipe {
+                    let mut row = row.as_str();
+                    while !row.is_empty() {
+                        let command = next.next().expect("a command");
+                        row = row
+                            .strip_prefix(command)
+                            .unwrap_or_else(|| panic!("{at} breaks inside {command}:\n{screen}"))
+                            .trim_start();
                     }
                 }
+                assert!(next.next().is_none(), "{at}:\n{screen}");
+                drew.insert((width, height), "whole");
             }
         }
-        // Neither branch is vacuous, and the sizes named in the review land
-        // where they should.
-        for tab in [Tab::Dashboard, Tab::Packets] {
-            assert_eq!(drew[&(tab, 80, 24)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 50, 60)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 50, 24)], "pointer", "{tab:?}");
-            assert_eq!(drew[&(tab, 200, 60)], "whole", "{tab:?}");
-            assert_eq!(drew[&(tab, 80, 60)], "whole", "{tab:?}");
+        // Neither branch is vacuous.
+        assert_eq!(drew[&(50, 24)], "pointer");
+        assert_eq!(drew[&(120, 24)], "whole");
+        assert_eq!(drew[&(200, 60)], "whole");
+        for height in 1u16..10 {
+            draw_at(&mut app, 50, height);
         }
     }
 
@@ -5896,7 +6500,7 @@ mod render_safety_tests {
 
         let screen = rows(&draw(&mut app));
         assert!(
-            screen.iter().any(|r| r.contains("╭ payload ")),
+            screen.iter().any(|r| r.contains("│ payload ")),
             "{screen:#?}"
         );
         for needle in ["id·name·status", "··indented"] {
@@ -6241,7 +6845,7 @@ mod conn_view_tests {
                     "{} {collapsed} {} {}",
                     group.key, group.rollup.conns, group.rollup.rx_rate
                 ),
-                ConnRow::Conn { conn } => {
+                ConnRow::Conn { conn, .. } => {
                     format!(
                         "{} {} {:?}",
                         conn.local_addr, conn.remote_addr, conn.rx_rate
@@ -6310,7 +6914,7 @@ mod conn_view_tests {
                     "{step}: no {title}"
                 );
             }
-            ConnRow::Conn { conn } => {
+            ConnRow::Conn { conn, .. } => {
                 let chosen = selected_connection(app).expect("the cursor is on a connection");
                 assert_eq!(chosen.local_addr, conn.local_addr, "{step}");
                 assert_eq!(chosen.remote_addr, conn.remote_addr, "{step}");

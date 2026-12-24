@@ -2,6 +2,127 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Green, amber and red now mean health and nothing else, in all eight themes.** Received
+  traffic was drawn in the green that means healthy, and keys and the active tab in the amber
+  that means warning. Received is now blue and sent violet; keys and the active tab take the
+  accent. Protocol names, share bars and packet dumps no longer borrow the status colours, and
+  the dashboard's DNS and gateway tracks turn amber or red only while an issue is open on them.
+- **Rows that need attention come first.** Connections and Processes put a socket with a
+  bufferbloat, congestion, retransmit-burst or zero-window verdict at the top and name the
+  verdict. Egress opens on the `risk` order, so a destination the policy did not expect is
+  above the busy ones; with no policy that is still volume. Picking a sort order overrides it
+  on Processes and Egress.
+- **The kernel's TCP state is read in every view**, every five refreshes, not only in Dense.
+  Without it the Full view had no socket verdicts to show, and Diagnose's retransmit,
+  bufferbloat and zero-window rules waited on a visit to Dense; they can now open issues
+  wherever you are. A socket issue expires in every view once its socket closes.
+- **Identical rows fold.** Under `group: process` and `group: remote`, sockets to one address and
+  port in one state are one `×N` row with their rates added up; `group: none` still lists each.
+  On Processes a program's pids are one row, opened with `space` or a click, and `z` opens all.
+- **Timeline stacks its metrics on one axis.** Throughput, gateway, DNS and internet round trips
+  and connections opened are drawn one above the other, with notable events marked under them.
+  `←` `→` move a cursor that compares each metric in the minute before that moment with the ten
+  seconds after, and `↑` `↓` put it on an event. The tab opens on `notable` events, which now
+  include Diagnose issues, and folds routine connections into a count; `f` shows them.
+- **Topology shows where the round trip goes.** The path is one panel: this machine, the router,
+  the first hop off site and the target, with the time each stretch adds, over a hop table that
+  draws the same split and says in words which stretch is widest. Under it are the remotes with
+  their process, state and age, the LAN peers, and the selected host with its open connections
+  over the last five minutes. A long round trip is no longer coloured as a fault.
+- **Stats counts the range you pick.** Received, sent, packets, DNS lookups and retransmits, and the
+  shares by protocol, process and remote, are for the last 1m to 24h or the session, with the
+  change against the same length of time before. They were totals since boot beside counts of
+  whatever the capture ring held. A new panel draws the kernel's round trip to every open
+  connection, which needs no capture, and names the slowest. The tab opens on `5m`.
+- **The Dashboard uses its whole screen.** The five latency tiles are one `health` strip, each
+  reading beside a word for it (`nominal`, `33× base`). Connections open their groups while there
+  are rows to fill, with one row per remote, and closing, unowned and loopback sockets are folded
+  at the bottom. A socket in trouble has a line under it that says what that means. With an issue
+  open, the throughput chart marks when it began.
+- **A refused capture is one line, and `C` has the commands.** They were up to four red rows at the
+  top of the Dashboard and Packets. `C` opens them in a panel, and `y` copies them.
+- **Diagnose opens on what an issue means for you.** The pane starts with a sentence, "Every new
+  hostname waits 40 ms. It normally takes 1.2 ms.", then the readings against the line the issue
+  closes on, the likely cause, the fix, and how long the closing condition has held. A fix that is
+  one command has it on its own row, and `Y` copies it; it is `command` in the JSON of
+  `diagnose run`. Metric and rule names are at the end. The demo's banner is now a label on the
+  verdict row, and both columns reach the footer.
+- **Egress starts with what there is to review.** Destinations the policy does not cover are listed
+  first, each with its owner, when it was first seen and the reason; what is allowed is under them
+  with what matched, `name`, `address` or `network only`. Beside the selected destination are the
+  policy lines that allowing it would add. `↵` on a destination now allows that one; on a program
+  it allows all it has done, as before.
+- **Processes shows who a program is and how it is doing.** Each row has its retransmits, its
+  verdict and the last minute of traffic. The selected program has its command, user, start,
+  parent, sockets, egress policy and destinations, beside five minutes of its rates and round
+  trip. Round trips and retransmits come from the kernel, so they are there without capture on
+  Linux and macOS. Programs that have moved nothing fold into one `idle` row at the end.
+- **Interfaces says how full a link is and who is filling it.** The table has the signal, the
+  share of the link's speed in use, errors and drops. The selected interface has its programs,
+  the Dashboard's mirrored throughput chart (`t` changes the scale), and on Wi-Fi five minutes of
+  signal. `↵` lists the connections from its address, with a new Connections filter, `local:`.
+  The gateway and resolvers are shown on the interface they belong to and no longer on all.
+- **Packets says what happened.** The info column has the finding in words, `resend of #9, 250 ms
+  later` or `rst, the server closed it`, and a new column has the time since the packet before.
+  The selected packet is one panel: a sentence on what it did, its layers, and its bytes. Beside
+  it the conversation is a ladder between its two ends, under a line on how it turned out. Resends
+  are findings, so `n` stops at them and `x` keeps them. The stream number has moved from the list
+  to the conversation's title.
+- **Graphs can move smoothly.** `graph updates` in the settings (`,`) has two modes. `tick`, the
+  default, is as before: graphs take one step per sample. `smooth` slides every graph, in all three
+  views, at up to 60 frames a second (30 over SSH) and eases into a new scale; on Linux its
+  throughput graphs read the interface counters every 100 ms. In the config it is `graph_motion`.
+- **Graphs use the room they have.** In `smooth`, a graph starts with a short window across its
+  whole width and the window grows as there is more to show, up to its full length. In both modes
+  the graphs of a process have the width of their panel, and heights are no longer capped on Processes,
+  Topology, Lite and the Timeline, whose tracks take the rows the event list does not need. The
+  Timeline keeps round trips for the hour it can show, not ten minutes.
+- **Dense keeps all four boxes down to 130×30.** Under 44 rows it used to drop the interface and
+  health boxes whole; now the graph and the connection list give up the rows instead.
+- Panel titles are drawn in the text colour, and the key on a panel in the key colour, so the
+  accent marks what can be pressed.
+
+### Fixed
+- Egress: the last-activity column showed "last seen" for a process and "seconds connected" for
+  its destinations. It is `last seen` on both. Rows with equal traffic no longer change places.
+- Packets: a reset, a close or an acknowledgement read as the flow's application, `HTTPS
+  example.com`, like the data around it. `n` and `N` could select a packet the display filter was
+  hiding.
+- `p` pauses the packet capture too. It stopped the refreshes, and packets went on filling the list.
+- Dashboard: `avg` is of the direction the peak is in; it averaged
+  received with sent, and halved a download. No packet loss is a flat line, not a raised one, and
+  a probe that cannot be sent is not drawn as lost. The axis label for sent is no longer cut short.
+- After the machine sleeps, graphs start again. They joined what came before the sleep to now, and
+  the time netwatch started was wrong by as long as it slept.
+- Refreshes keep an even pace. Each one's lateness used to be added to the next, and one that was
+  due waited for a gap in the input.
+- A graph with more columns than seconds in its range, such as Stats at `1m`, was drawn with gaps
+  between its samples.
+- At a refresh rate under a second or not a whole number of them, the graphs on Processes and the
+  signal graph on Interfaces were drawn over the wrong length of time.
+- Dashboard: the throughput panel names the scale in use instead of the one `t` switches to.
+- Diagnose: the resolver command names your interface instead of printing `<iface>`; the note
+  on what was not judged moves to its own row instead of being cut off; and the demo's `↵` says
+  `simulate fix`.
+- Timeline: `t` changed the time range and nothing on the tab read it; it now sets the axis.
+  A click selects the event under the pointer, and the selection stays on its event as new ones
+  arrive.
+- `↵` on Topology and Timeline opens Connections filtered to that host. It set the Packets
+  filter instead, so Connections showed everything and Packets was left filtered.
+- Interfaces: the title said `0 down` whatever was down, and the first press of `↓` did nothing.
+- Processes: `↵` did nothing, though the footer offered it. It lists the program's connections.
+  The `cpu` column is filled in when netwatch is sandboxed, as it is by default on Linux.
+  The history behind the graph left out UDP, which is where a browser's QUIC traffic is.
+- Diagnose called `resolvectl dns` permanent. It lasts until the link reconnects, and the step now
+  says so.
+- Stats: `t` changed the range and nothing read it. Stats and Interfaces no longer list an
+  `a analyze` key that did nothing.
+- Topology: a click selects the host under the pointer.
+- Processes: "1 sockets" is now "1 socket".
+
 ## [1.0.2] - 2026-12-06
 
 1.0.1 was tagged but never published: the release stopped at its SBOM check, because

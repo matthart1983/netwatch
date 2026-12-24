@@ -71,8 +71,8 @@ impl Panel {
         }
     }
 
-    /// The digit that opens the tab this panel summarises, drawn as an
-    /// inverse chip before the title.
+    /// The digit that opens the tab this panel summarises, drawn in
+    /// the key colour before the title.
     ///
     /// A badge is a promise that pressing that key does something. It used to
     /// be a per-screen ordinal — `1`, `2`, `3` in reading order — which read
@@ -131,9 +131,9 @@ impl Panel {
         let badge = self
             .badge
             .as_ref()
-            .map(|n| crate::ui::text::width(n) + 3)
+            .map(|n| crate::ui::text::width(n) + 1)
             .unwrap_or(0);
-        // A leading space, the badge chip, then the title, then a space.
+        // A leading space, the badge and its gap, then the title, then a space.
         if text == 0 && badge == 0 {
             0
         } else {
@@ -187,12 +187,12 @@ impl Panel {
             let mut spans = vec![Span::raw(" ")];
             if let Some(n) = &self.badge {
                 spans.push(Span::styled(
-                    format!(" {n} "),
-                    Style::default().fg(t.text_inverse).bg(t.brand).bold(),
+                    n.clone(),
+                    Style::default().fg(t.key_hint).bold(),
                 ));
                 spans.push(Span::raw(" "));
             }
-            let default = Style::default().fg(t.brand).bold();
+            let default = Style::default().fg(t.title()).bold();
             for span in self.title {
                 let style = if span.style == Style::default() {
                     default
@@ -762,6 +762,15 @@ pub fn capture_failure(app: &App) -> Option<String> {
         .filter(|_| !app.diagnose.is_demo())
 }
 
+/// `last 45s`, `last 5 min`: what a graph's window is right now.
+pub fn last(window: std::time::Duration) -> String {
+    match window.as_secs() {
+        s if s >= 120 && s % 60 == 0 => format!("last {} min", s / 60),
+        s if s >= 120 => format!("last {}m{:02}s", s / 60, s % 60),
+        s => format!("last {s}s"),
+    }
+}
+
 /// `rows` off the top of `area`, and what is left. Taken before a [`Layout`]
 /// runs, so that rows the content depends on are rows the solver cannot shrink.
 pub fn take_top(area: Rect, rows: u16) -> (Rect, Rect) {
@@ -1019,22 +1028,45 @@ pub fn render_breadcrumb(f: &mut Frame, app: &App, header: Rect) {
 }
 
 pub fn render_header(f: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![
-        build_header_line(app, None, area.width),
-        build_verdict_line(app),
-    ];
-    if let Some(error) = capture_failure(app).filter(|_| area.height > 3) {
-        // Two rows above and the border below.
-        let spare = area.height.saturating_sub(3);
-        lines.extend(capture_failure_lines(&app.theme, &error, area.width, spare));
-    }
-    let header = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(app.theme.border)),
+    render_header_with_extra(f, app, area, Vec::new());
+}
+
+/// The one line that says capture was refused, at the right of the verdict's
+/// row on the tabs that lose something by it. `C` has the commands.
+fn render_capture_notice(f: &mut Frame, app: &App, header: Rect, verdict: usize) {
+    let loses = matches!(
+        app.ui.current_tab,
+        Tab::Dashboard | Tab::Connections | Tab::Packets | Tab::Processes
     );
-    f.render_widget(header, area);
-    render_breadcrumb(f, app, area);
+    if !loses
+        || header.height < 2
+        || !app.ui.drill_path.is_empty()
+        || capture_failure(app).is_none()
+    {
+        return;
+    }
+    let t = &app.theme;
+    let line = |what: &str| {
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled("capture off", Style::default().fg(t.status_warn).bold()),
+            Span::styled(format!("{what}   "), Style::default().fg(t.text_muted)),
+        ];
+        spans.extend(hint_spans(t, &[hint("C", "set up")]));
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    };
+    let full = line("  no packets, no per-connection rates");
+    let room = usize::from(header.width);
+    let notice = if verdict + 2 + full.width() <= room {
+        full
+    } else {
+        line("")
+    };
+    let w = notice.width().min(room) as u16;
+    let row = Rect::new(header.right() - w, header.y + 1, w, 1);
+    f.render_widget(ratatui::widgets::Clear, row);
+    f.render_widget(Paragraph::new(notice), row);
 }
 
 /// Header without the verdict row, for the Diagnose tab — which renders the
@@ -1053,6 +1085,7 @@ pub fn render_header_with_extra(f: &mut Frame, app: &App, area: Rect, extra: Vec
         build_header_line(app, Some(extra), area.width),
         build_verdict_line(app),
     ];
+    let verdict = lines[1].width();
     let header = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::BOTTOM)
@@ -1060,6 +1093,7 @@ pub fn render_header_with_extra(f: &mut Frame, app: &App, area: Rect, extra: Vec
     );
     f.render_widget(header, area);
     render_breadcrumb(f, app, area);
+    render_capture_notice(f, app, area, verdict);
 }
 
 /// Rows [`render_attribution_header`] needs: tabs, verdict, rule, coverage.
@@ -1362,6 +1396,14 @@ pub fn socket_verdict_concern(v: crate::diagnose::detectors::SocketVerdict) -> u
     }
 }
 
+/// A verdict worth moving a row for: the ones [`socket_verdict_chip`] colours
+/// as a warning or an error. A receiver-limited socket is a fact about the
+/// peer, and ranking it over busier rows would bury them for nothing.
+pub fn needs_attention(v: crate::diagnose::detectors::SocketVerdict) -> bool {
+    use crate::diagnose::detectors::SocketVerdict as V;
+    socket_verdict_concern(v) >= socket_verdict_concern(V::Congestion)
+}
+
 /// Columns [`hint_spans`] will occupy for `hints`.
 fn hint_width(hints: &[Hint]) -> usize {
     hints
@@ -1410,7 +1452,9 @@ pub fn render_footer(f: &mut Frame, app: &App, area: Rect, context_hints: Vec<Hi
     hints.extend(
         universal_hints()
             .into_iter()
-            .filter(|(k, _)| !bound.contains(k)),
+            .filter(|(k, _)| !bound.contains(k))
+            // Stats has nothing that scrolls.
+            .filter(|(k, _)| k != "↑↓" || app.ui.current_tab != Tab::Stats),
     );
     let universal_count = hints.len() - before;
 
@@ -1964,7 +2008,7 @@ mod tests {
     }
 
     /// A badge is a promise that the digit key does something. It is drawn
-    /// inverse so it reads as a key rather than as part of the title.
+    /// in the key colour so it reads as a key rather than as part of the title.
     #[test]
     fn a_badged_panel_draws_its_number_before_the_title() {
         use ratatui::backend::TestBackend;
@@ -1989,10 +2033,10 @@ mod tests {
             top.concat()
         );
 
-        // Inverse, so it is legible as a chip rather than reading as text.
         let cell = &buf[(badge_at as u16, 0)];
-        assert_eq!(cell.bg, t.brand, "the badge sits on the accent");
-        assert_ne!(cell.fg, t.brand, "and its digit is not the same colour");
+        assert_eq!(cell.fg, t.key_hint, "the badge is a key");
+        let title = &buf[(title_at as u16, 0)];
+        assert_ne!(title.fg, t.key_hint, "and the title is not");
     }
 
     /// The chrome is one decision, and this is where it is written down.
@@ -2044,9 +2088,9 @@ mod tests {
         let meta_x = col_of(&top_cols, "meta");
         assert!(title_x < meta_x, "title left, meta right");
 
-        // The title reads in the accent, the metadata stays dim: a heading
-        // and its context must not look like the same thing.
-        assert_eq!(buf[(title_x, 0)].fg, theme.brand);
+        // The title reads as text, the metadata stays dim: a heading and its
+        // context must not look like the same thing.
+        assert_eq!(buf[(title_x, 0)].fg, theme.title());
         assert_eq!(buf[(meta_x, 0)].fg, theme.text_muted);
     }
 

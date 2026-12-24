@@ -699,7 +699,7 @@ fn loggable_remote(conn: &Connection, loopback: bool) -> Option<&str> {
     Some(remote_ip)
 }
 
-fn is_loopback(ip: &str) -> bool {
+pub(crate) fn is_loopback(ip: &str) -> bool {
     let ip = ip.split('%').next().unwrap_or(ip);
     match ip.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(v6)) => {

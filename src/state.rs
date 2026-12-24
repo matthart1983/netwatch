@@ -21,6 +21,18 @@ use crate::platform::InterfaceInfo;
 use crate::sort::TabSortState;
 use crate::ui::sort_picker::SortPickerState;
 
+/// What the kernel says of one process's TCP connections.
+#[derive(Debug, Clone, Default)]
+pub struct ProcTcp {
+    /// The shortest round trip of the ones it has open.
+    pub rtt_ms: Option<f64>,
+    pub retransmits: u64,
+    /// When it was first timed.
+    pub since: Option<std::time::Instant>,
+    /// `rtt_ms` in microseconds, one per dump.
+    pub rtt_history: VecDeque<u64>,
+}
+
 /// Bounded business caches accumulated across the session — sparkline
 /// histories, the bookmarks set, the iface-change log. None of these belong
 /// to a single collector; they're cross-cutting derived state that the tick
@@ -44,10 +56,19 @@ pub struct AppCaches {
     pub top_conn_history: HashMap<(String, String), VecDeque<u64>>,
     /// Rolling RX rate history per (process, pid) for the Process drill-in
     /// chart. Updated each connection-collector tick.
+    /// Gateway, DNS and internet probes for as long as the Timeline can show.
+    pub probe_log: [VecDeque<(std::time::Instant, Option<f64>)>; 3],
     pub top_proc_rx_history: HashMap<(String, Option<u32>), VecDeque<u64>>,
     /// The same for TX, so the drill-in draws both directions as the
     /// Interfaces and Stats charts do.
     pub top_proc_tx_history: HashMap<(String, Option<u32>), VecDeque<u64>>,
+    /// The kernel's round trip and retransmits per (process, pid), and when
+    /// the dump they are from was taken.
+    pub proc_tcp: HashMap<(String, Option<u32>), ProcTcp>,
+    pub proc_tcp_at: Option<std::time::Instant>,
+    /// Wi-Fi signal per interface, a sample a refresh, in dB above
+    /// [`crate::ui::interfaces::SIGNAL_FLOOR_DBM`].
+    pub signal_history: HashMap<String, VecDeque<u64>>,
     /// Recent interface up/down/IP-changed events surfaced on the Timeline tab.
     /// Populated when info_tick detects a delta from the previous snapshot.
     pub iface_events: VecDeque<IfaceChangeEvent>,
@@ -102,11 +123,13 @@ pub struct LiteState {
 /// job is "what left this machine", the biggest talker is the story.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EgressSort {
-    #[default]
     Volume,
     Active,
     Process,
     LastSeen,
+    /// What the policy has something to say about, then volume. With no
+    /// policy every row ranks alike, so this is volume.
+    #[default]
     Risk,
 }
 
@@ -189,17 +212,21 @@ pub struct AppUiState {
     pub egress_show_history: bool,
     /// Whether the destination detail pane is open (`d`).
     pub egress_detail: bool,
+    /// Programs with no rule start folded: each is one decision.
+    pub egress_review_collapsed: crate::ui::tree::FoldState,
     /// Which connection groups are folded. Keyed by group value (process
     /// name or remote host), so the fold survives re-sorting and the list
     /// churning between ticks.
     pub connection_collapsed: crate::ui::tree::FoldState,
+    /// Which programs' pids are folded on the Processes tab.
+    pub process_collapsed: crate::ui::tree::FoldState,
     /// Which process groups are folded in the *dashboard's* connections
     /// panel. Separate from `connection_collapsed`: that one is keyed by
     /// whatever the Connections tab is grouping by, which is a remote host
     /// half the time, and the two panels are different sizes with different
     /// jobs — folding a group to fit a summary panel should not silently
     /// fold it on the tab you opened to read it in full.
-    pub dashboard_collapsed: crate::ui::tree::FoldState,
+    pub dashboard_fold: crate::ui::dashboard::DashFold,
 
     /// Process whose rule removal is awaiting confirmation (`x`, then `y`).
     ///
@@ -238,6 +265,8 @@ pub struct AppUiState {
     // ── Modal / overlay flags ──
     pub show_help: bool,
     pub show_memory_stats: bool,
+    /// How to turn capture on, over the view (`C`).
+    pub show_capture_help: bool,
     /// `q` was pressed with `confirm_quit` on; the next key answers it.
     pub quit_pending: bool,
     pub show_geo: bool,
@@ -283,8 +312,8 @@ impl AppUiState {
             interface_filter: InterfaceFilter::Active,
             connection_state_filter: ConnectionStateFilter::All,
             connection_group: ConnectionGroup::Process,
-            stats_range: StatsRange::Session,
-            timeline_filter: TimelineFilter::All,
+            stats_range: StatsRange::Min5,
+            timeline_filter: TimelineFilter::Notable,
             timeline_window: cfg.timeline_window_enum(),
 
             packet_filter_input: false,
@@ -299,12 +328,14 @@ impl AppUiState {
             egress_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             egress_sort: EgressSort::default(),
             egress_show_history: false,
-            egress_detail: false,
+            egress_detail: true,
+            egress_review_collapsed: crate::ui::tree::FoldState::new(true),
             connection_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
+            process_collapsed: crate::ui::tree::FoldState::new(cfg.groups_start_collapsed),
             // Folded by default whatever the preference says: the panel is
             // eight rows tall and its question is "is anything wrong", which
             // the rollups answer. Expanding is one key away.
-            dashboard_collapsed: crate::ui::tree::FoldState::new(true),
+            dashboard_fold: Default::default(),
             egress_pending_removal: None,
 
             dashboard_log_scale: false,
@@ -320,6 +351,7 @@ impl AppUiState {
 
             show_help: false,
             show_memory_stats: false,
+            show_capture_help: false,
             quit_pending: false,
             show_geo: cfg.show_geo,
             show_settings: false,

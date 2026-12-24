@@ -37,13 +37,27 @@ impl EventHandler {
         // crossterm::event::poll() is a blocking call that would tie up
         // a tokio worker thread permanently.
         crate::sandbox::worker::spawn("terminal", move || {
-            let mut last_tick = Instant::now();
+            let mut due = Instant::now();
+            let mut every = Duration::ZERO;
             while !crate::sandbox::worker::stopping() {
                 // Re-read the tick rate each iteration so the settings popup
                 // can change refresh_rate_ms at runtime and have it take
                 // effect on the next poll without a restart.
                 let tick = Duration::from_millis(tick_rate_thread.load(Ordering::Relaxed) as u64);
-                let wait = tick.saturating_sub(last_tick.elapsed()).min(INPUT_WAIT);
+                if tick != every {
+                    every = tick;
+                    due = Instant::now() + tick;
+                }
+                // Before the input, so that a tick that is due does not wait
+                // for a gap in a held key or a drag.
+                let now = Instant::now();
+                if now >= due {
+                    if tx.send(AppEvent::Tick).is_err() {
+                        return;
+                    }
+                    due = next_due(due, now, tick);
+                }
+                let wait = due.saturating_duration_since(now).min(INPUT_WAIT);
                 if event::poll(wait).unwrap_or(false) {
                     match event::read() {
                         Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
@@ -58,11 +72,6 @@ impl EventHandler {
                         }
                         _ => {}
                     }
-                } else if last_tick.elapsed() >= tick {
-                    if tx.send(AppEvent::Tick).is_err() {
-                        return;
-                    }
-                    last_tick = Instant::now();
                 }
             }
         });
@@ -92,6 +101,18 @@ impl EventHandler {
     }
 }
 
+/// When the next tick is due: one period after the last was, not after it was
+/// sent, or each one's few milliseconds of lateness would add up and the rate
+/// drift. After a suspend the missed ones are not made up.
+fn next_due(due: Instant, now: Instant, tick: Duration) -> Instant {
+    let next = due + tick;
+    if next > now {
+        next
+    } else {
+        now + tick
+    }
+}
+
 /// Whether a mouse event goes to the app. Mouse capture turns on any-motion
 /// reporting, so every move of the pointer arrives, each one cost a full
 /// redraw, and nothing reads a move with no button held. A drag (a move with
@@ -112,6 +133,14 @@ mod tests {
             row: 5,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn a_late_tick_does_not_make_the_next_one_later() {
+        let t = Instant::now();
+        let s = Duration::from_secs(1);
+        assert_eq!(next_due(t, t + s / 100, s), t + s);
+        assert_eq!(next_due(t, t + s * 60, s), t + s * 61, "after a suspend");
     }
 
     #[test]

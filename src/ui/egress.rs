@@ -1,17 +1,13 @@
 //! Egress tab — per-process egress profiles and policy drift.
 //!
-//! Shows what each process talks to (SNI / ASN / port) as learned by the
-//! `EgressProfiler`, and — when an `egress-policy.toml` is loaded — whether
-//! each destination is within the declared allowlist. Read-only: the linter
-//! warns, it never blocks.
-//!
-//! The data is a tree (process → destinations) and is rendered as one. The
-//! flat table this replaced repeated the process name on every row, spent a
-//! whole column restating the destination as an IP, and showed a raw
-//! observation count that was really a dwell time in seconds.
+//! Two lists. "To review" is what the policy does not cover, each with the
+//! reason; "allowed" is what it does, grouped by process. Under them, the
+//! selected destination and the lines that allowing it would add to
+//! `egress-policy.toml`. The linter warns, it never blocks, and nothing is
+//! written until `↵`.
 
 use crate::app::App;
-use crate::collectors::egress::{EgressDest, EgressProfile, Verdict};
+use crate::collectors::egress::{EgressDest, EgressProfile, ProcessRule, Verdict};
 use crate::state::EgressSort;
 use crate::ui::text::truncate_end as truncate;
 use crate::ui::widgets;
@@ -20,10 +16,6 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Table},
 };
 use std::time::SystemTime;
-
-const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-/// Rows of chrome above the table body: tab bar (3) + table border + header.
-const HEADER_ROWS: u16 = widgets::ATTRIBUTION_HEADER_ROWS;
 
 /// A destination paired with its display label and policy verdict.
 type ScoredDest<'a> = (&'a str, &'a EgressDest, Verdict);
@@ -43,6 +35,8 @@ pub enum EgressRow<'a> {
         /// operator needs to see without expanding.
         worst: Verdict,
         collapsed: bool,
+        /// In the list to review rather than the allowed one.
+        review: bool,
     },
     /// A destination beneath the process above it.
     Dest {
@@ -50,7 +44,29 @@ pub enum EgressRow<'a> {
         label: &'a str,
         dest: &'a EgressDest,
         verdict: Verdict,
+        /// Listed on its own, not under a process row.
+        lone: bool,
     },
+    /// The programs not heard from since netwatch started.
+    Earlier { hidden: usize },
+}
+
+impl EgressRow<'_> {
+    fn process(&self) -> Option<&str> {
+        match self {
+            EgressRow::Process { profile, .. } => Some(&profile.process),
+            EgressRow::Dest { process, .. } => Some(process),
+            EgressRow::Earlier { .. } => None,
+        }
+    }
+}
+
+/// What the policy does not cover, whatever the reason.
+fn to_review(v: &Verdict) -> bool {
+    matches!(
+        v,
+        Verdict::Blocked(_) | Verdict::Undeclared | Verdict::Drift | Verdict::NoRule | Verdict::Ech
+    )
 }
 
 /// The sort modes offered by the shared sort picker, in `EgressSort::ALL`
@@ -68,8 +84,10 @@ pub const COLUMNS: &[crate::sort::SortColumn] = &[
     crate::sort::SortColumn { name: "Risk" },
 ];
 
+/// Risk, so a destination the policy did not expect is at the top without
+/// being asked for.
 pub const DEFAULT_SORT: crate::sort::TabSortState = crate::sort::TabSortState {
-    column: 0,
+    column: 4,
     ascending: false,
 };
 
@@ -97,13 +115,10 @@ fn verdict_rank(v: &Verdict) -> u8 {
 /// When this netwatch run began, on the wall clock profiles are stamped with.
 ///
 /// Profiles persist, so "seen since we started" is what separates the traffic
-/// this session is watching from the baseline it inherited. A duration rather
-/// than a stored timestamp, because the session's own start is already
-/// recorded as an `Instant`.
+/// this session is watching from the baseline it inherited.
 fn session_start(app: &App) -> SystemTime {
-    SystemTime::now()
-        .checked_sub(app.session_started_at.elapsed())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+    let ms = app.started_clock.timestamp().as_millisecond();
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64)
 }
 
 /// Whether a profile has been seen since this run started.
@@ -124,10 +139,14 @@ pub fn hidden_history_count(app: &App) -> usize {
         .count()
 }
 
-/// Flatten the profiles into the visible row list, honouring filter,
-/// collapse state and sort. Public so the mouse handler maps clicks against
-/// exactly the rows the renderer drew.
+/// Every row the cursor can stand on: the list to review, then the allowed
+/// one.
 pub fn visible_rows(app: &App) -> Vec<EgressRow<'_>> {
+    listed(app).0
+}
+
+/// [`visible_rows`], and how many of them are to review.
+fn listed(app: &App) -> (Vec<EgressRow<'_>>, usize) {
     let profiles = app.egress_profiler.profiles_ref();
     // History is kept — drift is measured against it — but it is not what
     // this page opens on. `H` brings it back.
@@ -175,12 +194,17 @@ pub fn visible_rows(app: &App) -> Vec<EgressRow<'_>> {
         if dests.is_empty() {
             continue;
         }
-        // Destinations always by volume then dwell — within one process the
-        // question is always "what did it talk to most".
+        // Within one process the question is "what did it talk to most", so
+        // volume then dwell. The risk order puts what the policy objects to
+        // above that, or the row that raised the process is buried in it.
+        let by_risk = app.ui.egress_sort == EgressSort::Risk;
         dests.sort_by(|a, b| {
-            b.1.bytes_out
-                .cmp(&a.1.bytes_out)
+            let rank = |d: &ScoredDest<'_>| if by_risk { verdict_rank(&d.2) } else { 0 };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.1.bytes_out.cmp(&a.1.bytes_out))
                 .then_with(|| b.1.count.cmp(&a.1.count))
+                .then_with(|| (a.0, a.1.port).cmp(&(b.0, b.1.port)))
         });
         groups.push((profile, dests));
     }
@@ -200,6 +224,9 @@ pub fn visible_rows(app: &App) -> Vec<EgressRow<'_>> {
                 .unwrap_or(0);
         (out, active, last)
     };
+    // The profiles come out of a map. With capture off every volume is zero,
+    // and rows that tie would change places from one frame to the next.
+    groups.sort_by(|a, b| a.0.process.cmp(&b.0.process));
     match app.ui.egress_sort {
         EgressSort::Volume => groups.sort_by_key(|g| std::cmp::Reverse(key(g).0)),
         EgressSort::Active => groups.sort_by_key(|g| std::cmp::Reverse(key(g).1)),
@@ -231,37 +258,75 @@ pub fn visible_rows(app: &App) -> Vec<EgressRow<'_>> {
         groups.reverse();
     }
 
-    let mut rows = Vec::new();
+    let mut review = Vec::new();
+    let mut allowed = Vec::new();
     for (profile, dests) in groups {
-        let collapsed = app.ui.egress_collapsed.is_collapsed(&profile.process);
-        let bytes_out = dests.iter().map(|(_, d, _)| d.bytes_out).sum();
-        let bytes_in = dests.iter().map(|(_, d, _)| d.bytes_in).sum();
-        let worst = dests
-            .iter()
-            .map(|(_, _, v)| v.clone())
-            .min_by_key(verdict_rank)
-            .unwrap_or(Verdict::NoPolicy);
-        rows.push(EgressRow::Process {
-            profile,
-            dests: dests.len(),
-            bytes_out,
-            bytes_in,
-            activity: merged_activity(&dests),
-            worst,
-            collapsed,
-        });
-        if !collapsed {
-            for (label, dest, verdict) in dests {
-                rows.push(EgressRow::Dest {
-                    process: &profile.process,
-                    label,
-                    dest,
-                    verdict,
-                });
+        let (new, known): (Vec<_>, Vec<_>) = dests.into_iter().partition(|d| to_review(&d.2));
+        // A program with no rule is one decision, however many places it goes.
+        let ruled = app
+            .egress_profiler
+            .declared_rule(&profile.process)
+            .is_some();
+        if new.len() == 1 || ruled {
+            review.extend(new.into_iter().map(|d| dest_row(profile, d, true)));
+        } else if !new.is_empty() {
+            let collapsed = app
+                .ui
+                .egress_review_collapsed
+                .is_collapsed(&profile.process);
+            review.push(process_row(profile, &new, collapsed, true));
+            if !collapsed {
+                review.extend(new.into_iter().map(|d| dest_row(profile, d, false)));
+            }
+        }
+        if !known.is_empty() {
+            let collapsed = app.ui.egress_collapsed.is_collapsed(&profile.process);
+            allowed.push(process_row(profile, &known, collapsed, false));
+            if !collapsed {
+                allowed.extend(known.into_iter().map(|d| dest_row(profile, d, false)));
             }
         }
     }
-    rows
+    let hidden = hidden_history_count(app);
+    if hidden > 0 && needle.is_none() {
+        allowed.push(EgressRow::Earlier { hidden });
+    }
+    let split = review.len();
+    review.extend(allowed);
+    (review, split)
+}
+
+fn dest_row<'a>(profile: &'a EgressProfile, dest: ScoredDest<'a>, lone: bool) -> EgressRow<'a> {
+    let (label, dest, verdict) = dest;
+    EgressRow::Dest {
+        process: &profile.process,
+        label,
+        dest,
+        verdict,
+        lone,
+    }
+}
+
+fn process_row<'a>(
+    profile: &'a EgressProfile,
+    dests: &[ScoredDest<'a>],
+    collapsed: bool,
+    review: bool,
+) -> EgressRow<'a> {
+    EgressRow::Process {
+        profile,
+        dests: dests.len(),
+        bytes_out: dests.iter().map(|(_, d, _)| d.bytes_out).sum(),
+        bytes_in: dests.iter().map(|(_, d, _)| d.bytes_in).sum(),
+        activity: merged_activity(dests),
+        worst: dests
+            .iter()
+            .map(|(_, _, v)| v.clone())
+            .min_by_key(verdict_rank)
+            .unwrap_or(Verdict::NoPolicy),
+        collapsed,
+        review,
+    }
 }
 
 /// Sum the per-tick activity of a process's destinations into one series.
@@ -290,40 +355,7 @@ fn merged_activity(dests: &[ScoredDest<'_>]) -> Vec<u64> {
         .collect()
 }
 
-/// Block sparkline over a byte series, scaled to its own max.
-fn spark(samples: &[u64], width: usize) -> String {
-    if samples.is_empty() || width == 0 {
-        return String::new();
-    }
-    let tail = &samples[samples.len().saturating_sub(width)..];
-    let max = *tail.iter().max().unwrap_or(&0);
-    if max == 0 {
-        // All-zero is a real answer — a flat floor, not an empty cell.
-        return SPARK[0].to_string().repeat(tail.len());
-    }
-    tail.iter()
-        .map(|v| {
-            let idx = ((*v as f64 / max as f64) * (SPARK.len() - 1) as f64).round() as usize;
-            SPARK[idx.min(SPARK.len() - 1)]
-        })
-        .collect()
-}
-
-/// Dwell rendered as a duration. `count` adds one per connection per ~1 s
-/// tick, so it is seconds for one connection at a time and runs fast for
-/// several — showing it as a bare number reads as a request count, which it
-/// is not.
-fn dwell(count: u64) -> String {
-    match count {
-        0 => "—".into(),
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{:.1}h", s as f64 / 3600.0),
-        s => format!("{:.1}d", s as f64 / 86_400.0),
-    }
-}
-
-/// How long since a process last sent anything, and whether that is recent
+/// How long since a process or destination was last seen, and whether that is recent
 /// enough to call it live.
 ///
 /// Profiles are a learned baseline and persist across restarts, so the tab
@@ -331,8 +363,8 @@ fn dwell(count: u64) -> String {
 /// something that ran once last week looked exactly like the row for the
 /// browser sending right now — same name, same destinations, same totals,
 /// and an empty Active column on both.
-fn last_seen_age(profile: &EgressProfile, now: SystemTime) -> (String, bool) {
-    let Ok(age) = now.duration_since(profile.last_seen) else {
+fn last_seen_age(last_seen: SystemTime, now: SystemTime) -> (String, bool) {
+    let Ok(age) = now.duration_since(last_seen) else {
         // Clock went backwards; "now" is the honest answer, not a negative age.
         return ("now".into(), true);
     };
@@ -376,9 +408,76 @@ pub fn selected_process(app: &App) -> Option<String> {
         .scroll
         .egress_scroll
         .min(rows.len().saturating_sub(1));
-    match rows.get(sel)? {
-        EgressRow::Process { profile, .. } => Some(profile.process.clone()),
-        EgressRow::Dest { process, .. } => Some(process.to_string()),
+    rows.get(sel)?.process().map(str::to_string)
+}
+
+/// What `↵` would write for the row under the cursor.
+pub struct Proposal {
+    pub process: String,
+    /// The destination, when it is one and not a whole program.
+    pub dest: Option<String>,
+    pub rule: ProcessRule,
+}
+
+pub fn proposal(app: &App) -> Option<Proposal> {
+    let rows = visible_rows(app);
+    let at = app.ui.scroll.egress_scroll.min(rows.len().checked_sub(1)?);
+    let profiler = &app.egress_profiler;
+    Some(match &rows[at] {
+        EgressRow::Process { profile, .. } => Proposal {
+            process: profile.process.clone(),
+            dest: None,
+            rule: profiler.promote_one(&profile.process)?,
+        },
+        EgressRow::Dest {
+            process,
+            label,
+            dest,
+            ..
+        } => Proposal {
+            process: process.to_string(),
+            dest: Some(label.to_string()),
+            rule: profiler.promote_dest(process, dest),
+        },
+        EgressRow::Earlier { .. } => return None,
+    })
+}
+
+/// Fold or unfold what is under the cursor. A close parks the cursor on the
+/// row that is left.
+pub fn toggle_fold(app: &mut App) {
+    let rows = visible_rows(app);
+    let at = app
+        .ui
+        .scroll
+        .egress_scroll
+        .min(rows.len().saturating_sub(1));
+    let (process, review) = match rows.get(at) {
+        Some(EgressRow::Process {
+            profile, review, ..
+        }) => (profile.process.clone(), *review),
+        Some(EgressRow::Dest { lone: true, .. }) | None => return,
+        Some(EgressRow::Dest {
+            process, verdict, ..
+        }) => (process.to_string(), to_review(verdict)),
+        Some(EgressRow::Earlier { .. }) => {
+            app.ui.egress_show_history = true;
+            return;
+        }
+    };
+    let fold = if review {
+        &mut app.ui.egress_review_collapsed
+    } else {
+        &mut app.ui.egress_collapsed
+    };
+    if fold.toggle(&process) {
+        let head = visible_rows(app).iter().position(|r| {
+            matches!(r, EgressRow::Process { profile, review: r, .. }
+                     if profile.process == process && *r == review)
+        });
+        if let Some(at) = head {
+            app.ui.scroll.egress_scroll = at;
+        }
     }
 }
 
@@ -392,143 +491,191 @@ fn vol(b: u64) -> String {
     }
 }
 
-/// Rows the panels under the tree take: the detail pane and the warnings.
-fn below_tree(app: &App) -> (u16, u16) {
-    let warn_h = if app.egress_profiler.recent_violation_count() > 0 {
-        6
+/// Tabs, verdict, the policy's summary, attribution coverage, and the rule.
+const HEADER_ROWS: u16 = 5;
+/// Rows the two panels at the bottom take.
+const DETAIL_ROWS: u16 = 14;
+
+/// Where each part of the tab goes.
+struct Areas {
+    header: Rect,
+    /// `None` with nothing to review.
+    review: Option<Rect>,
+    allowed: Rect,
+    detail: Option<Rect>,
+    footer: Rect,
+}
+
+fn areas(app: &App, area: Rect, review_rows: usize) -> Areas {
+    let (header, rest) = widgets::take_top(area, HEADER_ROWS);
+    let (body, footer) = widgets::take_top(rest, rest.height.saturating_sub(3));
+    // The lists come first on a screen too short for both.
+    let detail_h = if app.ui.egress_detail && body.height >= DETAIL_ROWS + 14 {
+        DETAIL_ROWS
     } else {
         0
     };
-    let detail_h = if app.ui.egress_detail { 7 } else { 0 };
-    (detail_h, warn_h)
+    let (lists, detail) = widgets::take_top(body, body.height - detail_h);
+    // Two borders, the column names and the rows, and a line on what to do.
+    let hint = if lists.height >= 20 { 2 } else { 0 };
+    let wanted = u16::try_from(review_rows).unwrap_or(u16::MAX);
+    let review_h = if review_rows == 0 {
+        0
+    } else {
+        wanted
+            .saturating_add(3 + hint)
+            .min(lists.height.saturating_sub(5).min(lists.height * 3 / 5))
+            .max(4)
+    };
+    let (review, allowed) = widgets::take_top(lists, review_h);
+    Areas {
+        header,
+        review: (review_h > 0).then_some(review),
+        allowed,
+        detail: (detail_h > 0).then_some(detail),
+        footer,
+    }
 }
 
-/// Height of the tree panel: every row the detail pane and the warnings
-/// leave, so the page's boxes reach the footer.
-fn tree_height(area: Rect, below: u16) -> u16 {
-    area.height.saturating_sub(HEADER_ROWS + below + 3).max(5)
+/// The rows of one list on screen: `from` is the first row drawn, `len` how
+/// many fit.
+struct Window {
+    from: usize,
+    len: usize,
+}
+
+/// `first..first + total` are the list's rows; the cursor may be in the other
+/// list, which leaves this one at its top.
+fn window(area: Rect, hint: bool, first: usize, total: usize, cursor: usize) -> Window {
+    let len = usize::from(area.height.saturating_sub(3 + if hint { 2 } else { 0 }));
+    let top = cursor
+        .checked_sub(first)
+        .filter(|at| *at < total)
+        .map_or(0, |at| crate::ui::tree::window_top(at, total, len));
+    Window {
+        from: first + top,
+        len: len.min(total - top),
+    }
+}
+
+/// Whether the review panel has room for its line on what to do.
+fn has_hint(area: Rect, rows: usize) -> bool {
+    usize::from(area.height) >= rows + 5
+}
+
+/// A click on the tab.
+pub struct Hit {
+    pub index: usize,
+    pub folds: bool,
+}
+
+/// The row drawn at screen row `y`, from the same windows the lists are drawn
+/// with.
+pub fn row_at(app: &App, area: Rect, y: u16) -> Option<Hit> {
+    let (rows, split) = listed(app);
+    let cursor = app.ui.scroll.egress_scroll.min(rows.len().checked_sub(1)?);
+    let areas = areas(app, area, split);
+    let lists = [
+        areas.review.map(|r| (r, has_hint(r, split), 0, split)),
+        Some((areas.allowed, false, split, rows.len() - split)),
+    ];
+    lists.into_iter().flatten().find_map(|(r, hint, first, n)| {
+        // The border and the column names.
+        let line = usize::from(y.checked_sub(r.y + 2)?);
+        let w = window(r, hint, first, n, cursor);
+        (line < w.len).then(|| Hit {
+            index: w.from + line,
+            folds: matches!(
+                rows[w.from + line],
+                EgressRow::Process { .. } | EgressRow::Earlier { .. }
+            ),
+        })
+    })
 }
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let (detail_h, warn_h) = below_tree(app);
-    let has_warnings = warn_h > 0;
-    let tree_h = tree_height(area, detail_h + warn_h);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(HEADER_ROWS), // header and attribution coverage
-            Constraint::Length(tree_h),      // tree
-            Constraint::Length(detail_h),    // detail pane (d)
-            Constraint::Length(warn_h),      // warnings
-            Constraint::Length(3),           // footer
-        ])
-        .split(area);
-
-    render_header(f, app, chunks[0]);
-    render_tree(f, app, chunks[1]);
-    if app.ui.egress_detail {
-        render_detail(f, app, chunks[2]);
+    let (rows, split) = listed(app);
+    let areas = areas(app, area, split);
+    let cursor = app
+        .ui
+        .scroll
+        .egress_scroll
+        .min(rows.len().saturating_sub(1));
+    render_header(f, app, areas.header, &rows);
+    if let Some(area) = areas.review {
+        render_review(f, app, area, &rows[..split], cursor);
     }
-    if has_warnings {
-        render_warnings(f, app, chunks[3]);
+    render_allowed(f, app, areas.allowed, &rows, split, cursor);
+    if let Some(area) = areas.detail {
+        let cols =
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Min(40)]).split(area);
+        render_detail(f, app, cols[0], rows.get(cursor));
+        render_change(f, app, cols[1], rows.get(cursor));
     }
-    render_footer(f, app, chunks[4]);
+    render_footer(f, app, areas.footer);
 }
 
-fn render_header(f: &mut Frame, app: &App, area: Rect) {
+fn render_header(f: &mut Frame, app: &App, area: Rect, rows: &[EgressRow<'_>]) {
     let t = &app.theme;
-    let rows = visible_rows(app);
-    let procs = rows
-        .iter()
-        .filter(|r| matches!(r, EgressRow::Process { .. }))
-        .count();
-    let dests: usize = rows
-        .iter()
-        .filter_map(|r| match r {
-            EgressRow::Process { dests, .. } => Some(*dests),
-            _ => None,
-        })
-        .sum();
-    let out: u64 = rows
-        .iter()
-        .filter_map(|r| match r {
-            EgressRow::Process { bytes_out, .. } => Some(*bytes_out),
-            _ => None,
-        })
-        .sum();
-    // The counts the policy analysis called critical, on the default screen:
-    // what was never checked, what a complete policy failed to declare, and
-    // what is admitted ASN-wide.
-    let Tally {
-        undeclared,
-        no_rule,
-        asn_wide,
-        drift,
-    } = tally(&rows);
-
-    let mut extra = vec![
-        Span::raw("  "),
-        Span::styled("egress", Style::default().fg(t.brand).bold()),
-        Span::raw(format!("  {procs} processes · {dests} destinations")),
-    ];
-    // Note: on a narrow terminal the tab bar consumes this row entirely, so
-    // the same figures are repeated in the panel title, which always has
-    // room. This line is the bonus on a wide terminal, not the only copy.
-    if out > 0 {
-        extra.push(Span::raw("  ·  "));
-        extra.push(Span::styled(
-            format!("{} out", human_bytes(out)),
-            Style::default().fg(t.text_primary),
-        ));
+    // The shared header draws its rule on its third row and the coverage under
+    // it. The summary goes between the two.
+    widgets::render_attribution_header(f, app, area, vec![]);
+    if area.height < HEADER_ROWS {
+        return;
     }
+    let row = |y| Rect::new(area.x, area.y + y, area.width, 1);
+    let buf = f.buffer_mut();
+    for x in area.x..area.right() {
+        let cell = buf[(x, area.y + 3)].clone();
+        buf[(x, area.y + 4)] = cell;
+        buf[(x, area.y + 3)].reset();
+    }
+    let summary = summary_line(app, rows);
+    let used = summary.width();
+    f.render_widget(Paragraph::new(summary), row(3));
     if app.egress_profiler.has_policy() {
-        if drift > 0 {
-            extra.push(Span::styled(
-                format!("  ·  {drift} drift"),
-                Style::default().fg(t.status_error).bold(),
-            ));
+        let right = format!(
+            "egress-policy.toml · {} ",
+            widgets::plural(app.egress_profiler.rule_count(), "rule")
+        );
+        let w = crate::ui::text::width(&right);
+        if used + w + 2 <= usize::from(area.width) {
+            // Only its own columns: a paragraph's style covers its whole area.
+            f.render_widget(
+                Paragraph::new(right).style(Style::default().fg(t.text_muted)),
+                Rect::new(area.right() - w as u16, area.y + 3, w as u16, 1),
+            );
         }
-        if undeclared > 0 {
-            extra.push(Span::styled(
-                format!("  ·  {undeclared} undeclared"),
-                Style::default().fg(t.status_error).bold(),
-            ));
-        }
-        if no_rule > 0 {
-            extra.push(Span::styled(
-                format!("  ·  {no_rule} unchecked"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        }
-        if asn_wide > 0 {
-            extra.push(Span::styled(
-                format!("  ·  {asn_wide} ASN-wide"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        }
-        if let Some(unknown) = unknown_policy_keys(app) {
-            extra.push(Span::styled(
-                format!("  ·  policy: {unknown}"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        } else if drift == 0 && undeclared == 0 && no_rule == 0 && asn_wide == 0 {
-            extra.push(Span::styled(
-                "  ·  policy: all precise",
-                Style::default().fg(t.status_good),
-            ));
-        }
-    } else {
-        extra.push(Span::styled(
-            "  ·  observe only (no policy)",
-            Style::default().fg(t.text_muted),
-        ));
     }
-    widgets::render_attribution_header(f, app, area, extra);
+}
+
+/// What the policy makes of one program, in a phrase.
+pub(super) fn standing(app: &App, process: &str) -> String {
+    let profiler = &app.egress_profiler;
+    if !profiler.has_policy() {
+        return "no policy".into();
+    }
+    if profiler.declared_rule(process).is_none() {
+        return "no rule covers it".into();
+    }
+    let new = profiler
+        .profiles_ref()
+        .iter()
+        .find(|p| p.process == process)
+        .map_or(0, |p| {
+            p.dests
+                .values()
+                .filter(|d| to_review(&profiler.verdict(process, d)))
+                .count()
+        });
+    match new {
+        0 => "within its rule".into(),
+        n => format!("{} to review", widgets::plural(n, "destination")),
+    }
 }
 
 /// How many keys the policy file sets that it does not read, when there are any.
-/// This outranks "all precise": `allow_snis` for `allow_sni` is a rule that
+/// This outranks "nothing to review": `allow_snis` for `allow_sni` is a rule that
 /// restricts no name, so a policy with a typo in it has not earned that claim.
 fn unknown_policy_keys(app: &App) -> Option<String> {
     let count = app
@@ -537,453 +684,719 @@ fn unknown_policy_keys(app: &App) -> Option<String> {
         .iter()
         .filter(|w| matches!(w.kind, crate::config::ConfigWarningKind::UnknownKey(_)))
         .count();
-    (count > 0).then(|| {
-        let keys = if count == 1 { "key" } else { "keys" };
-        format!("{count} unknown {keys}")
-    })
+    (count > 0).then(|| widgets::plural(count, "unknown key"))
 }
 
-/// The attention counts, shared by the header line and the panel title so
-/// the two can never disagree.
-///
-/// `undeclared` and `no_rule` are the same underlying absence read under
-/// different policies, and they are counted separately on purpose: one is a
-/// finding the operator asked for, the other is coverage they haven't
-/// claimed yet. Both are per *process*; `asn_wide` is per destination,
-/// because breadth is a property of the individual match.
-struct Tally {
-    undeclared: usize,
-    no_rule: usize,
-    asn_wide: usize,
-    /// Destinations outside the allowlist. Counted here because the summary
-    /// used to omit it entirely, and a screen whose only finding was drift
-    /// rendered "all precise" in the good colour directly above a red
-    /// `✗ drift` row. A reassuring summary contradicting the alarming detail
-    /// is the one failure a policy linter cannot afford.
-    drift: usize,
-}
-
-fn tally(rows: &[EgressRow<'_>]) -> Tally {
-    let mut out = Tally {
-        undeclared: 0,
-        no_rule: 0,
-        asn_wide: 0,
-        drift: 0,
-    };
-    for r in rows {
-        match r {
+/// What there is to decide, in a sentence.
+fn summary_line(app: &App, rows: &[EgressRow<'_>]) -> Line<'static> {
+    let t = &app.theme;
+    let muted = Style::default().fg(t.text_muted);
+    let mut spans = Vec::new();
+    if !app.egress_profiler.has_policy() {
+        spans.push(Span::styled(
+            " ○ no policy",
+            Style::default().fg(t.text_primary),
+        ));
+        spans.push(Span::styled(
+            "  Nothing is checked yet. ↵ allows what a program does now; anything after that is new.",
+            muted,
+        ));
+        return Line::from(spans);
+    }
+    let (mut programs, mut blocked, mut new, mut unread, mut network) = (0, 0, 0, 0, 0);
+    let mut undeclared = false;
+    for row in rows {
+        match row {
             EgressRow::Process {
-                worst: Verdict::Undeclared,
+                review: true,
+                worst,
                 ..
-            } => out.undeclared += 1,
-            EgressRow::Process {
-                worst: Verdict::NoRule,
-                ..
-            } => out.no_rule += 1,
-            EgressRow::Dest {
-                verdict: Verdict::Asn(_),
-                ..
-            } => out.asn_wide += 1,
-            EgressRow::Dest {
-                verdict: Verdict::Drift,
-                ..
-            } => out.drift += 1,
+            } => {
+                programs += 1;
+                undeclared |= *worst == Verdict::Undeclared;
+            }
+            EgressRow::Dest { verdict, lone, .. } => match verdict {
+                Verdict::Blocked(_) => blocked += 1,
+                Verdict::Drift => new += 1,
+                Verdict::Ech => unread += 1,
+                Verdict::Asn(_) => network += 1,
+                Verdict::NoRule | Verdict::Undeclared if *lone => {
+                    programs += 1;
+                    undeclared |= *verdict == Verdict::Undeclared;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
-    out
-}
-
-/// The counts that decide whether the operator needs to care, rendered for
-/// the panel title. Kept separate from the header so a narrow terminal —
-/// where the tab bar eats the header row — still shows them.
-fn summary_line(app: &App, rows: &[EgressRow<'_>]) -> Line<'static> {
-    let t = &app.theme;
-    let procs = rows
-        .iter()
-        .filter(|r| matches!(r, EgressRow::Process { .. }))
-        .count();
-    let dests: usize = rows
-        .iter()
-        .filter_map(|r| match r {
-            EgressRow::Process { dests, .. } => Some(*dests),
-            _ => None,
-        })
-        .sum();
-    let out: u64 = rows
-        .iter()
-        .filter_map(|r| match r {
-            EgressRow::Process { bytes_out, .. } => Some(*bytes_out),
-            _ => None,
-        })
-        .sum();
-    let Tally {
-        undeclared,
-        no_rule,
-        asn_wide,
-        drift,
-    } = tally(rows);
-
-    let mut spans = vec![
-        Span::styled(" egress ", Style::default().fg(t.brand).bold()),
-        Span::styled(
-            format!("· {procs} processes · {dests} destinations"),
-            Style::default().fg(t.text_muted),
-        ),
-    ];
-    // Say what is not on screen. A filtered list that does not admit it is
-    // filtered is how someone concludes a program never phoned home.
-    let hidden = hidden_history_count(app);
-    if hidden > 0 {
+    let review = programs + blocked + new + unread;
+    let unknown = unknown_policy_keys(app);
+    if review > 0 {
+        let color = if blocked + new > 0 || undeclared {
+            t.status_error
+        } else {
+            t.status_warn
+        };
         spans.push(Span::styled(
-            format!(" · {hidden} from earlier sessions hidden"),
-            Style::default().fg(t.text_muted),
+            format!(" ▌{review} to review"),
+            Style::default().fg(color).bold(),
         ));
-    }
-    if out > 0 {
+        let mut parts = Vec::new();
+        if blocked > 0 {
+            parts.push(format!("{blocked} on the block list"));
+        }
+        if new > 0 {
+            parts.push(widgets::plural(new, "new destination"));
+        }
+        if programs > 0 {
+            parts.push(format!(
+                "{} with no rule",
+                widgets::plural(programs, "program")
+            ));
+        }
+        if unread > 0 {
+            parts.push(format!("{unread} with a hidden name"));
+        }
         spans.push(Span::styled(
-            format!(" · {} out", human_bytes(out)),
-            Style::default().fg(t.text_primary),
+            format!("  {}. Nothing is blocked.", parts.join(", ")),
+            Style::default().fg(t.text_secondary),
         ));
-    }
-    if app.egress_profiler.has_policy() {
-        if drift > 0 {
-            spans.push(Span::styled(
-                format!(" · {drift} drift"),
-                Style::default().fg(t.status_error).bold(),
-            ));
-        }
-        if undeclared > 0 {
-            spans.push(Span::styled(
-                format!(" · {undeclared} undeclared"),
-                Style::default().fg(t.status_error).bold(),
-            ));
-        }
-        if no_rule > 0 {
-            spans.push(Span::styled(
-                format!(" · {no_rule} unchecked"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        }
-        if asn_wide > 0 {
-            spans.push(Span::styled(
-                format!(" · {asn_wide} ASN-wide"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        }
-        if let Some(unknown) = unknown_policy_keys(app) {
-            spans.push(Span::styled(
-                format!(" · {unknown}"),
-                Style::default().fg(t.status_warn).bold(),
-            ));
-        } else if drift == 0 && undeclared == 0 && no_rule == 0 && asn_wide == 0 {
-            spans.push(Span::styled(
-                " · all precise",
-                Style::default().fg(t.status_good),
-            ));
-        }
+    } else if unknown.is_none() {
+        spans.push(Span::styled(
+            " ● nothing to review",
+            Style::default().fg(t.status_good),
+        ));
+        spans.push(Span::styled("  Everything seen is in the policy.", muted));
     } else {
+        spans.push(Span::styled(" nothing to review", muted));
+    }
+    if let Some(unknown) = unknown {
         spans.push(Span::styled(
-            " · observe only",
-            Style::default().fg(t.text_muted),
+            format!("  {unknown} in the policy"),
+            Style::default().fg(t.status_warn).bold(),
         ));
     }
-    spans.push(Span::raw(" "));
+    if network > 0 {
+        // Allowing a network admits everyone hosted on it.
+        spans.push(Span::styled(
+            format!("  {network} allowed by network, not by name"),
+            Style::default().fg(t.status_warn),
+        ));
+    }
     Line::from(spans)
 }
 
-/// The table's inner rect — shared with the mouse handler so a click maps to
-/// the row the user actually sees (the lesson from issue #28).
-pub fn table_inner_area(app: &App, area: Rect) -> Rect {
-    let (detail_h, warn_h) = below_tree(app);
-    let tree_h = tree_height(area, detail_h + warn_h);
-    Rect {
-        x: area.x + 1,
-        y: area.y + HEADER_ROWS + 1,
-        width: area.width.saturating_sub(2),
-        height: tree_h.saturating_sub(2),
+/// Whose address it is: the network's organisation, or that it is a private
+/// one.
+fn owner(dest: &EgressDest) -> String {
+    if let Some(org) = dest.asn_org.as_deref().filter(|o| !o.is_empty()) {
+        return org.to_string();
+    }
+    let private = match dest.last_ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    };
+    if private {
+        "private network".into()
+    } else {
+        widgets::NO_VALUE.into()
     }
 }
 
-fn render_tree(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    let rows = visible_rows(app);
+/// Why a row is there to be reviewed.
+fn why(
+    process: &str,
+    dest: Option<&EgressDest>,
+    v: &Verdict,
+    rule: Option<&ProcessRule>,
+) -> String {
+    match v {
+        Verdict::Blocked(entry) => format!("on the block list: {entry}"),
+        Verdict::Undeclared | Verdict::NoRule => format!("no rule for {process}"),
+        Verdict::Ech => "name is encrypted, cannot check".into(),
+        Verdict::Drift => match (dest, rule) {
+            (Some(d), Some(r)) if !r.allow_ports.is_empty() && !r.allow_ports.contains(&d.port) => {
+                format!("port {} is not in its rule", d.port)
+            }
+            _ => "new, not in its rule".into(),
+        },
+        _ => String::new(),
+    }
+}
 
-    if rows.is_empty() {
-        let msg = if app.ui.egress_filter_active.is_some() {
-            "No destinations match the filter.\n\nPress / to edit it, Esc to clear."
-        } else {
-            "No egress observed yet.\n\nTraffic to external hosts will appear here, grouped by \
-             process. SNI is read from the cleartext TLS/QUIC ClientHello — no decryption needed."
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .style(Style::default().fg(t.text_muted))
-                .block(widgets::panel_block(t)),
-            area,
-        );
-        return;
+/// How the policy came to allow it.
+fn matched(v: &Verdict) -> &'static str {
+    match v {
+        Verdict::Sni => "name",
+        Verdict::Ip => "address",
+        Verdict::Asn(_) => "network only",
+        _ => widgets::NO_VALUE,
+    }
+}
+
+/// When something was first seen, in the words a reader would use.
+pub(super) fn since(at: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(at).map_or(0, |d| d.as_secs());
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        _ => {
+            let zoned = |t| {
+                jiff::Timestamp::try_from(t)
+                    .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
+            };
+            match (zoned(at), zoned(now)) {
+                (Ok(a), Ok(n)) if a.date() == n.date() => a.strftime("today %H:%M").to_string(),
+                (Ok(a), Ok(n)) if a.year() == n.year() => a.strftime("%-d %b %H:%M").to_string(),
+                (Ok(a), _) => a.strftime("%-d %b %Y").to_string(),
+                _ => widgets::NO_VALUE.into(),
+            }
+        }
+    }
+}
+
+fn row_style(t: &crate::theme::Theme, selected: bool) -> Style {
+    if selected {
+        Style::default().bg(t.selection_bg)
+    } else {
+        Style::default()
+    }
+}
+
+fn right(text: String, color: Color) -> Cell<'static> {
+    Cell::from(Line::from(text).alignment(Alignment::Right)).style(Style::default().fg(color))
+}
+
+/// Columns by name, with the ones a narrow panel can do without dropped from
+/// the end of `spare`.
+struct Columns {
+    keep: Vec<bool>,
+    widths: Vec<Constraint>,
+    /// Columns the flexible one gets.
+    flex: usize,
+}
+
+fn columns(width: u16, fixed: &[u16], spare: &[usize], min_flex: u16) -> Columns {
+    let mut keep = vec![true; fixed.len()];
+    let used = |keep: &[bool]| -> u16 {
+        fixed
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(w, _)| w + 1)
+            .sum()
+    };
+    for &i in spare {
+        if used(&keep) + min_flex <= width {
+            break;
+        }
+        keep[i] = false;
+    }
+    let flex = width.saturating_sub(used(&keep));
+    // The flexible column is the one with no width of its own.
+    let widths = fixed
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(w, _)| Constraint::Length(if *w == 0 { flex } else { *w }))
+        .collect();
+    Columns {
+        keep,
+        widths,
+        flex: usize::from(flex),
+    }
+}
+
+impl Columns {
+    fn row<'a>(&self, cells: Vec<Cell<'a>>) -> Row<'a> {
+        Row::new(
+            cells
+                .into_iter()
+                .zip(&self.keep)
+                .filter(|(_, k)| **k)
+                .map(|(c, _)| c),
+        )
     }
 
-    let body = area.height.saturating_sub(3) as usize;
-    let selected = app
-        .ui
-        .scroll
-        .egress_scroll
-        .min(rows.len().saturating_sub(1));
-    let start = (selected + 1).saturating_sub(body.max(1));
-    let spark_w = 7usize;
+    fn header(&self, t: &crate::theme::Theme, names: &[&str]) -> Row<'static> {
+        self.row(
+            names
+                .iter()
+                .map(|n| {
+                    if matches!(*n, "sent" | "received") {
+                        right((*n).to_string(), t.text_muted)
+                    } else {
+                        Cell::from((*n).to_string()).style(Style::default().fg(t.text_muted))
+                    }
+                })
+                .collect(),
+        )
+    }
+}
 
-    let mut lines: Vec<Row> = Vec::new();
-    for (i, row) in rows.iter().enumerate().skip(start).take(body) {
-        let is_sel = i == selected;
-        let bg = if is_sel { t.selection_bg } else { t.bg };
-        lines.push(match row {
+fn render_review(f: &mut Frame, app: &App, area: Rect, rows: &[EgressRow<'_>], cursor: usize) {
+    let t = &app.theme;
+    let inner = widgets::Panel::new("to review")
+        .meta(match app.ui.egress_sort {
+            EgressSort::Risk => "most serious first".to_string(),
+            sort => format!("sort: {}", sort.label()),
+        })
+        .fit(area.width)
+        .render(f, t, area);
+    let table = inner.inner(Margin::new(1, 0));
+    // process, destination, owner, sent, received, first seen, why
+    let cols = columns(table.width, &[20, 0, 24, 9, 9, 14, 32], &[2, 5, 4, 6], 24);
+    let hint = has_hint(area, rows.len());
+    let w = window(area, hint, 0, rows.len(), cursor);
+    let now = SystemTime::now();
+    let body = (w.from..w.from + w.len).map(|i| {
+        let row = &rows[i];
+        let selected = i == cursor;
+        let (process, dest, own, out, received, first, why, verdict) = match row {
             EgressRow::Process {
                 profile,
                 dests,
                 bytes_out,
                 bytes_in,
-                activity,
                 worst,
                 collapsed,
+                ..
             } => {
-                let chevron = if *collapsed { "▶" } else { "▼" };
-                let (vcol, vtext) = verdict_style(t, worst, true);
-                let (age, live) = last_seen_age(profile, SystemTime::now());
-                // A process nobody has heard from is still worth listing —
-                // its baseline is what drift is measured against — but it is
-                // not what someone scanning this page is looking for.
-                let name_style = Style::default()
-                    .fg(if live { t.brand } else { t.text_muted })
-                    .bg(bg)
-                    .add_modifier(if live {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    });
-                Row::new(vec![
-                    Cell::from(format!("{chevron} {}", profile.process)).style(name_style),
-                    Cell::from(format!(
-                        "{dests} dest{}",
-                        if *dests == 1 { "" } else { "s" }
-                    ))
-                    .style(Style::default().fg(t.text_muted).bg(bg)),
-                    Cell::from(vol(*bytes_out)).style(Style::default().fg(t.tx_rate).bg(bg)),
-                    Cell::from(vol(*bytes_in)).style(Style::default().fg(t.rx_rate).bg(bg)),
-                    Cell::from(spark(activity, spark_w))
-                        .style(Style::default().fg(t.text_secondary).bg(bg)),
-                    Cell::from(age).style(
-                        Style::default()
-                            .fg(if live { t.status_good } else { t.text_muted })
-                            .bg(bg),
-                    ),
-                    Cell::from(vtext).style(Style::default().fg(vcol).bg(bg)),
-                ])
+                let new: Vec<&EgressDest> = profile.dests.values().collect();
+                let owners: std::collections::BTreeSet<String> =
+                    new.iter().map(|d| owner(d)).collect();
+                (
+                    format!("{} {}", if *collapsed { "▶" } else { "▼" }, profile.process),
+                    format!("{dests} destinations"),
+                    match owners.len() {
+                        1 => owners.into_iter().next().unwrap_or_default(),
+                        n => format!("{n} networks"),
+                    },
+                    *bytes_out,
+                    *bytes_in,
+                    new.iter()
+                        .map(|d| d.first_seen)
+                        .min()
+                        .map_or_else(String::new, |at| since(at, now)),
+                    why(&profile.process, None, worst, None),
+                    worst,
+                )
             }
             EgressRow::Dest {
+                process,
                 label,
                 dest,
                 verdict,
-                ..
-            } => {
-                // host:port in one cell — the form everyone reads. The IP is
-                // only shown when it adds something, i.e. when the label is
-                // a name rather than the address itself.
-                let endpoint = format!("    {}:{}", label, dest.port);
-                let (vcol, vtext) = verdict_style(t, verdict, false);
-                Row::new(vec![
-                    Cell::from(endpoint).style(Style::default().fg(t.text_primary).bg(bg)),
-                    Cell::from(if dest.last_ip == *label {
-                        String::new()
-                    } else {
-                        dest.last_ip.clone()
-                    })
-                    .style(Style::default().fg(t.text_muted).bg(bg)),
-                    Cell::from(vol(dest.bytes_out)).style(Style::default().fg(t.tx_rate).bg(bg)),
-                    Cell::from(vol(dest.bytes_in)).style(Style::default().fg(t.rx_rate).bg(bg)),
-                    Cell::from(spark(
-                        &dest.activity.iter().copied().collect::<Vec<_>>(),
-                        spark_w,
-                    ))
-                    .style(Style::default().fg(t.text_secondary).bg(bg)),
-                    Cell::from(dwell(dest.count))
-                        .style(Style::default().fg(t.text_secondary).bg(bg)),
-                    Cell::from(vtext).style(Style::default().fg(vcol).bg(bg)),
-                ])
-            }
-        });
-    }
-
-    let header = Row::new(vec![
-        "process / destination",
-        "ip",
-        "out",
-        "in",
-        "activity",
-        "active",
-        "policy",
-    ])
-    .style(Style::default().fg(t.key_hint).bold());
-
-    let shown = lines.len();
-    let right = format!(
-        " {}–{} of {}  sort: {}{} ",
-        (start + 1).min(rows.len()),
-        start + shown,
-        rows.len(),
-        app.ui.egress_sort.label(),
-        app.ui
-            .egress_filter_active
-            .as_deref()
-            .map(|x| format!("  filter:\"{x}\""))
-            .unwrap_or_default()
-    );
-
-    f.render_widget(
-        Table::new(
-            lines,
-            [
-                Constraint::Min(34),    // process / destination
-                Constraint::Length(16), // IP
-                Constraint::Length(9),  // out
-                Constraint::Length(9),  // in
-                Constraint::Length(8),  // activity
-                Constraint::Length(7),  // active
-                // 12 fits the longest verdict, `✗ undeclared` — at 11 it
-                // rendered as "✗ undeclare", which reads as a rendering bug
-                // on the column whose whole job is to be believed.
-                Constraint::Length(12), // policy
-            ],
-        )
-        .header(header)
-        .block(
-            widgets::panel_block(t)
-                .title_top(summary_line(app, &rows))
-                .title_top(
-                    Line::from(Span::styled(right, Style::default().fg(t.text_muted)))
-                        .right_aligned(),
-                ),
-        ),
-        area,
-    );
-}
-
-/// Colour + text for a verdict. `~ asn` and `— no rule` are deliberately
-/// styled as warnings rather than neutral: both mean "admitted without
-/// really being checked", which a tick would hide.
-fn verdict_style(t: &crate::theme::Theme, v: &Verdict, rollup: bool) -> (Color, String) {
-    match v {
-        Verdict::Sni | Verdict::Ip => (t.status_good, v.label().to_string()),
-        Verdict::Asn(org) => (
-            t.status_warn,
-            if rollup {
-                "⚠ asn-wide".to_string()
+                lone,
+            } => (
+                if *lone {
+                    format!("  {process}")
+                } else {
+                    String::new()
+                },
+                format!("{label}:{}", dest.port),
+                owner(dest),
+                dest.bytes_out,
+                dest.bytes_in,
+                since(dest.first_seen, now),
+                if *lone {
+                    why(
+                        process,
+                        Some(dest),
+                        verdict,
+                        app.egress_profiler.declared_rule(process),
+                    )
+                } else {
+                    String::new()
+                },
+                verdict,
+            ),
+            // Only ever in the other list.
+            EgressRow::Earlier { .. } => return Row::default(),
+        };
+        let serious = matches!(
+            verdict,
+            Verdict::Blocked(_) | Verdict::Drift | Verdict::Undeclared
+        );
+        cols.row(vec![
+            Cell::from(truncate(&process, 20).to_string())
+                .style(Style::default().fg(t.text_primary).bold()),
+            Cell::from(truncate(&dest, cols.flex).to_string())
+                .style(Style::default().fg(t.text_primary)),
+            Cell::from(truncate(&own, 24).to_string()).style(Style::default().fg(t.text_muted)),
+            right(vol(out), t.tx_rate),
+            right(vol(received), t.rx_rate),
+            Cell::from(format!(" {first}")).style(Style::default().fg(t.text_muted)),
+            Cell::from(truncate(&why, 32).to_string()).style(Style::default().fg(if serious {
+                t.status_error
             } else {
-                format!("~ {}", truncate(org, 9))
-            },
-        ),
-        Verdict::Ech => (t.status_warn, v.label().to_string()),
-        Verdict::Blocked(_) => (t.status_error, v.label().to_string()),
-        Verdict::Drift => (t.status_error, v.label().to_string()),
-        Verdict::NoRule => (t.status_warn, v.label().to_string()),
-        // A finding, not a gap — the policy said it was complete.
-        Verdict::Undeclared => (t.status_error, v.label().to_string()),
-        Verdict::NoPolicy => (t.text_muted, v.label().to_string()),
+                t.status_warn
+            })),
+        ])
+        .style(row_style(t, selected))
+    });
+    f.render_widget(
+        Table::new(body, cols.widths.clone()).header(cols.header(
+            t,
+            &[
+                "  process",
+                "destination",
+                "owner",
+                "sent",
+                "received",
+                " first seen",
+                "why",
+            ],
+        )),
+        table,
+    );
+    if hint {
+        f.render_widget(
+            Paragraph::new(
+                "  Allow the ones you expect with ↵. Anything after that shows up here as new.",
+            )
+            .style(Style::default().fg(t.text_muted)),
+            Rect::new(table.x, inner.bottom() - 1, table.width, 1),
+        );
     }
 }
 
-fn render_detail(f: &mut Frame, app: &App, area: Rect) {
+fn render_allowed(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    all: &[EgressRow<'_>],
+    split: usize,
+    cursor: usize,
+) {
     let t = &app.theme;
-    let rows = visible_rows(app);
-    let sel = app
-        .ui
-        .scroll
-        .egress_scroll
-        .min(rows.len().saturating_sub(1));
-    let block = widgets::panel_block(t).title(" detail ");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let rows = &all[split..];
+    let policy = app.egress_profiler.has_policy();
+    let programs = rows
+        .iter()
+        .filter(|r| matches!(r, EgressRow::Process { .. }))
+        .count();
+    let dests: usize = rows
+        .iter()
+        .map(|r| match r {
+            EgressRow::Process { dests, .. } => *dests,
+            _ => 0,
+        })
+        .sum();
+    let mut meta = format!(
+        "{} · {}",
+        widgets::plural(programs, "program"),
+        widgets::plural(dests, "destination")
+    );
+    if let Some(filter) = app.ui.egress_filter_active.as_deref() {
+        meta.push_str(&format!(" · filter \"{filter}\""));
+    }
+    let inner = widgets::Panel::new(if policy { "allowed" } else { "seen" })
+        .meta(meta)
+        .fit(area.width)
+        .render(f, t, area);
+    let table = inner.inner(Margin::new(1, 0));
+    let activity_span =
+        app.graph_span(app.refresh_interval() * crate::collectors::egress::ACTIVITY_SAMPLES as u32);
+    let recent = format!("{} sent", widgets::last(activity_span.at(app.graph_now())));
+    // The graph takes a third of what a wide terminal leaves over.
+    let activity_w = 20 + table.width.saturating_sub(130) / 3;
+    // process, destination, matched by, sent, received, last seen, activity
+    let cols = columns(
+        table.width,
+        &[20, 0, 13, 9, 9, 12, activity_w],
+        &[6, 4, 5, 2],
+        24,
+    );
+    let w = window(area, false, split, rows.len(), cursor);
+    let now = SystemTime::now();
+    let mut graphs: Vec<(u16, Vec<u64>)> = Vec::new();
+    let body: Vec<Row> = (w.from..w.from + w.len)
+        .enumerate()
+        .map(|(line, i)| {
+            let selected = i == cursor;
+            let (process, dest, by, out, received, seen, activity, verdict) = match &all[i] {
+                EgressRow::Process {
+                    profile,
+                    dests,
+                    bytes_out,
+                    bytes_in,
+                    activity,
+                    collapsed,
+                    ..
+                } => (
+                    format!("{} {}", if *collapsed { "▶" } else { "▼" }, profile.process),
+                    if *collapsed {
+                        widgets::plural(*dests, "destination")
+                    } else {
+                        String::new()
+                    },
+                    "",
+                    *bytes_out,
+                    *bytes_in,
+                    last_seen_age(profile.last_seen, now),
+                    if *collapsed {
+                        activity.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    None,
+                ),
+                EgressRow::Dest {
+                    label,
+                    dest,
+                    verdict,
+                    ..
+                } => (
+                    String::new(),
+                    format!("{label}:{}", dest.port),
+                    matched(verdict),
+                    dest.bytes_out,
+                    dest.bytes_in,
+                    last_seen_age(dest.last_seen, now),
+                    dest.activity.iter().copied().collect(),
+                    Some(verdict),
+                ),
+                EgressRow::Earlier { hidden } => {
+                    // Written across the columns once the table is down.
+                    graphs.push((line as u16, Vec::new()));
+                    let _ = hidden;
+                    return Row::new([Cell::default()]).style(row_style(t, selected));
+                }
+            };
+            let (age, live) = seen;
+            if !activity.is_empty() {
+                graphs.push((line as u16, activity));
+            }
+            let quiet = if live { t.text_primary } else { t.text_muted };
+            cols.row(vec![
+                Cell::from(truncate(&process, 20).to_string())
+                    .style(Style::default().fg(quiet).bold()),
+                Cell::from(truncate(&dest, cols.flex).to_string())
+                    .style(Style::default().fg(quiet)),
+                Cell::from(by).style(Style::default().fg(match verdict {
+                    Some(Verdict::Asn(_)) => t.status_warn,
+                    _ => t.text_muted,
+                })),
+                right(vol(out), t.tx_rate),
+                right(vol(received), t.rx_rate),
+                Cell::from(format!(" {age}{}", if age == "now" { "" } else { " ago" }))
+                    .style(Style::default().fg(t.text_muted)),
+                Cell::default(),
+            ])
+            .style(row_style(t, selected))
+        })
+        .collect();
+    let names = [
+        "  process",
+        "destination",
+        if policy { "matched by" } else { "" },
+        "sent",
+        "received",
+        " last seen",
+        &recent,
+    ];
+    f.render_widget(
+        Table::new(body, cols.widths.clone()).header(cols.header(t, &names)),
+        table,
+    );
+    let first_row = table.y + 1;
+    for (line, activity) in graphs {
+        let y = first_row + line;
+        if activity.is_empty() {
+            let hidden = hidden_history_count(app);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("▶ earlier sessions", Style::default().fg(t.text_secondary)),
+                    Span::styled(
+                        format!(
+                            "  {} not seen since netwatch started",
+                            widgets::plural(hidden, "program")
+                        ),
+                        Style::default().fg(t.text_muted),
+                    ),
+                ])),
+                Rect::new(table.x, y, table.width, 1),
+            );
+        } else if cols.keep[6] {
+            let trace = crate::graph::Trace::single(
+                app.graph_now(),
+                activity_span,
+                usize::from(activity_w) * crate::graph::samples_per_column(app.graph_style),
+                app.tick_signal(activity),
+                |v| v.iter().copied().max().unwrap_or(0),
+            );
+            crate::graph::show_trace(
+                f.buffer_mut(),
+                Rect::new(table.right() - activity_w, y, activity_w, 1),
+                &trace,
+                0,
+                app.graph_style,
+                t.tx_rate,
+                app.graph_opts(),
+            );
+        }
+    }
+    if rows.is_empty() {
+        let text = if app.ui.egress_filter_active.is_some() {
+            "No destination matches the filter. / edits it, Esc clears it."
+        } else if split > 0 {
+            "Nothing seen this session is in the policy yet."
+        } else {
+            "Nothing has left this machine yet. Programs appear here with where they connect, \
+             named from the TLS or QUIC hello without decrypting anything."
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(t.text_muted))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            Rect::new(
+                table.x + 2,
+                table.y + 1,
+                table.width.saturating_sub(2),
+                table.height.saturating_sub(1),
+            ),
+        );
+    }
+}
 
-    let Some(row) = rows.get(sel) else { return };
-    let lines: Vec<Line> = match row {
-        EgressRow::Process {
+/// The selected destination, or program, whole: the lists cut long names.
+fn render_detail(f: &mut Frame, app: &App, area: Rect, row: Option<&EgressRow<'_>>) {
+    let t = &app.theme;
+    let now = SystemTime::now();
+    let (title, meta, lines) = match row {
+        Some(EgressRow::Process {
             profile,
             dests,
             bytes_out,
             bytes_in,
-            worst,
+            review,
             ..
-        } => vec![
-            kv(t, "process", profile.process.clone()),
-            kv(t, "destinations", format!("{dests}")),
-            kv(
-                t,
-                "volume",
-                format!("{} out · {} in", vol(*bytes_out), vol(*bytes_in)),
-            ),
-            kv(t, "worst verdict", worst.label().to_string()),
-        ],
-        EgressRow::Dest {
+        }) => {
+            // The ones the row counts, not the program's others in the list above.
+            let mut biggest: Vec<&EgressDest> = profile
+                .dests
+                .values()
+                .filter(|d| to_review(&app.egress_profiler.verdict(&profile.process, d)) == *review)
+                .collect();
+            biggest.sort_by_key(|d| std::cmp::Reverse((d.bytes_out + d.bytes_in, d.count)));
+            let mut lines = vec![
+                kv(t, "destinations", dests.to_string()),
+                kv(t, "sent", vol(*bytes_out)),
+                kv(t, "received", vol(*bytes_in)),
+                kv(t, "last seen", since(profile.last_seen, now)),
+                Line::default(),
+            ];
+            lines.extend(biggest.iter().map(|d| {
+                let name = d.sni.as_deref().unwrap_or(&d.last_ip);
+                Line::from(vec![
+                    Span::styled(
+                        format!("{name}:{}", d.port),
+                        Style::default().fg(t.text_secondary),
+                    ),
+                    Span::styled(
+                        match owner(d) {
+                            who if who == widgets::NO_VALUE => String::new(),
+                            who => format!("  {who}"),
+                        },
+                        Style::default().fg(t.text_muted),
+                    ),
+                ])
+            }));
+            (profile.process.clone(), String::new(), lines)
+        }
+        Some(EgressRow::Dest {
+            process,
             label,
             dest,
             verdict,
             ..
-        } => {
-            // The whole point of the pane: the untruncated name.
-            let mut v = vec![
-                kv(t, "destination", format!("{}:{}", label, dest.port)),
+        }) => {
+            let open = app
+                .connection_collector
+                .connections()
+                .iter()
+                .filter(|c| {
+                    c.process_name.as_deref() == Some(*process)
+                        && crate::app::addr_parts(&c.remote_addr)
+                            == (
+                                Some(dest.last_ip.as_str()),
+                                Some(dest.port.to_string().as_str()),
+                            )
+                })
+                .count();
+            let name_from = match (&dest.sni, dest.http_host, dest.ech) {
+                (Some(_), true, _) => "http host header",
+                (Some(_), false, _) => "tls or quic hello",
+                (None, _, true) => "hidden: the hello is encrypted",
+                (None, _, false) => "no name seen",
+            };
+            let mut lines = vec![
                 kv(
                     t,
                     "address",
-                    format!(
-                        "{}{}",
-                        if dest.last_ip.is_empty() {
-                            "—"
-                        } else {
-                            &dest.last_ip
-                        },
-                        dest.asn_org
-                            .as_deref()
-                            .map(|a| format!("   ASN  {a}"))
-                            .unwrap_or_default()
-                    ),
+                    if dest.last_ip.is_empty() {
+                        widgets::NO_VALUE.into()
+                    } else {
+                        format!("{} port {}", dest.last_ip, dest.port)
+                    },
                 ),
-                kv(
-                    t,
-                    "volume",
-                    format!("{} out · {} in", vol(dest.bytes_out), vol(dest.bytes_in)),
-                ),
-                kv(
-                    t,
-                    "active",
-                    format!(
-                        "{}   ECH  {}",
-                        dwell(dest.count),
-                        if dest.ech { "yes" } else { "no" }
-                    ),
-                ),
+                kv(t, "name from", name_from.into()),
+                kv(t, "owner", owner(dest)),
+                kv(t, "first seen", since(dest.first_seen, now)),
+                kv(t, "last seen", since(dest.last_seen, now)),
+                kv(t, "open now", widgets::plural(open, "connection")),
+                kv(t, "sent", vol(dest.bytes_out)),
+                kv(t, "received", vol(dest.bytes_in)),
             ];
-            v.push(match verdict {
-                Verdict::Asn(org) => Line::from(vec![
-                    Span::styled(
-                        format!("{:<14}", "verdict"),
-                        Style::default().fg(t.text_muted),
-                    ),
-                    Span::styled(
-                        format!("~ asn — admitted by autonomous system \"{org}\", not by name."),
-                        Style::default().fg(t.status_warn),
-                    ),
-                ]),
-                other => kv(t, "verdict", other.label().to_string()),
+            lines.push(Line::default());
+            let rule = app.egress_profiler.declared_rule(process);
+            lines.push(match verdict {
+                Verdict::Asn(org) => Line::styled(
+                    format!("Allowed because {org} runs it. So is everything else there."),
+                    Style::default().fg(t.status_warn),
+                ),
+                Verdict::Sni | Verdict::Ip => Line::styled(
+                    format!("Allowed by {} in the rule for {process}.", matched(verdict)),
+                    Style::default().fg(t.text_muted),
+                ),
+                Verdict::NoPolicy => Line::default(),
+                v => Line::styled(
+                    why(process, Some(dest), v, rule),
+                    Style::default().fg(t.text_primary),
+                ),
             });
-            v
+            (label.to_string(), process.to_string(), lines)
         }
+        Some(EgressRow::Earlier { hidden }) => (
+            "earlier sessions".to_string(),
+            String::new(),
+            vec![
+                Line::raw(format!(
+                    "{} seen before, not since netwatch started.",
+                    widgets::plural(*hidden, "program")
+                )),
+                Line::styled(
+                    "They stay in the record that new traffic is compared with.",
+                    Style::default().fg(t.text_muted),
+                ),
+                Line::default(),
+                Line::from(widgets::hint_spans(
+                    t,
+                    &[widgets::hint("space", "show them")],
+                )),
+            ],
+        ),
+        None => ("detail".to_string(), String::new(), Vec::new()),
     };
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(t.bg)),
-        inner,
-    );
+    let room = usize::from(area.width.saturating_sub(8)).saturating_sub(meta.len());
+    let mut panel = widgets::Panel::new(truncate(&title, room).to_string());
+    if !meta.is_empty() {
+        panel = panel.meta(meta);
+    }
+    let inner = panel.fit(area.width).render(f, t, area);
+    f.render_widget(Paragraph::new(lines), inner.inner(Margin::new(1, 0)));
 }
 
 fn kv(t: &crate::theme::Theme, k: &str, v: String) -> Line<'static> {
@@ -993,35 +1406,211 @@ fn kv(t: &crate::theme::Theme, k: &str, v: String) -> Line<'static> {
     ])
 }
 
-fn render_warnings(f: &mut Frame, app: &App, area: Rect) {
+/// The program's rule as `↵` would leave it, new lines marked `+`.
+fn render_change(f: &mut Frame, app: &App, area: Rect, row: Option<&EgressRow<'_>>) {
     let t = &app.theme;
-    let block = widgets::panel_block(t)
-        .border_style(Style::default().fg(t.status_error))
-        .title(" Recent drift ");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let lines: Vec<Line> = app
-        .egress_profiler
-        .recent_violations()
-        .take(inner.height as usize)
-        .map(|v| {
-            Line::from(vec![
-                Span::styled(
-                    format!("{:<20}", truncate(&v.process, 20)),
-                    Style::default().fg(t.text_primary),
-                ),
-                Span::styled(
-                    format!("{}:{}  ", truncate(&v.dest, 34), v.port),
-                    Style::default().fg(t.status_error),
-                ),
-                Span::styled(v.reason.clone(), Style::default().fg(t.text_muted)),
-            ])
+    let path = crate::collectors::egress::default_policy_path()
+        .map(|p| {
+            match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(|r| r.to_path_buf())) {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => p.display().to_string(),
+            }
         })
-        .collect();
-    f.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(t.bg)),
-        inner,
+        .unwrap_or_default();
+    let inner = widgets::Panel::new("what allowing it changes")
+        .meta(path)
+        .fit(area.width)
+        .render(f, t, area)
+        .inner(Margin::new(1, 0));
+    let Some(proposal) = proposal(app) else {
+        return;
+    };
+    let muted = Style::default().fg(t.text_muted);
+    let declared = app.egress_profiler.declared_rule(&proposal.process);
+    let (lines, added) = change_lines(t, &proposal, declared, usize::from(inner.height));
+    let mut lines = lines;
+    lines.push(Line::default());
+    let blocked = matches!(
+        row,
+        Some(EgressRow::Dest {
+            verdict: Verdict::Blocked(_),
+            ..
+        })
     );
+    if blocked {
+        lines.push(Line::styled(
+            "A block entry covers it. Allowing it does not lift that: edit the file.",
+            Style::default().fg(t.status_warn),
+        ));
+    } else if added == 0 {
+        lines.push(Line::styled(
+            "Nothing to add: the rule has all of it.",
+            muted,
+        ));
+    } else {
+        let what = match &proposal.dest {
+            Some(_) => "allow this destination".to_string(),
+            None => format!("allow all {} has done", proposal.process),
+        };
+        lines.push(Line::from(widgets::hint_spans(t, &[("↵".into(), what)])));
+        let others = match row {
+            Some(EgressRow::Dest { .. }) if declared.is_none() => app
+                .egress_profiler
+                .profiles_ref()
+                .iter()
+                .find(|p| p.process == proposal.process)
+                .map_or(0, |p| p.dests.len().saturating_sub(1)),
+            _ => 0,
+        };
+        if others > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "This is its first rule, so {} will show as new.",
+                    widgets::plural(others, "other destination")
+                ),
+                muted,
+            ));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The rule as TOML and how many entries are new. Entries already there give
+/// way first when it is longer than `height`.
+fn change_lines(
+    t: &crate::theme::Theme,
+    proposal: &Proposal,
+    declared: Option<&ProcessRule>,
+    height: usize,
+) -> (Vec<Line<'static>>, usize) {
+    const PORTS: &str = "allow_ports";
+    let old = declared.cloned().unwrap_or_default();
+    let quoted = |v: &[String]| v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+    let ports = |v: &[u16]| v.iter().map(u16::to_string).collect::<Vec<_>>();
+    let new = &proposal.rule;
+    let lists = [
+        ("allow_sni", quoted(&old.allow_sni), quoted(&new.allow_sni)),
+        ("allow_ip", quoted(&old.allow_ip), quoted(&new.allow_ip)),
+        ("allow_asn", quoted(&old.allow_asn), quoted(&new.allow_asn)),
+        (PORTS, ports(&old.allow_ports), ports(&new.allow_ports)),
+    ]
+    .map(|(key, had, wants)| {
+        let add: Vec<String> = wants.into_iter().filter(|w| !had.contains(w)).collect();
+        (key, had, add)
+    });
+    let added: usize = lists.iter().map(|(_, _, add)| add.len()).sum();
+    let muted = Style::default().fg(t.text_muted);
+    let plus = Style::default().fg(t.brand).bold();
+    let name = &proposal.process;
+    let bare = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let head = if bare {
+        format!("[process.{name}]")
+    } else {
+        format!("[process.{name:?}]")
+    };
+    let mark = |new: bool| {
+        if new {
+            Span::styled("+ ", plus)
+        } else {
+            Span::raw("  ")
+        }
+    };
+    let mut lines = vec![Line::from(vec![
+        mark(declared.is_none()),
+        Span::styled(head, Style::default().fg(t.text_secondary)),
+    ])];
+    let shown: Vec<_> = lists
+        .iter()
+        .filter(|(_, had, add)| !had.is_empty() || !add.is_empty())
+        .collect();
+    // The heading, two lines a list with additions, one without, and the four
+    // under the rule.
+    let frame: usize = 5 + shown
+        .iter()
+        .map(|(key, _, add)| {
+            if add.is_empty() || *key == PORTS {
+                1
+            } else {
+                2
+            }
+        })
+        .sum::<usize>();
+    let mut room = height.saturating_sub(frame);
+    for (key, had, add) in shown {
+        if add.is_empty() {
+            // Unchanged: one line is enough.
+            lines.push(Line::from(vec![
+                mark(false),
+                Span::styled(format!("{key} = [ {} already ]", had.len()), muted),
+            ]));
+            continue;
+        }
+        if *key == PORTS {
+            // Numbers fit on the one line.
+            let had: String = had.iter().map(|p| format!("{p}, ")).collect();
+            lines.push(Line::from(vec![
+                mark(true),
+                Span::raw(format!("{key} = [ ")),
+                Span::styled(had, muted),
+                Span::styled(add.join(", "), Style::default().fg(t.text_primary)),
+                Span::raw(" ]"),
+            ]));
+            continue;
+        }
+        lines.push(Line::from(vec![
+            mark(false),
+            Span::raw(format!("{key} = [")),
+        ]));
+        let news = add.len().min(room.max(1));
+        room = room.saturating_sub(news);
+        let olds = if had.len() <= room {
+            had.len()
+        } else {
+            room.saturating_sub(1)
+        };
+        room = room.saturating_sub(olds);
+        for entry in had.iter().take(olds) {
+            lines.push(Line::from(vec![
+                mark(false),
+                Span::styled(format!("  {entry},"), muted),
+            ]));
+        }
+        if olds < had.len() && room > 0 {
+            room -= 1;
+            lines.push(Line::from(vec![
+                mark(false),
+                Span::styled(
+                    format!("  … {} more already there", had.len() - olds),
+                    muted,
+                ),
+            ]));
+        }
+        for (i, entry) in add.iter().take(news).enumerate() {
+            let cut = i + 1 == news && news < add.len();
+            lines.push(Line::from(if cut {
+                vec![
+                    mark(true),
+                    Span::styled(
+                        match i {
+                            0 => format!("  {} new", add.len()),
+                            _ => format!("  … and {} more", add.len() - i),
+                        },
+                        plus,
+                    ),
+                ]
+            } else {
+                vec![
+                    mark(true),
+                    Span::styled(format!("  {entry},"), Style::default().fg(t.text_primary)),
+                ]
+            }));
+        }
+        lines.push(Line::from(vec![mark(false), Span::raw("]")]));
+    }
+    (lines, added)
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -1117,9 +1706,9 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     actions.extend(widgets::hint_spans(
         t,
         &[
-            widgets::hint("↵", "add to policy"),
+            widgets::hint("↵", "allow"),
             widgets::hint("x", "remove from policy"),
-            widgets::hint("P", "add all"),
+            widgets::hint("P", "allow all"),
             widgets::hint("e", "export"),
         ],
     ));
@@ -1148,18 +1737,10 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             actions.push(Span::styled(text, Style::default().fg(color)));
         }
     } else {
-        let legend = vec![
-            Span::styled("~ asn", Style::default().fg(t.status_warn)),
-            Span::styled(
-                " allowed by network, not by name   ",
-                Style::default().fg(t.text_muted),
-            ),
-            Span::styled("—", Style::default().fg(t.status_warn)),
-            Span::styled(
-                " no policy rule covers it",
-                Style::default().fg(t.text_muted),
-            ),
-        ];
+        let legend = vec![Span::styled(
+            "netwatch only warns, it never blocks",
+            Style::default().fg(t.text_muted),
+        )];
         let legend_w = line_width(&legend);
         if avail > used + legend_w + 4 {
             actions.push(Span::raw(" ".repeat(avail - used - legend_w - 1)));
@@ -1181,27 +1762,9 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::{last_seen_age, seen_this_session, tally, EgressRow, Tally, LIVE_WITHIN_SECS};
-    use crate::collectors::egress::{EgressDest, EgressProfile, Verdict};
-    use std::collections::VecDeque;
+    use super::{last_seen_age, seen_this_session, LIVE_WITHIN_SECS};
+    use crate::collectors::egress::EgressProfile;
     use std::time::SystemTime;
-
-    fn dest(sni: &str) -> EgressDest {
-        EgressDest {
-            sni: Some(sni.to_string()),
-            asn_org: None,
-            port: 443,
-            last_ip: "203.0.113.5".into(),
-            ech: false,
-            http_host: false,
-            first_seen: SystemTime::UNIX_EPOCH,
-            last_seen: SystemTime::UNIX_EPOCH,
-            count: 1,
-            bytes_out: 0,
-            bytes_in: 0,
-            activity: VecDeque::new(),
-        }
-    }
 
     fn profile_last_seen(secs_ago: u64) -> EgressProfile {
         EgressProfile {
@@ -1246,22 +1809,22 @@ mod tests {
         // like the browser sending right now.
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         assert_eq!(
-            last_seen_age(&profile_last_seen(0), now),
+            last_seen_age(profile_last_seen(0).last_seen, now),
             ("now".into(), true)
         );
         assert_eq!(
-            last_seen_age(&profile_last_seen(30), now),
+            last_seen_age(profile_last_seen(30).last_seen, now),
             ("30s".into(), true)
         );
         assert_eq!(
-            last_seen_age(&profile_last_seen(LIVE_WITHIN_SECS), now),
+            last_seen_age(profile_last_seen(LIVE_WITHIN_SECS).last_seen, now),
             ("2m".into(), true),
             "a process between bursts is still live"
         );
-        let (label, live) = last_seen_age(&profile_last_seen(3600), now);
+        let (label, live) = last_seen_age(profile_last_seen(3600).last_seen, now);
         assert_eq!(label, "1h");
         assert!(!live, "an hour of silence is not live");
-        let (label, live) = last_seen_age(&profile_last_seen(86_400 * 3), now);
+        let (label, live) = last_seen_age(profile_last_seen(86_400 * 3).last_seen, now);
         assert_eq!(label, "3d");
         assert!(!live);
     }
@@ -1274,42 +1837,14 @@ mod tests {
             dests: Default::default(),
             last_seen: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
         };
-        assert_eq!(last_seen_age(&future, now), ("now".into(), true));
+        assert_eq!(last_seen_age(future.last_seen, now), ("now".into(), true));
     }
 
-    /// A drift row must be counted by the summary.
-    ///
-    /// It was not. `Tally` counted undeclared, unchecked and ASN-wide but not
-    /// drift, so a screen whose only finding was drift rendered a green
-    /// "all precise" directly above a red `✗ drift` row — the summary
-    /// contradicting the detail it summarises. Caught while recording the
-    /// README demo, which is a poor substitute for a test, hence this one.
+    /// The picker marks `DEFAULT_SORT` as the current order and the table is
+    /// drawn in `EgressSort::default()`, so they have to be the same one.
     #[test]
-    fn tally_counts_drift_and_withholds_all_precise() {
-        let ok = dest("ok.example.com");
-        let bad = dest("new.example.com");
-        let rows = vec![
-            EgressRow::Dest {
-                process: "curl",
-                label: "ok.example.com",
-                dest: &ok,
-                verdict: Verdict::Sni,
-            },
-            EgressRow::Dest {
-                process: "curl",
-                label: "new.example.com",
-                dest: &bad,
-                verdict: Verdict::Drift,
-            },
-        ];
-        let t: Tally = tally(&rows);
-        assert_eq!(t.drift, 1, "drift row was not counted");
-        assert_eq!(t.undeclared, 0);
-        assert_eq!(t.no_rule, 0);
-        assert_eq!(t.asn_wide, 0);
-        // "all precise" renders only when every counter is zero, so a
-        // non-zero drift count is exactly what suppresses it.
-        assert!(t.drift > 0);
+    fn the_default_order_is_the_one_the_picker_marks() {
+        assert_eq!(EgressSort::ALL[DEFAULT_SORT.column], EgressSort::default());
     }
 
     /// The sort picker hands back an index into `COLUMNS`; `app.rs` turns that
@@ -1335,37 +1870,178 @@ mod tests {
     }
     use super::*;
 
-    /// The tab counts what the policy ignored, in the panel title as well because
-    /// the header row is cut off in most terminals, and neither calls the policy
-    /// precise: a rule with a typo in it can admit traffic.
+    fn policy(rules: &[(&str, ProcessRule)]) -> crate::collectors::egress::EgressPolicy {
+        let mut policy = crate::collectors::egress::EgressPolicy::default();
+        for (name, rule) in rules {
+            policy.process.insert(name.to_string(), rule.clone());
+        }
+        policy
+    }
+
+    /// claude has a rule for one of its two names, curl one destination and no
+    /// rule, firefox two and no rule.
+    fn app_with_traffic() -> App {
+        let mut app = App::prepare_with_config(crate::config::NetwatchConfig::default());
+        let mut p = crate::collectors::egress::EgressProfiler::new();
+        let now = SystemTime::now() + std::time::Duration::from_secs(1);
+        for (process, name, ip) in [
+            ("claude", "api.example.net", "192.0.2.1"),
+            ("claude", "telemetry.example.net", "192.0.2.2"),
+            ("curl", "mirror.example.net", "192.0.2.3"),
+            ("firefox", "a.example.org", "192.0.2.4"),
+            ("firefox", "b.example.org", "192.0.2.5"),
+        ] {
+            p.record_for_test(process, ip, 443, Some(name.into()), now);
+        }
+        p.set_policy(Some(policy(&[(
+            "claude",
+            ProcessRule {
+                allow_sni: vec!["api.example.net".into()],
+                ..Default::default()
+            },
+        )])));
+        app.egress_profiler = p;
+        app.ui.egress_collapsed.expand_all();
+        app
+    }
+
+    fn names(app: &App) -> (Vec<String>, usize) {
+        let (rows, split) = listed(app);
+        let names = rows
+            .iter()
+            .map(|r| match r {
+                EgressRow::Process { profile, .. } => profile.process.clone(),
+                EgressRow::Dest { process, label, .. } => format!("{process} {label}"),
+                EgressRow::Earlier { .. } => "earlier".into(),
+            })
+            .collect();
+        (names, split)
+    }
+
+    /// What the policy does not cover is first, a program with no rule as one
+    /// row, and `↵` offers what the row says.
     #[test]
-    fn a_policy_with_unknown_keys_is_counted_and_not_called_precise() {
+    fn what_the_policy_does_not_cover_is_listed_to_review() {
+        let mut app = app_with_traffic();
+        let (rows, split) = names(&app);
+        assert_eq!(
+            rows[..split],
+            [
+                "claude telemetry.example.net",
+                "curl mirror.example.net",
+                "firefox"
+            ]
+            .map(String::from)
+        );
+        assert_eq!(rows[split..], ["claude", "claude api.example.net"]);
+        let summary: String = summary_line(&app, &visible_rows(&app))
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            summary.contains("3 to review")
+                && summary.contains("1 new destination, 2 programs with no rule"),
+            "{summary}"
+        );
+
+        // One destination is offered alone, a program whole.
+        let one = proposal(&app).unwrap();
+        assert_eq!(one.rule.allow_sni, ["telemetry.example.net"]);
+        app.ui.scroll.egress_scroll = 2;
+        let all = proposal(&app).unwrap();
+        assert_eq!(all.rule.allow_sni, ["a.example.org", "b.example.org"]);
+
+        toggle_fold(&mut app);
+        assert_eq!(names(&app).1, 5, "firefox opened to its two destinations");
+        app.ui.scroll.egress_scroll = 4;
+        toggle_fold(&mut app);
+        assert_eq!(app.ui.scroll.egress_scroll, 2, "back on firefox");
+        assert_eq!(names(&app).1, 3);
+    }
+
+    /// Without a policy nothing is to review: the one list says what was seen.
+    #[test]
+    fn without_a_policy_there_is_nothing_to_review() {
+        let mut app = app_with_traffic();
+        app.egress_profiler.set_policy(None);
+        assert_eq!(names(&app).1, 0);
+        assert!(names(&app).0.len() >= 8);
+    }
+
+    /// A click lands on the row drawn under it, in both lists.
+    #[test]
+    fn a_click_finds_the_row_that_was_drawn() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let app = app_with_traffic();
+        let area = Rect::new(0, 0, 145, 42);
+        let mut terminal = Terminal::new(TestBackend::new(145, 42)).unwrap();
+        terminal.draw(|f| render(f, &app, area)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows = names(&app).0;
+        let mut hit = Vec::new();
+        for y in 0..42 {
+            let Some(at) = row_at(&app, area, y) else {
+                continue;
+            };
+            let line: String = (0..145).map(|x| buf[(x, y)].symbol()).collect();
+            let last = rows[at.index].rsplit(' ').next().unwrap();
+            assert!(line.contains(last), "row {y} is not {last}: {line}");
+            hit.push(at.index);
+        }
+        assert_eq!(hit, (0..rows.len()).collect::<Vec<_>>());
+    }
+
+    /// The preview is the rule as it will be: old entries, new ones marked, and
+    /// nothing longer than its panel.
+    #[test]
+    fn the_preview_marks_what_is_new() {
+        let t = crate::theme::by_name("default");
+        let old = ProcessRule {
+            allow_sni: (0..30).map(|i| format!("h{i}.example")).collect(),
+            allow_ports: vec![443],
+            ..Default::default()
+        };
+        let proposal = Proposal {
+            process: "my tool".into(),
+            dest: Some("new.example".into()),
+            rule: ProcessRule {
+                allow_sni: vec!["new.example".into()],
+                allow_ports: vec![443],
+                ..Default::default()
+            },
+        };
+        for height in 1..40 {
+            let (lines, added) = change_lines(&t, &proposal, Some(&old), height);
+            assert_eq!(added, 1);
+            let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            assert_eq!(text[0], "  [process.\"my tool\"]");
+            assert_eq!(
+                text.iter()
+                    .filter(|l| l.starts_with('+'))
+                    .collect::<Vec<_>>(),
+                ["+   \"new.example\","],
+                "{height}"
+            );
+            // Three more go under it.
+            assert!(
+                height < 11 || lines.len() + 3 <= height,
+                "{height}: {text:?}"
+            );
+        }
+    }
+
+    /// The tab counts what the policy ignored, and does not call the policy
+    /// clean: a rule with a typo in it can admit traffic.
+    #[test]
+    fn a_policy_with_unknown_keys_is_counted_and_not_called_clean() {
         use crate::collectors::egress::EgressPolicy;
         use crate::config::{ConfigWarning, ConfigWarningKind, NetwatchConfig};
-        use ratatui::{backend::TestBackend, Terminal};
         let mut app = App::prepare_with_config(NetwatchConfig::default());
-        let shown = |app: &App| {
-            let title: String = summary_line(app, &[])
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect();
-            let mut terminal = Terminal::new(TestBackend::new(320, 8)).unwrap();
-            terminal.draw(|f| render_header(f, app, f.area())).unwrap();
-            let header: String = terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|c| c.symbol())
-                .collect();
-            (title, header)
-        };
+        let shown = |app: &App| summary_line(app, &[]).to_string();
 
         app.egress_profiler.set_policy(Some(Default::default()));
-        let (title, header) = shown(&app);
-        assert!(title.contains("all precise"), "{title}");
-        assert!(header.contains("policy: all precise"), "{header}");
+        assert!(shown(&app).contains("● nothing to review"));
 
         let warning = ConfigWarning {
             file: "egress-policy.toml".into(),
@@ -1375,30 +2051,15 @@ mod tests {
             load_warnings: vec![warning.clone()],
             ..Default::default()
         }));
-        let (title, header) = shown(&app);
-        assert!(title.contains("1 unknown key"), "{title}");
-        assert!(header.contains("policy: 1 unknown key"), "{header}");
-        assert!(
-            !title.contains("precise") && !header.contains("precise"),
-            "{title} {header}"
-        );
+        let title = shown(&app);
+        assert!(title.contains("1 unknown key in"), "{title}");
+        assert!(!title.contains('●'), "{title}");
 
         app.egress_profiler.set_policy(Some(EgressPolicy {
             load_warnings: vec![warning.clone(), warning],
             ..Default::default()
         }));
-        assert!(shown(&app).0.contains("2 unknown keys"));
-    }
-
-    /// `count` is ticks-since-first-seen, i.e. seconds. Rendering it raw was
-    /// the bug: `31427` reads as a request count but means 8.7 hours.
-    #[test]
-    fn dwell_reads_as_a_duration_not_a_count() {
-        assert_eq!(dwell(0), "—");
-        assert_eq!(dwell(45), "45s");
-        assert_eq!(dwell(600), "10m");
-        assert_eq!(dwell(31_427), "8.7h");
-        assert_eq!(dwell(200_000), "2.3d");
+        assert!(shown(&app).contains("2 unknown keys"));
     }
 
     /// No capture means no rates, which means no bytes. Showing "0 B" would
@@ -1417,30 +2078,18 @@ mod tests {
     }
 
     #[test]
-    fn spark_scales_to_its_own_maximum() {
-        let s = spark(&[0, 50, 100], 7);
-        assert_eq!(s.chars().count(), 3);
-        assert_eq!(s.chars().next().unwrap(), '▁');
-        assert_eq!(s.chars().last().unwrap(), '█');
-    }
-
-    /// An all-zero series is a real answer — a flat floor — not an empty
-    /// cell, which would look like missing data.
-    #[test]
-    fn spark_renders_a_flat_floor_for_all_zero() {
-        assert_eq!(spark(&[0, 0, 0], 7), "▁▁▁");
-        assert_eq!(spark(&[], 7), "");
-    }
-
-    #[test]
-    fn spark_shows_only_the_most_recent_window() {
-        let s = spark(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 4);
-        assert_eq!(s.chars().count(), 4, "oldest samples are dropped");
-    }
-
-    #[test]
     fn truncate_marks_elision() {
         assert_eq!(truncate("short", 9), "short");
         assert_eq!(truncate("Microsoft Corporation", 9), "Microsof…");
+    }
+
+    /// Process rows said "last seen" and destination rows said "seconds
+    /// connected" in one column, so `now` sat above `11.2d` for one program.
+    #[test]
+    fn a_destination_and_its_process_age_the_same_way() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let seen = now - std::time::Duration::from_secs(300);
+        assert_eq!(last_seen_age(seen, now), ("5m".into(), false));
+        assert_eq!(last_seen_age(now, now), ("now".into(), true));
     }
 }

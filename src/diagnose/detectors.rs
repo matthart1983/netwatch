@@ -1667,13 +1667,13 @@ fn detect_link(obs: &Observations, t: &Thresholds) -> Vec<Detection> {
             ),
         ];
         d.remediation = vec![
-            Step::instruct(
+            Step::run(
                 "check the cable or reassociate",
                 format!("ip link show {}", iface.name),
             ),
-            Step::instruct(
+            Step::run(
                 "bring the interface up",
-                format!("ip link set {} up", iface.name),
+                format!("sudo ip link set {} up", iface.name),
             ),
         ];
         out.push(d);
@@ -1758,11 +1758,11 @@ fn detect_link(obs: &Observations, t: &Thresholds) -> Vec<Detection> {
             d.causes.reverse();
         }
         d.remediation = vec![
-            Step::instruct(
+            Step::run(
                 "grow the rx ring",
-                format!("ethtool -G {} rx 4096", iface.name),
+                format!("sudo ethtool -G {} rx 4096", iface.name),
             ),
-            Step::instruct("check for softirq drops", "cat /proc/net/softnet_stat"),
+            Step::run("check for softirq drops", "cat /proc/net/softnet_stat"),
         ];
         out.push(d);
     }
@@ -1854,7 +1854,7 @@ fn detect_link(obs: &Observations, t: &Thresholds) -> Vec<Detection> {
                 ),
             ];
             d.remediation = vec![
-                Step::instruct(
+                Step::run(
                     "see the link as the driver does",
                     format!("iw dev {} link", iface.name),
                 ),
@@ -2006,8 +2006,8 @@ fn detect_gateway(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> V
         ),
     ];
     d.remediation = vec![
-        Step::instruct("renew the dhcp lease", "dhclient -r && dhclient"),
-        Step::instruct("confirm the default route", "ip route show default"),
+        Step::run("renew the dhcp lease", "sudo dhclient -r && sudo dhclient"),
+        Step::run("confirm the default route", "ip route show default"),
     ];
     d.scope.note = Some("everything downstream is affected".into());
     // The gateway is reached over the primary interface; naming it lets
@@ -2093,6 +2093,9 @@ fn detect_gateway_rtt(gw: &GatewayObs, base: &BaselineStore, t: &Thresholds) -> 
 const UPSTREAM_UNKNOWN: &str = "the upstream behind the stub is not identified";
 
 fn detect_dns(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> Vec<Detection> {
+    // `<iface>` only when no interface was observed: a command with the real
+    // name in it can be pasted.
+    let link = obs.iface.as_ref().map_or("<iface>", |i| i.name.as_str());
     let Some(dns) = &obs.dns else {
         return vec![];
     };
@@ -2262,7 +2265,7 @@ fn detect_dns(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> Vec<D
                 }],
             ),
         ];
-        d.remediation = dns_remediation(dns, None);
+        d.remediation = dns_remediation(dns, None, link);
         out.push(d);
         // A resolver that is failing outright makes its latency uninteresting.
         return out;
@@ -2304,11 +2307,11 @@ fn detect_dns(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> Vec<D
             ),
         ];
         d.remediation = vec![
-            Step::instruct(
+            Step::run(
                 "see the truncation from the client's side",
                 format!("dig @{} . NS +noedns | grep -i flags", dns.resolver),
             ),
-            Step::instruct(
+            Step::run(
                 "check whether EDNS gets through",
                 format!("dig @{} . NS +bufsize=1232 | grep -i flags", dns.resolver),
             ),
@@ -2450,7 +2453,7 @@ fn detect_dns(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> Vec<D
                 Step::escalate(
                     "use a validating resolver you trust",
                     format!(
-                        "resolvectl dns <iface> {} — or DNS over HTTPS in the browser",
+                        "resolvectl dns {link} {} — or DNS over HTTPS in the browser",
                         cross.reference_resolver
                     ),
                 ),
@@ -2711,7 +2714,7 @@ fn detect_dns(obs: &Observations, base: &BaselineStore, t: &Thresholds) -> Vec<D
         ),
     ];
 
-    d.remediation = dns_remediation(dns, Some(p50));
+    d.remediation = dns_remediation(dns, Some(p50), link);
     d.verify.threshold = dns_close_line(baseline, t);
     d.scope = Scope {
         configuration: None,
@@ -2792,7 +2795,10 @@ fn dns_close_line(baseline: Option<&Baseline>, t: &Thresholds) -> f64 {
 /// command and says where the lookups would go. The Apply step is for an
 /// alternate the host already has configured, which today only the demo
 /// supplies, and the demo simulates it.
-fn dns_remediation(dns: &DnsObs, slow_p50: Option<f64>) -> Vec<Step> {
+///
+/// `link` is the interface name for the `resolvectl` command, so it can be
+/// pasted as it is.
+fn dns_remediation(dns: &DnsObs, slow_p50: Option<f64>, link: &str) -> Vec<Step> {
     let mut steps = Vec::new();
     let measured = match (&dns.alt_resolver, dns.alt_rtt_ms) {
         (Some(alt), Some(rtt)) if slow_p50.is_none_or(|p50| rtt < p50 / 4.0) => Some((alt, rtt)),
@@ -2804,35 +2810,38 @@ fn dns_remediation(dns: &DnsObs, slow_p50: Option<f64>) -> Vec<Step> {
             Some(p50) => format!("while {} took {p50:.0}ms", dns.resolver),
             None => format!("while {} did not answer", dns.resolver),
         };
-        steps.push(Step::instruct(
-            format!("try the public resolver {alt}"),
-            format!(
-                "{alt} answered in {rtt:.1}ms over the same uplink {against}. To use it: \
-                 resolvectl dns <iface> {alt}, or set it in your network settings. Your \
-                 lookups then go to that provider; netwatch changes nothing itself"
-            ),
-        ));
+        steps.push(
+            Step::instruct(
+                format!("try the public resolver {alt}"),
+                format!(
+                    "{alt} answered in {rtt:.1}ms over the same uplink {against}. Your lookups \
+                     then go to that provider. Needs systemd-resolved; netwatch changes nothing itself"
+                ),
+            )
+            .with_command(format!("resolvectl dns {link} {alt}")),
+        );
     } else if let Some((alt, rtt)) = measured {
         // The live `↵` writes nothing, so the text says what to run instead
         // of promising an edit netwatch will not make.
-        steps.push(Step::apply(
-            '1',
-            format!("switch this session's resolver to {alt}"),
-            format!(
-                "{alt} answered in {rtt:.1}ms during the check; netwatch does not change \
-                 resolvers from this screen; run: sudo netwatch resolver set {alt} --unmanaged \
-                 (unmanaged resolv.conf only), or resolvectl dns <iface> {alt}"
-            ),
-            Action::SetResolver { addr: alt.clone() },
-            Capability::Root,
-        ));
+        steps.push(
+            Step::apply(
+                '1',
+                format!("switch this session's resolver to {alt}"),
+                format!(
+                    "{alt} answered in {rtt:.1}ms. Needs systemd-resolved; netwatch does not run it"
+                ),
+                Action::SetResolver { addr: alt.clone() },
+                Capability::Root,
+            )
+            .with_command(format!("resolvectl dns {link} {alt}")),
+        );
         steps.push(Step::instruct(
             "make it permanent",
-            format!("resolvectl dns <iface> {alt}, or set it in the dhcp client"),
+            format!("it lasts until the link reconnects; set {alt} in your dhcp client"),
         ));
     }
     steps.push(Step::instruct(
-        "keep watching",
+        super::issue::KEEP_WATCHING,
         "netwatch re-evaluates every tick and closes the issue when it clears",
     ));
     steps.push(Step::escalate(
@@ -5982,6 +5991,28 @@ mod tests {
         assert_eq!(icmp.passed, Some(true));
     }
 
+    /// The command names the interface the host is using, so it can be pasted.
+    /// The placeholder is left only for an observation with no interface.
+    #[test]
+    fn the_resolver_command_names_the_interface() {
+        let mut base = store();
+        base.seed("169.254.1.1", "dns.rtt_p50", 1.2, 0.4, 2000);
+        let mut obs = obs_with_dns(slow_dns());
+        obs.iface = Some(IfaceObs {
+            name: "wlan0".into(),
+            ..eth0()
+        });
+        let found = detect(&obs, &base, &Thresholds::default());
+        let slow = found
+            .iter()
+            .find(|d| d.rule == "dns.slow_resolver")
+            .expect("slow");
+        assert_eq!(
+            slow.remediation[0].command.as_deref(),
+            Some("resolvectl dns wlan0 192.168.8.1")
+        );
+    }
+
     /// Decision OD-2: the public reference resolver is named with its
     /// measurement and the command, and is never something netwatch applies.
     #[test]
@@ -6008,7 +6039,6 @@ mod tests {
         assert_eq!(step.text, "try the public resolver 1.1.1.1");
         for want in [
             "1.1.1.1 answered in 8.0ms over the same uplink while 169.254.1.1 took 40ms",
-            "resolvectl dns <iface> 1.1.1.1",
             "Your lookups then go to that provider",
             "netwatch changes nothing itself",
         ] {
@@ -6097,8 +6127,7 @@ mod tests {
             .expect("a measured fast alternate is proposed");
         for want in [
             "192.168.8.1 answered in 1.4ms",
-            "netwatch does not change resolvers from this screen",
-            "sudo netwatch resolver set 192.168.8.1 --unmanaged",
+            "netwatch does not run it",
             "resolvectl dns <iface> 192.168.8.1",
         ] {
             assert!(switch.detail.contains(want), "{want}: {}", switch.detail);

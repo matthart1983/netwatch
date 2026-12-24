@@ -209,6 +209,7 @@
             "properties": {
               "text": { "type": "string", "description": "In words. The wording is not stable." },
               "detail": { "type": "string", "description": "In words, or the literal command. The wording is not stable." },
+              "command": { "type": "string", "description": "What to paste into a shell, when the step comes down to one command. Absent otherwise. The wording is not stable." },
               "kind": {
                 "type": "string",
                 "description": "instruct is something for the operator to run, escalate is something to send to someone. apply belongs to the TUI. Open set: treat an unknown value as instruct.",

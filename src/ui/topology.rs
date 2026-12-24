@@ -1,625 +1,522 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::collectors::geo::is_private_ip;
-use crate::collectors::traceroute::TracerouteStatus;
+use crate::collectors::traceroute::{TracerouteHop, TracerouteResult, TracerouteStatus};
+use crate::graph::Trace;
 use crate::theme::Theme;
-use crate::ui::text::truncate_end as truncate;
-use crate::ui::widgets;
-use ratatui::{
-    prelude::*,
-    widgets::{BorderType, Paragraph},
-};
+use crate::ui::text::{truncate_end, width};
+use crate::ui::widgets::{self, Panel};
+use ratatui::{prelude::*, widgets::Paragraph};
+
+// ── bands ───────────────────────────────────────────────────
+
+/// Rows the lists under the path always keep: a border each side, the header
+/// and a few hosts.
+const LISTS_MIN_H: u16 = 8;
+/// The boxes along the top of the path panel, and the blank row under them.
+const CHAIN_H: u16 = 6;
+const CHAIN_MIN_W: u16 = 82;
+/// Narrowest tab with the LAN and selected-host column beside the remotes.
+const SIDE_MIN_W: u16 = 100;
+/// Rows of the selected panel's facts, with its borders.
+const FACTS_H: u16 = 7;
+
+/// Where everything goes. The renderer and the click handler share it.
+struct Bands {
+    header: Rect,
+    path: Rect,
+    chain: bool,
+    remotes: Rect,
+    lan: Rect,
+    selected: Rect,
+    footer: Rect,
+}
+
+fn bands(area: Rect, path_rows: u16, lan_peers: usize) -> Bands {
+    let frame = widgets::frame_layout(area);
+    let body = frame.content;
+    let flat = path_rows + 2;
+    let chain = body.width >= CHAIN_MIN_W && body.height >= flat + CHAIN_H + LISTS_MIN_H + 2;
+    let want = flat + if chain { CHAIN_H } else { 0 };
+    let path_h = want.min(body.height.saturating_sub(LISTS_MIN_H)).max(
+        // Too short for both: the path, which the lists on other tabs do not
+        // show.
+        body.height.min(4),
+    );
+    let (path, lists) = widgets::take_top(body, path_h);
+    let mut b = Bands {
+        header: frame.header,
+        path,
+        chain,
+        remotes: lists,
+        lan: Rect::default(),
+        selected: Rect::default(),
+        footer: frame.footer,
+    };
+    if lists.width >= SIDE_MIN_W {
+        let side_w = (lists.width / 3).clamp(40, 60);
+        b.remotes.width = lists.width - side_w;
+        let side = Rect {
+            x: lists.x + b.remotes.width,
+            width: side_w,
+            ..lists
+        };
+        // Every host selected here is one the lists can show, so the lists
+        // get their rows before the facts about one of them do.
+        let lan_h = if lan_peers == 0 {
+            0
+        } else {
+            (lan_peers as u16)
+                .saturating_add(3)
+                .min((side.height / 2).max(5))
+                .min(side.height)
+        };
+        (b.lan, b.selected) = widgets::take_top(side, lan_h);
+        if b.selected.height < FACTS_H {
+            b.lan = side;
+            b.selected = Rect::default();
+            if lan_peers == 0 {
+                b.lan = Rect::default();
+                b.remotes.width = lists.width;
+            }
+        }
+    }
+    b
+}
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    // The graph needs GRAPH_MIN_W columns for its two side columns and the
-    // router and ISP boxes between them. Under that it used to keep its
-    // fourteen rows to say "Terminal too small for graph view", and left the
-    // hop table — which draws at any width — one row of data. A panel that
-    // cannot draw gives its rows to the one that can.
-    let graph_fits = area.width >= GRAPH_MIN_W + 2 && area.height >= 3 + 10 + 5 + 3;
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(if graph_fits {
-            [
-                Constraint::Length(3), // header
-                Constraint::Min(14),   // topology graph (gets the slack)
-                Constraint::Length(9), // hop detail table — fixed compact
-                Constraint::Length(3), // footer
-            ]
-        } else {
-            [
-                Constraint::Length(3),
-                Constraint::Length(0),
-                Constraint::Min(5),
-                Constraint::Length(3),
-            ]
-        })
-        .split(area);
+    let peers = build_peers(app);
+    let trace = crate::app::safe_lock(&app.traceroute_runner.result, "topology::render").clone();
+    let path = Path::of(app, trace);
+    let b = bands(area, path.rows(), peers.lan.len());
 
-    widgets::render_header(f, app, chunks[0]);
-    if graph_fits {
-        render_topology_graph(f, app, chunks[1]);
+    widgets::render_header(f, app, b.header);
+    render_path(f, app, &path, b.path, b.chain);
+    render_lists(f, app, &peers, &b);
+    render_footer(f, app, b.footer);
+}
+
+/// Select the peer under a click at `col`, `row`.
+pub(crate) fn click(app: &mut App, area: Rect, col: u16, row: u16) {
+    let peers = build_peers(app);
+    let trace = crate::app::safe_lock(&app.traceroute_runner.result, "topology::click").clone();
+    let b = bands(area, Path::of(app, trace).rows(), peers.lan.len());
+    let selected = peers.selected(app);
+    for (rect, first, len) in peers.lists(&b) {
+        if !rect.contains(Position::new(col, row)) {
+            continue;
+        }
+        // The border and the column header.
+        let Some(line) = row.checked_sub(rect.y + 2).map(usize::from) else {
+            return;
+        };
+        let visible = usize::from(rect.height.saturating_sub(3));
+        let at = selected.checked_sub(first).filter(|&i| i < len);
+        let index = crate::ui::processes::window_top(at.unwrap_or(0), len, visible) + line;
+        if line < visible && index < len {
+            app.ui.scroll.topology_scroll = first + index;
+        }
     }
-    render_hop_detail(f, app, chunks[2], !graph_fits);
-    render_footer(f, app, chunks[3]);
 }
 
-/// Narrowest panel interior the graph can be drawn in.
-const GRAPH_MIN_W: u16 = 90;
-/// A hop row without its host: dot, number, ip, rtt, loss, jitter and gaps.
-const HOP_FIXED_W: usize = 2 + 4 + 1 + 1 + 19 + 8 + 1 + 5 + 1 + 6;
+// ── peers ───────────────────────────────────────────────────
 
-// ── Topology graph ──────────────────────────────────────────
-
-struct RemoteNode {
+struct Peer {
     ip: String,
-    label: String,
+    /// The reverse-DNS name, where one is known.
+    name: Option<String>,
     process: Option<String>,
-    conn_count: usize,
+    conns: usize,
+    established: usize,
+    /// A state to show when nothing is established.
+    state: String,
     rtt_ms: Option<f64>,
-    has_established: bool,
 }
 
-/// The peers the Topology cursor steps through, in its order: the LAN
-/// column, then the internet column, each as the graph draws it. `Enter` and
-/// `T` act on the peer at the cursor's index here. It comes from the same
-/// build as the graph, so it cannot name a host other than the highlighted
-/// one, as a separate copy of the partition and sort once did.
+impl Peer {
+    fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.ip)
+    }
+
+    fn state(&self) -> String {
+        widgets::state_label(if self.established > 0 {
+            "ESTABLISHED"
+        } else {
+            &self.state
+        })
+    }
+}
+
+/// The hosts this machine has connections to, in the order the cursor steps
+/// through them: remotes, then LAN peers.
+struct Peers {
+    remote: Vec<Peer>,
+    lan: Vec<Peer>,
+}
+
+impl Peers {
+    fn len(&self) -> usize {
+        self.remote.len() + self.lan.len()
+    }
+
+    fn get(&self, i: usize) -> Option<&Peer> {
+        self.remote.iter().chain(&self.lan).nth(i)
+    }
+
+    /// The cursor, kept on a row that exists as the list shrinks.
+    fn selected(&self, app: &App) -> usize {
+        app.ui
+            .scroll
+            .topology_scroll
+            .min(self.len().saturating_sub(1))
+    }
+
+    /// Each list on screen: its panel, the cursor index of its first row, and
+    /// its length. With no side column the one list holds every peer.
+    fn lists(&self, b: &Bands) -> Vec<(Rect, usize, usize)> {
+        if b.lan.is_empty() {
+            vec![(b.remotes, 0, self.len())]
+        } else {
+            vec![
+                (b.remotes, 0, self.remote.len()),
+                (b.lan, self.remote.len(), self.lan.len()),
+            ]
+        }
+    }
+}
+
+/// The addresses the cursor steps through, in its order.
 pub(crate) fn selectable_peers(app: &App) -> Vec<String> {
-    let (local, public) = build_remote_nodes(app);
-    local
+    let peers = build_peers(app);
+    peers
+        .remote
         .into_iter()
-        .chain(public)
-        .map(|node| node.ip)
+        .chain(peers.lan)
+        .map(|p| p.ip)
         .collect()
 }
 
-fn build_remote_nodes(app: &App) -> (Vec<RemoteNode>, Vec<RemoteNode>) {
-    let mut remotes: HashMap<String, (RemoteNode, bool)> = HashMap::new();
+/// The peer `Enter` and `T` act on. From the same build as the lists, so it
+/// cannot name a host other than the highlighted one, as a separate copy of
+/// the partition and sort once did.
+pub(crate) fn selected_peer(app: &App) -> Option<String> {
+    let peers = build_peers(app);
+    peers.get(peers.selected(app)).map(|p| p.ip.clone())
+}
+
+fn build_peers(app: &App) -> Peers {
+    let mut found: HashMap<&str, Peer> = HashMap::new();
     let conns = app.connection_collector.connections();
     for conn in conns.iter() {
-        let Some(ip) = crate::app::parse_addr_parts(&conn.remote_addr).0 else {
+        let Some(ip) = crate::app::addr_parts(&conn.remote_addr).0 else {
             continue;
         };
-        // A wildcard is where a listener waits, not a host it talks to, and
-        // loopback is this machine: `localhost` and the resolver stub at
-        // 127.0.0.53 were listed under "lan peers".
-        // `0.0.0.0` and `::` were drawn in the LAN column as peers, with
-        // every listening socket on the machine counted against them.
-        if ip == "*"
-            || ip
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|addr| addr.is_unspecified() || addr.is_loopback())
-        {
-            continue;
-        }
-        let is_local = is_private_ip(&ip);
-        let entry = remotes.entry(ip.clone()).or_insert_with(|| {
-            (
-                RemoteNode {
-                    ip: ip.clone(),
-                    label: app
-                        .packet_collector
-                        .dns_cache
-                        .lookup(&ip)
-                        .unwrap_or(ip.clone()),
-                    process: None,
-                    conn_count: 0,
-                    rtt_ms: None,
-                    has_established: false,
-                },
-                is_local,
-            )
+        let peer = found.entry(ip).or_insert_with(|| Peer {
+            ip: ip.to_string(),
+            name: None,
+            process: None,
+            conns: 0,
+            established: 0,
+            state: conn.state.clone(),
+            rtt_ms: None,
         });
-        entry.0.conn_count += 1;
+        peer.conns += 1;
         if conn.state == "ESTABLISHED" {
-            entry.0.has_established = true;
+            peer.established += 1;
         }
-        if entry.0.process.is_none() {
-            entry.0.process = conn.process_name.clone();
+        if peer.process.is_none() {
+            peer.process = conn.process_name.clone();
         }
-        if let Some(rtt_us) = conn.handshake_rtt_us {
-            let rtt_ms = rtt_us / 1000.0;
-            entry.0.rtt_ms = Some(match entry.0.rtt_ms {
-                Some(prev) => prev.min(rtt_ms),
-                None => rtt_ms,
+        if let Some(us) = conn.handshake_rtt_us {
+            let ms = us / 1000.0;
+            peer.rtt_ms = Some(peer.rtt_ms.map_or(ms, |prev| prev.min(ms)));
+        }
+    }
+    // A wildcard is where a listener waits, not a host it talks to, and
+    // loopback is this machine: `0.0.0.0`, `localhost` and the resolver stub at
+    // 127.0.0.53 were listed as LAN peers.
+    found.retain(|ip, _| {
+        *ip != "*"
+            && !ip
+                .parse::<std::net::IpAddr>()
+                // `::ffff:127.0.0.1` is loopback too.
+                .is_ok_and(|addr| {
+                    let addr = addr.to_canonical();
+                    addr.is_unspecified() || addr.is_loopback()
+                })
+    });
+    let (mut lan, mut remote): (Vec<Peer>, Vec<Peer>) = found
+        .into_values()
+        .map(|mut p| {
+            p.name = app
+                .packet_collector
+                .dns_cache
+                .lookup(&p.ip)
+                .filter(|name| *name != p.ip);
+            p
+        })
+        .partition(|p| is_private_ip(p.ip.strip_prefix("::ffff:").unwrap_or(&p.ip)));
+    for list in [&mut lan, &mut remote] {
+        list.sort_by(|a, b| {
+            (b.established > 0)
+                .cmp(&(a.established > 0))
+                .then_with(|| b.conns.cmp(&a.conns))
+                .then_with(|| a.label().cmp(b.label()))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+    }
+    Peers { remote, lan }
+}
+
+// ── the path ────────────────────────────────────────────────
+
+/// What a trace measured at one hop. The chain, the table and the sentence
+/// all read these, so a hop has one round trip on screen.
+#[derive(Clone, Debug, PartialEq)]
+struct HopStat {
+    number: u8,
+    ip: Option<String>,
+    host: Option<String>,
+    rtt: Option<f64>,
+    jitter: Option<f64>,
+    loss_pct: f64,
+    /// It dropped probes that a hop behind it answered. A router that
+    /// rate-limits replies to itself is not losing traffic: packets plainly
+    /// got through it.
+    quiet: bool,
+}
+
+fn hop_stats(hops: &[TracerouteHop]) -> Vec<HopStat> {
+    let clean = |h: &TracerouteHop| !h.rtt_ms.is_empty() && h.rtt_ms.iter().all(|r| r.is_some());
+    hops.iter()
+        .enumerate()
+        .map(|(i, hop)| {
+            let replies: Vec<f64> = hop.rtt_ms.iter().flatten().copied().collect();
+            let n = replies.len() as f64;
+            let mean = (n > 0.0).then(|| replies.iter().sum::<f64>() / n);
+            let loss_pct = if hop.rtt_ms.is_empty() {
+                100.0
+            } else {
+                (1.0 - n / hop.rtt_ms.len() as f64) * 100.0
+            };
+            HopStat {
+                number: hop.hop_number,
+                ip: hop.ip.clone(),
+                host: hop.host.clone(),
+                rtt: mean,
+                jitter: mean
+                    .filter(|_| n >= 2.0)
+                    .map(|m| (replies.iter().map(|v| (v - m).powi(2)).sum::<f64>() / n).sqrt()),
+                loss_pct,
+                quiet: loss_pct > 0.0 && hops[i + 1..].iter().any(clean),
+            }
+        })
+        .collect()
+}
+
+/// Which stretch of the round trip each hop accounts for: where the one
+/// before it ended, and where it ends. A hop that answers faster than one
+/// nearer to us adds nothing.
+fn stretches(hops: &[HopStat]) -> Vec<Option<(f64, f64)>> {
+    let mut so_far = 0.0f64;
+    hops.iter()
+        .map(|h| {
+            let end = h.rtt?.max(so_far);
+            let start = std::mem::replace(&mut so_far, end);
+            Some((start, end))
+        })
+        .collect()
+}
+
+/// The hop that adds the most, when it adds at least half.
+fn widest(stretches: &[Option<(f64, f64)>]) -> Option<(usize, f64)> {
+    let total = stretches.iter().flatten().last()?.1;
+    let (i, wide) = stretches
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|(a, b)| (i, b - a)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (total > 0.0 && wide / total >= 0.5).then_some((i, wide / total))
+}
+
+struct Path {
+    target: String,
+    status: TracerouteStatus,
+    traced: Option<Instant>,
+    hops: Vec<HopStat>,
+    /// The target's place in `hops`, when it answered.
+    arrived: Option<usize>,
+    gateway: Option<String>,
+}
+
+impl Path {
+    fn of(app: &App, trace: TracerouteResult) -> Self {
+        let hops = hop_stats(&trace.hops);
+        let arrived = hops.len().checked_sub(1).filter(|&i| {
+            hops[i].rtt.is_some()
+                && (trace.reached == Some(true)
+                    || hops[i].ip.as_deref() == Some(trace.target.as_str()))
+        });
+        Self {
+            target: trace.target,
+            status: trace.status,
+            traced: trace.completed,
+            hops,
+            arrived,
+            gateway: app.config_collector.config.gateway.clone(),
+        }
+    }
+
+    /// Rows inside the panel under the chain: the table, a blank, a sentence
+    /// and the state of the connection.
+    fn rows(&self) -> u16 {
+        let table = (self.hops.len() as u16).max(1) + 1;
+        table + 1 + u16::from(self.sentence().is_some()) + 1
+    }
+
+    /// The first hop past the router and any others on this network.
+    fn off_site(&self) -> Option<usize> {
+        self.hops
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, h)| h.ip.as_deref().is_some_and(|ip| !is_private_ip(ip)))
+            .map(|(i, _)| i)
+            .filter(|&i| Some(i) != self.arrived)
+    }
+
+    fn role(&self, i: usize) -> Option<&'static str> {
+        let h = &self.hops[i];
+        if self.arrived == Some(i) {
+            Some("target")
+        } else if i == 0 || (h.ip.is_some() && h.ip == self.gateway) {
+            Some("router")
+        } else if self.off_site() == Some(i) {
+            Some("isp gateway")
+        } else {
+            None
+        }
+    }
+
+    /// The conclusion in words, or nothing when the trace supports none.
+    fn sentence(&self) -> Option<String> {
+        if self.status != TracerouteStatus::Done || self.hops.is_empty() {
+            return None;
+        }
+        if self.arrived.is_none() {
+            let last = self.hops.iter().rev().find(|h| h.rtt.is_some());
+            return Some(match last {
+                Some(h) => format!(
+                    "{} did not answer. The last reply was from hop {}.",
+                    self.target, h.number
+                ),
+                None => format!("No hop towards {} answered.", self.target),
             });
         }
+        let stretches = stretches(&self.hops);
+        let (i, share) = widest(&stretches).filter(|_| self.hops.len() > 1)?;
+        let name = |i: usize| match self.role(i) {
+            Some("target") => self.target.clone(),
+            Some(role) => format!("the {role}"),
+            None => format!("hop {}", self.hops[i].number),
+        };
+        let from = (0..i)
+            .rev()
+            .find(|&j| stretches[j].is_some())
+            .map_or_else(|| "this machine".to_string(), name);
+        Some(format!(
+            "{:.0}% of the round trip is between {from} and {}.",
+            share * 100.0,
+            name(i)
+        ))
     }
-    let mut local: Vec<RemoteNode> = Vec::new();
-    let mut public: Vec<RemoteNode> = Vec::new();
-    for (_, (node, is_local)) in remotes {
-        if is_local {
-            local.push(node);
-        } else {
-            public.push(node);
-        }
-    }
-    let sort = |nodes: &mut Vec<RemoteNode>| {
-        nodes.sort_by(|a, b| {
-            b.has_established
-                .cmp(&a.has_established)
-                .then_with(|| b.conn_count.cmp(&a.conn_count))
-                .then_with(|| a.label.cmp(&b.label))
-        });
-    };
-    sort(&mut local);
-    sort(&mut public);
-    (local, public)
 }
 
-fn render_topology_graph(f: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    let legend = Line::from(vec![
-        Span::styled(" ● ", Style::default().fg(t.status_good)),
-        Span::styled("ok  ", Style::default().fg(t.text_muted)),
-        Span::styled("● ", Style::default().fg(t.status_warn)),
-        Span::styled(">50ms  ", Style::default().fg(t.text_muted)),
-        Span::styled("● ", Style::default().fg(t.status_error)),
-        Span::styled(">200ms / loss ", Style::default().fg(t.text_muted)),
-    ])
-    .alignment(Alignment::Right);
-    let block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " topology ",
-            Style::default().fg(t.brand).bold(),
-        )))
-        .title(legend);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+fn ms(v: f64) -> String {
+    if v < 100.0 {
+        format!("{v:.1} ms")
+    } else {
+        format!("{v:.0} ms")
+    }
+}
 
-    if inner.height < 8 || inner.width < GRAPH_MIN_W {
-        let msg = Paragraph::new(" Terminal too small for graph view")
-            .style(Style::default().fg(t.text_muted));
-        f.render_widget(msg, inner);
+fn render_path(f: &mut Frame, app: &App, path: &Path, area: Rect, chain: bool) {
+    let t = &app.theme;
+    let meta = match &path.status {
+        TracerouteStatus::Idle => vec![
+            Span::styled("T", Style::default().fg(t.key_hint).bold()),
+            Span::styled(
+                " trace the selected host",
+                Style::default().fg(t.text_muted),
+            ),
+        ],
+        TracerouteStatus::Running => vec![Span::raw("tracing…")],
+        TracerouteStatus::Error(_) => vec![Span::styled(
+            "trace failed",
+            Style::default().fg(t.status_error),
+        )],
+        TracerouteStatus::Done => {
+            let hops = widgets::plural(path.hops.len(), "hop");
+            vec![Span::raw(match path.traced {
+                Some(at) => format!("{hops} · traced {} ago", age(at.elapsed())),
+                None => hops,
+            })]
+        }
+    };
+    let mut title = vec![Span::raw("path")];
+    if !path.target.is_empty() {
+        title.push(Span::styled(
+            format!(" this machine → {}", path.target),
+            Style::default().fg(t.text_muted),
+        ));
+    }
+    let inner = Panel::styled(title).meta_styled(meta).render(f, t, area);
+    let mut inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    if inner.is_empty() {
         return;
     }
+    if chain {
+        let (boxes, rest) = widgets::take_top(inner, CHAIN_H);
+        render_chain(f, app, path, boxes);
+        inner = rest;
+    }
 
-    let (local_nodes, public_nodes) = build_remote_nodes(app);
-    let hs = app.health_prober.status();
-
-    // Layout: [SELF + LAN peers] ─ ROUTER ─ ISP ─ [public peers]
-    let router_w = 16u16;
-    let isp_w = 16u16;
-    let gap = 4u16; // gap between center boxes
-    let edge_gap = 3u16; // gap between center boxes and side columns
-    let center_w = router_w + gap + isp_w;
-    let side_total = inner.width.saturating_sub(center_w + edge_gap * 2);
-    let lan_w = side_total / 2;
-    let pub_w = side_total - lan_w;
-
-    let lan_x = inner.x;
-    let router_x = lan_x + lan_w + edge_gap;
-    let isp_x = router_x + router_w + gap;
-    let pub_x = isp_x + isp_w + edge_gap;
-
-    // Center vertical row for the spine
-    let mid_y = inner.y + inner.height / 2;
-
-    // SELF box — rendered at the top of the left column, since the user's
-    // host is itself a "local address" and belongs visually with the LAN.
-    let hostname = app.config_collector.config.hostname.clone();
-    let primary_ip = app
-        .interface_info
-        .iter()
-        .find(|i| i.is_up && i.ipv4.is_some() && i.name != "lo0" && i.name != "lo")
-        .and_then(|i| i.ipv4.clone())
-        .unwrap_or_else(|| "—".to_string());
-    let primary_iface = app
-        .interface_info
-        .iter()
-        .find(|i| i.is_up && i.ipv4.is_some() && i.name != "lo0" && i.name != "lo")
-        .map(|i| i.name.clone())
-        .unwrap_or_else(|| "—".to_string());
-    let self_h = 4u16;
-    let self_w = lan_w;
-    let self_y = inner.y;
-    let self_block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " self ",
-            Style::default().fg(t.brand).bold(),
-        )))
-        // Emphasis is the accent border, not a second border weight — one
-        // box in double lines next to nine in rounded ones reads as a
-        // different kind of object, which "this machine" is not.
-        .border_style(Style::default().fg(t.brand));
-    let self_rect = Rect::new(lan_x, self_y, self_w, self_h);
-    let self_inner_inner = self_block.inner(self_rect);
-    f.render_widget(self_block, self_rect);
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!(" {} ", hostname),
-                Style::default().fg(t.brand).bold(),
-            )),
-            Line::from(Span::styled(
-                format!(" {}  {} ", primary_ip, primary_iface),
-                Style::default().fg(t.text_muted),
-            )),
-        ]),
-        self_inner_inner,
-    );
-
-    // ROUTER box
-    let router_label = app
-        .config_collector
-        .config
-        .gateway
-        .clone()
-        .unwrap_or_else(|| "—".to_string());
-    let gw_health = health_dot(hs.gateway_rtt_ms, hs.gateway_loss.pct().unwrap_or(0.0), t);
-    let gw_color = gw_health.1;
-    let router_h = 4u16;
-    let router_y = mid_y.saturating_sub(router_h / 2);
-    let router_block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " router ",
-            Style::default().fg(t.brand).bold(),
-        )))
-        .border_type(BorderType::Rounded);
-    let router_rect = Rect::new(router_x, router_y, router_w, router_h);
-    let router_inner = router_block.inner(router_rect);
-    f.render_widget(router_block, router_rect);
-    let rtt_str = hs
-        .gateway_rtt_ms
-        .map(|r| format!("{:.1}ms", r))
-        .unwrap_or_else(|| "—".to_string());
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!(" {} ", router_label),
-                Style::default().fg(t.text_primary),
-            )),
-            Line::from(Span::styled(
-                // "up" was printed unconditionally, beside a connection box
-                // that could say the gateway was not answering.
-                format!(
-                    " {}  {}",
-                    if matches!(
-                        app.uptime.connection(),
-                        crate::uptime::Connection::Down {
-                            hop: crate::uptime::Hop::Gateway,
-                            ..
-                        }
-                    ) {
-                        "down"
-                    } else {
-                        "up"
-                    },
-                    rtt_str
-                ),
-                Style::default().fg(t.text_muted),
-            )),
-        ]),
-        router_inner,
-    );
-
-    // ISP box (derive from traceroute hop 2 if available)
-    let traceroute =
-        crate::app::safe_lock(&app.traceroute_runner.result, "topology::render_isp_box");
-    let isp_hop = traceroute.hops.iter().find(|h| h.hop_number == 2);
-    let isp_ip = isp_hop
-        .and_then(|h| h.ip.clone())
-        .unwrap_or_else(|| "—".to_string());
-    let isp_rtt: Option<f64> = isp_hop.and_then(|h| h.rtt_ms.iter().filter_map(|r| *r).next());
-    let isp_dot_color = match isp_rtt {
-        Some(r) if r < 50.0 => t.status_good,
-        Some(r) if r < 200.0 => t.status_warn,
-        Some(_) => t.status_error,
-        None => t.text_muted,
-    };
-    let isp_h = 4u16;
-    let isp_y = mid_y.saturating_sub(isp_h / 2);
-    let isp_block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " isp gateway ",
-            Style::default().fg(t.brand).bold(),
-        )))
-        .border_type(BorderType::Rounded);
-    let isp_rect = Rect::new(isp_x, isp_y, isp_w, isp_h);
-    let isp_inner = isp_block.inner(isp_rect);
-    f.render_widget(isp_block, isp_rect);
-    let isp_rtt_str = isp_rtt
-        .map(|r| format!("{:.1}ms", r))
-        .unwrap_or_else(|| "—".to_string());
-    let isp_status = if isp_rtt.is_some() {
-        format!("up  {}", isp_rtt_str)
-    } else {
-        "T to trace".to_string()
-    };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!(" {} ", truncate(&isp_ip, isp_w as usize - 2)),
-                Style::default().fg(t.text_primary),
-            )),
-            Line::from(Span::styled(
-                format!(" {}", isp_status),
-                Style::default().fg(t.text_muted),
-            )),
-        ]),
-        isp_inner,
-    );
-    drop(traceroute);
-
-    render_connection_uptime(
-        f,
-        app,
-        Rect::new(router_x, isp_y + isp_h + 1, center_w, 4),
-        inner,
-    );
-
-    // Spine connector: ROUTER → ISP. The locals-trunk (left column → ROUTER)
-    // and publics-trunk (ISP → right column) are drawn below.
-    let spine_y = mid_y;
-    if spine_y >= inner.y && spine_y < inner.y + inner.height {
-        let connector2_x = router_x + router_w;
-        let connector2_w = isp_x - connector2_x;
-        let conn2_text: String = "─".repeat(connector2_w as usize);
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                conn2_text,
-                Style::default().fg(isp_dot_color),
-            ))),
-            Rect::new(connector2_x, spine_y, connector2_w, 1),
-        );
-        if spine_y > inner.y {
+    // The connection's state is the last row, and the sentence sits over it.
+    let line = |f: &mut Frame, up: u16, line: Line<'static>| {
+        if inner.height > up {
+            let y = inner.bottom() - 1 - up;
             f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!(" {} ", isp_rtt_str),
-                    Style::default().fg(t.text_muted),
-                ))),
-                Rect::new(
-                    connector2_x + 1,
-                    spine_y - 1,
-                    connector2_w.saturating_sub(2),
-                    1,
-                ),
+                Paragraph::new(line),
+                Rect {
+                    y,
+                    height: 1,
+                    ..inner
+                },
             );
         }
-    }
-
-    // Suppress unused-warning: rtt_str is rendered as part of ROUTER box,
-    // and gateway_loss_pct is not shown on the trunk in this layout.
-    let _ = (&rtt_str, hs.gateway_loss, gw_color);
-    drop(hs);
-
-    // Cursor index spans both columns: [local..., public...]
-    let combined_len = local_nodes.len() + public_nodes.len();
-    let selected = if combined_len == 0 {
-        0
-    } else {
-        app.ui.scroll.topology_scroll.min(combined_len - 1)
     };
-    let local_selected = if selected < local_nodes.len() {
-        Some(selected)
-    } else {
-        None
+    line(f, 0, connection_line(app));
+    let mut below = 1;
+    if let Some(sentence) = path.sentence().filter(|_| inner.height >= 4) {
+        let style = Style::default().fg(t.text_secondary);
+        line(f, 1, Line::from(Span::styled(sentence, style)));
+        below = 2;
+    }
+    let table = Rect {
+        height: inner.height.saturating_sub(below),
+        ..inner
     };
-    let public_selected = if selected >= local_nodes.len() {
-        Some(selected - local_nodes.len())
-    } else {
-        None
-    };
-
-    // Trunk connectors: a single horizontal line at mid_y between each spine
-    // box and its side column, so peers feel attached to the box even when
-    // their rows are above or below mid_y.
-    // Trunk connectors. Each trunk ends with a colored ● status dot pinned to
-    // the spine box's edge, so router/isp health is visible at a glance.
-    // Locals trunk: left column → ROUTER; publics trunk: ISP → right column.
-    if lan_w > 14 && mid_y < inner.y + inner.height {
-        let trunk_x = lan_x + lan_w;
-        let trunk_w = router_x.saturating_sub(trunk_x);
-        if trunk_w >= 1 {
-            let mut spans: Vec<Span> = Vec::new();
-            if trunk_w > 1 {
-                spans.push(Span::styled(
-                    "─".repeat((trunk_w - 1) as usize),
-                    Style::default().fg(t.border),
-                ));
-            }
-            spans.push(Span::styled("●", Style::default().fg(gw_color)));
-            f.render_widget(
-                Paragraph::new(Line::from(spans)),
-                Rect::new(trunk_x, mid_y, trunk_w, 1),
-            );
-        }
-    }
-    if pub_w > 14 && mid_y < inner.y + inner.height {
-        let trunk_x = isp_x + isp_w;
-        let trunk_w = pub_x.saturating_sub(trunk_x);
-        if trunk_w >= 1 {
-            let mut spans: Vec<Span> = vec![Span::styled("●", Style::default().fg(isp_dot_color))];
-            if trunk_w > 1 {
-                spans.push(Span::styled(
-                    "─".repeat((trunk_w - 1) as usize),
-                    Style::default().fg(t.border),
-                ));
-            }
-            f.render_widget(
-                Paragraph::new(Line::from(spans)),
-                Rect::new(trunk_x, mid_y, trunk_w, 1),
-            );
-        }
-    }
-
-    // LAN peers column — sits below the SELF box at the top of the left side.
-    let lan_body_y = inner.y + self_h;
-    let lan_body_h = inner.height.saturating_sub(self_h);
-    if lan_w > 14 && lan_body_h > 1 {
-        render_side_column(
-            f,
-            app,
-            Rect::new(lan_x, lan_body_y, lan_w, lan_body_h),
-            &local_nodes,
-            local_selected,
-            Side::Left,
-            "no LAN peers",
-            mid_y,
-        );
-    }
-
-    // Public peers column (right of ISP)
-    if pub_w > 14 {
-        render_side_column(
-            f,
-            app,
-            Rect::new(pub_x, inner.y, pub_w, inner.height),
-            &public_nodes,
-            public_selected,
-            Side::Right,
-            "no public peers",
-            mid_y,
-        );
-    }
+    render_hops(f, app, path, table);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Left,
-    Right,
-}
-
-fn render_side_column(
-    f: &mut Frame,
-    app: &App,
-    area: Rect,
-    nodes: &[RemoteNode],
-    selected_idx: Option<usize>,
-    side: Side,
-    empty_label: &str,
-    spine_mid_y: u16,
-) {
-    let t = &app.theme;
-    let header_text = match side {
-        Side::Left => " lan peers ",
-        Side::Right => " internet ",
-    };
-    let align = match side {
-        Side::Left => Alignment::Left,
-        Side::Right => Alignment::Right,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            header_text,
-            Style::default().fg(t.text_muted).bold(),
-        )))
-        .alignment(align),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-
-    // Reserve the header row so node rows don't sit on top of it.
-    let body_y = area.y + 1;
-    let body_h = area.height.saturating_sub(1);
-
-    let max_nodes = (body_h / 2).min(5) as usize;
-    let visible: Vec<&RemoteNode> = nodes.iter().take(max_nodes).collect();
-    if visible.is_empty() {
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                empty_label,
-                Style::default().fg(t.text_muted),
-            )))
-            .alignment(align),
-            Rect::new(area.x, spine_mid_y, area.width, 1),
-        );
-        return;
-    }
-
-    let n = visible.len() as u16;
-    let spacing = (body_h / n).max(2);
-    let total = spacing * n;
-    let start_y = body_y + body_h.saturating_sub(total) / 2;
-
-    for (i, remote) in visible.iter().enumerate() {
-        let row_y = start_y + i as u16 * spacing;
-        if row_y + 1 >= area.y + area.height {
-            break;
-        }
-
-        let is_selected = selected_idx == Some(i);
-        let dot_color = match remote.rtt_ms {
-            Some(r) if r < 50.0 => t.status_good,
-            Some(r) if r < 200.0 => t.status_warn,
-            Some(_) => t.status_error,
-            None if remote.has_established => t.status_good,
-            None => t.text_muted,
-        };
-
-        let rtt_str = remote
-            .rtt_ms
-            .map(|r| format!("{:.0}ms", r))
-            .unwrap_or_else(|| "—".to_string());
-        let proc_str = remote.process.as_deref().unwrap_or("—");
-        let label_color = if is_selected { t.brand } else { t.text_primary };
-        let muted = Style::default().fg(t.text_muted);
-        let bold_label = Style::default().fg(label_color).bold();
-        let cursor_style = Style::default().fg(t.brand).bold();
-
-        // Layout per side: status ● sits at the spine-facing edge so it lines
-        // up with the trunk; label/cursor on the outer edge.
-        // Reserve: cursor (2) + " " (1) + rtt (5) + " " (1) + ● (1) = 10
-        let label_w = (area.width as usize).saturating_sub(10);
-        let label = truncate(&remote.label, label_w);
-
-        let (line1, line2) = match side {
-            Side::Left => {
-                // [▸ label   12ms ●]   — ● pinned to right edge (trunk side)
-                let label_pad = format!("{:<w$}", label, w = label_w);
-                let cursor = if is_selected { "▸ " } else { "  " };
-                let l1 = Line::from(vec![
-                    Span::styled(cursor, cursor_style),
-                    Span::styled(label_pad, bold_label),
-                    Span::raw(" "),
-                    Span::styled(format!("{:>5}", rtt_str), muted),
-                    Span::raw(" "),
-                    Span::styled("●", Style::default().fg(dot_color)),
-                ]);
-                let l2 = Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(format!("{}× {}", remote.conn_count, proc_str), muted),
-                ]);
-                (l1, l2)
-            }
-            Side::Right => {
-                // [● 12ms   label ◂]   — ● pinned to left edge (trunk side)
-                let label_pad = format!("{:>w$}", label, w = label_w);
-                let cursor = if is_selected { " ◂" } else { "  " };
-                let l1 = Line::from(vec![
-                    Span::styled("●", Style::default().fg(dot_color)),
-                    Span::raw(" "),
-                    Span::styled(format!("{:<5}", rtt_str), muted),
-                    Span::raw(" "),
-                    Span::styled(label_pad, bold_label),
-                    Span::styled(cursor, cursor_style),
-                ]);
-                let body = format!("{}× {}", remote.conn_count, proc_str);
-                let l2 = Line::from(vec![
-                    Span::styled(
-                        format!("{:>w$}", body, w = (area.width as usize).saturating_sub(2)),
-                        muted,
-                    ),
-                    Span::raw("  "),
-                ]);
-                (l1, l2)
-            }
-        };
-
-        f.render_widget(
-            Paragraph::new(vec![line1, line2]),
-            Rect::new(area.x, row_y, area.width, 2),
-        );
-    }
-}
-
-// ── Hop detail table ────────────────────────────────────────
-
-/// How long the connection has been up, under the router → ISP spine: the
-/// live state of the uptime monitor (`netwatch uptime` has the history).
-/// Falls back to one line when the graph has no room for the box.
-fn render_connection_uptime(f: &mut Frame, app: &App, rect: Rect, inner: Rect) {
+/// Whether the connection is up, for how long, and since when.
+fn connection_line(app: &App) -> Line<'static> {
     let t = &app.theme;
     let (state, headline, detail) = connection_text(
         app.uptime.connection(),
@@ -631,30 +528,785 @@ fn render_connection_uptime(f: &mut Frame, app: &App, rect: Rect, inner: Rect) {
         ConnState::Down => t.status_error,
         ConnState::Unknown => t.text_muted,
     };
-    let headline = Line::from(vec![
-        Span::styled(" ● ", Style::default().fg(dot)),
-        Span::styled(headline, Style::default().fg(t.text_primary).bold()),
-    ]);
-    let detail = Span::styled(format!(" {detail}"), Style::default().fg(t.text_muted));
-    let bottom = inner.y + inner.height;
-    if rect.y + rect.height <= bottom {
-        let block = widgets::panel_block(t)
-            .title(Line::from(Span::styled(
-                " connection ",
-                Style::default().fg(t.brand).bold(),
-            )))
-            .border_type(BorderType::Rounded);
-        let body = block.inner(rect);
-        f.render_widget(block, rect);
-        f.render_widget(Paragraph::new(vec![headline, Line::from(detail)]), body);
-    } else if rect.y < bottom {
-        let mut spans = headline.spans;
-        spans.push(detail);
+    Line::from(vec![
+        Span::styled("● ", Style::default().fg(dot)),
+        Span::styled(
+            format!("connection {headline}"),
+            Style::default().fg(t.text_primary),
+        ),
+        Span::styled(format!("  {detail}"), Style::default().fg(t.text_muted)),
+    ])
+}
+
+struct Node {
+    title: &'static str,
+    lines: [String; 3],
+    /// Its hop, for the distance to the next box.
+    hop: Option<usize>,
+    down: bool,
+}
+
+/// This machine, the router, the first hop off site and the target, with the
+/// time each stretch adds.
+fn render_chain(f: &mut Frame, app: &App, path: &Path, area: Rect) {
+    const BOX_MIN: u16 = 19;
+    const BOX_MAX: u16 = 26;
+    const GAP_MIN: u16 = 10;
+    let t = &app.theme;
+    let iface = app
+        .interface_info
+        .iter()
+        .find(|i| i.is_up && i.ipv4.is_some() && i.name != "lo0" && i.name != "lo");
+    let dash = || "—".to_string();
+    let mut nodes = vec![Node {
+        title: "this machine",
+        lines: [
+            app.config_collector.config.hostname.clone(),
+            iface.and_then(|i| i.ipv4.clone()).unwrap_or_else(dash),
+            iface.map_or_else(dash, |i| i.name.clone()),
+        ],
+        hop: None,
+        down: false,
+    }];
+    let hop_node = |i: usize, title: &'static str| {
+        let h = &path.hops[i];
+        Node {
+            title,
+            lines: [
+                h.ip.clone().unwrap_or_else(|| "no reply".into()),
+                match h.rtt {
+                    Some(rtt) => format!("hop {} · {}", h.number, ms(rtt)),
+                    None => format!("hop {}", h.number),
+                },
+                h.host
+                    .clone()
+                    .filter(|n| h.ip.as_ref() != Some(n))
+                    .unwrap_or_default(),
+            ],
+            hop: Some(i),
+            down: false,
+        }
+    };
+    let gateway_down = matches!(
+        app.uptime.connection(),
+        crate::uptime::Connection::Down {
+            hop: crate::uptime::Hop::Gateway,
+            ..
+        }
+    );
+    if !path.hops.is_empty() && path.arrived != Some(0) {
+        let mut router = hop_node(0, "router");
+        if path.hops[0].ip.is_none() {
+            // It answers its own address, and not the trace.
+            router.lines[0] = path.gateway.clone().unwrap_or_else(|| "no reply".into());
+        }
+        nodes.push(router);
+    } else if path.hops.is_empty() {
+        // Nothing traced: the router is still probed.
+        nodes.push(Node {
+            title: "router",
+            lines: [
+                path.gateway.clone().unwrap_or_else(dash),
+                app.health_prober
+                    .status()
+                    .gateway_rtt_ms
+                    .map_or_else(dash, ms),
+                String::new(),
+            ],
+            hop: None,
+            down: false,
+        });
+    }
+    if gateway_down {
+        if let Some(router) = nodes.get_mut(1).filter(|n| n.title == "router") {
+            router.lines[1] = "down".into();
+            router.down = true;
+        }
+    }
+    let room_for_isp = area.width >= 4 * BOX_MIN + 3 * GAP_MIN;
+    if let Some(i) = path.off_site().filter(|_| room_for_isp) {
+        nodes.push(hop_node(i, "isp gateway"));
+    }
+    if let Some(i) = path.arrived {
+        nodes.push(hop_node(i, "target"));
+    } else if !path.hops.is_empty() {
+        nodes.push(Node {
+            title: "target",
+            lines: [path.target.clone(), "no reply".into(), String::new()],
+            hop: None,
+            down: false,
+        });
+    }
+
+    let n = nodes.len() as u16;
+    let box_w = ((area.width.saturating_sub(GAP_MIN * (n - 1))) / n).min(BOX_MAX);
+    if box_w < BOX_MIN {
+        return;
+    }
+    // Capped, so that two boxes do not sit at opposite ends of the screen.
+    let gap = ((area.width - box_w * n) / (n - 1)).min(24);
+    let stretches = stretches(&path.hops);
+    let mut x = area.x;
+    let mut before: Option<&Node> = None;
+    for node in &nodes {
+        if let Some(prev) = before {
+            let wire = Rect::new(x, area.y, gap, 5);
+            render_wire(f, t, path, &stretches, prev, node, wire);
+            x += gap;
+        }
+        let rect = Rect::new(x, area.y, box_w, 5);
+        let mut panel = Panel::styled(vec![Span::styled(
+            node.title,
+            Style::default().fg(t.text_muted),
+        )]);
+        if node.down {
+            panel = panel.border(t.status_error);
+        }
+        let inner = panel.render(f, t, rect);
+        let room = usize::from(inner.width.saturating_sub(2));
+        let lines: Vec<Line> = node
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let style = match i {
+                    0 => Style::default().fg(t.text_primary).bold(),
+                    1 if node.down => Style::default().fg(t.status_error),
+                    _ => Style::default().fg(t.text_muted),
+                };
+                Line::from(Span::styled(
+                    format!(" {}", truncate_end(text, room)),
+                    style,
+                ))
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), inner);
+        x += box_w;
+        before = Some(node);
+    }
+}
+
+/// The line between two boxes: what the stretch adds over it, and how many
+/// hops it passes under it.
+fn render_wire(
+    f: &mut Frame,
+    t: &Theme,
+    path: &Path,
+    stretches: &[Option<(f64, f64)>],
+    from: &Node,
+    to: &Node,
+    area: Rect,
+) {
+    let row = |f: &mut Frame, dy: u16, text: String, color: Color| {
         f.render_widget(
-            Paragraph::new(Line::from(spans)),
-            Rect::new(rect.x, rect.y, rect.width, 1),
+            Paragraph::new(Span::styled(text, Style::default().fg(color)))
+                .alignment(Alignment::Center),
+            Rect {
+                y: area.y + dy,
+                height: 1,
+                ..area
+            },
+        );
+    };
+    let end = |n: &Node| n.hop.and_then(|i| stretches[i]).map(|s| s.1);
+    // From a router that kept quiet there is no telling which side of it the
+    // time went.
+    let start = if from.title == "this machine" {
+        Some(0.0)
+    } else {
+        end(from)
+    };
+    if let (Some(a), Some(b)) = (start, end(to)) {
+        row(f, 1, format!("+{}", ms(b - a)), t.text_primary);
+    }
+    let open = to.title == "target" && path.arrived.is_none();
+    let glyph = if open { "╌" } else { "─" };
+    row(f, 2, glyph.repeat(usize::from(area.width)), t.border);
+    let first = from.hop.map_or(0, |i| i + 1);
+    let last = to.hop.unwrap_or(if open { path.hops.len() } else { first });
+    if last > first {
+        row(f, 3, widgets::plural(last - first, "hop"), t.text_muted);
+    }
+}
+
+fn render_hops(f: &mut Frame, app: &App, path: &Path, area: Rect) {
+    let t = &app.theme;
+    if area.is_empty() {
+        return;
+    }
+    let muted = Style::default().fg(t.text_muted);
+    let at = |dy: u16| Rect {
+        y: area.y + dy,
+        height: 1,
+        ..area
+    };
+    let say = |f: &mut Frame, text: String, color: Color| {
+        f.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(color))),
+            at(0),
+        );
+    };
+    if let TracerouteStatus::Error(msg) = &path.status {
+        return say(f, format!("✗ {msg}"), t.status_error);
+    }
+    if path.hops.is_empty() {
+        let text = match path.status {
+            TracerouteStatus::Running => format!("tracing {}…", path.target),
+            _ => "not traced yet".to_string(),
+        };
+        return say(f, text, t.text_muted);
+    }
+
+    // hop, loss, rtt and jitter always; the bar and the history as they fit.
+    let w = usize::from(area.width);
+    let fixed = 5 + 7 + 11 + 8;
+    let host_w = (w * 30 / 100).clamp(15, 42).min(w.saturating_sub(fixed));
+    let rest = w.saturating_sub(fixed + host_w + 3);
+    let hist_w = if rest >= 50 { 24 } else { 0 };
+    let bar_w = match rest.saturating_sub(if hist_w > 0 { hist_w + 3 } else { 0 }) {
+        n if n >= 18 => n.min(60),
+        _ => 0,
+    };
+    let mut header = format!(
+        "{:<5}{:<host_w$}{:>7}{:>11}{:>8}",
+        "hop", "host", "loss", "rtt", "jitter"
+    );
+    if bar_w > 0 {
+        header.push_str(&format!("   {:<bar_w$}", "where the time goes"));
+    }
+    if hist_w > 0 {
+        header.push_str("   recent rtt");
+    }
+    f.render_widget(Paragraph::new(Span::styled(header, muted)), at(0));
+
+    let stretches = stretches(&path.hops);
+    let total = stretches.iter().flatten().last().map_or(0.0, |s| s.1);
+    let widest = widest(&stretches).map(|w| w.0);
+    let hs = app.health_prober.status();
+    for (dy, row) in shown_hops(path.hops.len(), usize::from(area.height - 1))
+        .into_iter()
+        .enumerate()
+    {
+        let rect = at(dy as u16 + 1);
+        let i = match row {
+            HopRow::Hop(i) => i,
+            HopRow::Skipped(n) => {
+                let text = format!("     … {}", widgets::plural(n, "more hop"));
+                f.render_widget(Paragraph::new(Span::styled(text, muted)), rect);
+                continue;
+            }
+        };
+        let h = &path.hops[i];
+        let name = match (&h.ip, &h.host) {
+            (Some(ip), Some(host)) if ip != host => format!("{ip}  {host}"),
+            (Some(ip), _) => ip.clone(),
+            (None, Some(host)) => host.clone(),
+            (None, None) => "no reply".to_string(),
+        };
+        let role = path.role(i).filter(|_| h.ip.is_some()).unwrap_or_default();
+        let name = truncate_end(&name, host_w.saturating_sub(1));
+        let role = truncate_end(role, host_w.saturating_sub(width(&name) + 3));
+        let pad = host_w.saturating_sub(width(&name) + 2 + width(&role));
+        // Round trips are not judged by size: a distant host is not a sick one.
+        // Loss that no later hop contradicts is.
+        let (loss, loss_color) = if h.rtt.is_none() && path.arrived.is_some() || h.quiet {
+            ("quiet".to_string(), t.text_muted)
+        } else if h.rtt.is_none() {
+            ("—".to_string(), t.text_muted)
+        } else if h.loss_pct > 0.0 {
+            (format!("{:.0}%", h.loss_pct), t.status_warn)
+        } else {
+            ("0%".to_string(), t.text_secondary)
+        };
+        let mut spans = vec![
+            Span::styled(format!("{:<5}", h.number), muted),
+            Span::styled(
+                name,
+                Style::default().fg(if h.ip.is_some() {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                }),
+            ),
+            Span::styled(format!("  {role}{}", " ".repeat(pad)), muted),
+            Span::styled(format!("{loss:>7}"), Style::default().fg(loss_color)),
+            Span::styled(
+                format!("{:>11}", h.rtt.map_or_else(|| "—".into(), ms)),
+                Style::default().fg(t.text_primary).bold(),
+            ),
+            Span::styled(
+                format!(
+                    "{:>8}",
+                    h.jitter.map_or_else(|| "—".into(), |j| format!("{j:.1}"))
+                ),
+                muted,
+            ),
+        ];
+        if bar_w > 0 {
+            let (from, to) = bar_cells(stretches[i], total, bar_w);
+            let color = if widest == Some(i) {
+                t.text_primary
+            } else {
+                t.text_muted
+            };
+            let dots = Style::default().fg(t.border);
+            spans.extend([
+                Span::raw("   "),
+                Span::styled("·".repeat(from), dots),
+                Span::styled("■".repeat(to - from), Style::default().fg(color)),
+                Span::styled("·".repeat(bar_w - to), dots),
+            ]);
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), rect);
+        if hist_w > 0 {
+            // The hops that are also probed all the time; a trace runs once.
+            let (series, times) = if h.ip.is_some() && h.ip == path.gateway {
+                (&hs.gateway_rtt_history, &hs.completed.gateway_history)
+            } else if h.ip.as_deref() == Some(crate::collectors::health::INTERNET_TARGET) {
+                (&hs.internet_rtt_history, &hs.completed.internet_history)
+            } else {
+                continue;
+            };
+            let plot = Rect {
+                x: rect.x + (fixed + host_w + 3 + bar_w + 3) as u16,
+                width: hist_w as u16,
+                ..rect
+            };
+            let trace = Trace::single(
+                app.graph_now(),
+                app.graph_span(GRAPH_SPAN),
+                usize::from(plot.width) * 2,
+                app.probe_signal(series, times),
+                |v| crate::graph::settled(crate::graph::robust_max(v, 0.95)),
+            );
+            let ramp = crate::graph::Ramp::flat(t.neutral());
+            crate::graph::show_area(f.buffer_mut(), plot, &trace, 0, &ramp, false);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum HopRow {
+    Hop(usize),
+    Skipped(usize),
+}
+
+/// Which hops `rows` rows show. The far end is the point of a trace, so a
+/// long one loses its middle.
+fn shown_hops(hops: usize, rows: usize) -> Vec<HopRow> {
+    if hops <= rows || rows < 3 {
+        return (0..hops.min(rows)).map(HopRow::Hop).collect();
+    }
+    let head = rows - 2;
+    (0..head)
+        .map(HopRow::Hop)
+        .chain([HopRow::Skipped(hops - head - 1), HopRow::Hop(hops - 1)])
+        .collect()
+}
+
+/// The cells of a `w`-wide bar that `stretch` fills, on a scale to `total`. A
+/// hop that answered fills at least one.
+fn bar_cells(stretch: Option<(f64, f64)>, total: f64, w: usize) -> (usize, usize) {
+    let Some((a, b)) = stretch.filter(|_| total > 0.0 && w > 0) else {
+        return (0, 0);
+    };
+    let cell = |v: f64| ((v / total * w as f64).round() as usize).min(w);
+    let from = cell(a).min(w - 1);
+    (from, cell(b).max(from + 1))
+}
+
+// ── the lists ───────────────────────────────────────────────
+
+/// `40s`, `6m`, `3h`, `2d`.
+fn age(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..=59 => format!("{s}s"),
+        s @ 60..=3_599 => format!("{}m", s / 60),
+        s @ 3_600..=86_399 => format!("{}h", s / 3_600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// When each of `ips` was first seen connected, of the connections still open.
+fn first_seen<'a>(app: &App, ips: &HashSet<&'a str>) -> HashMap<&'a str, Instant> {
+    let mut seen: HashMap<&str, Instant> = HashMap::new();
+    for c in app
+        .connection_timeline
+        .tracked
+        .iter()
+        .filter(|c| c.is_active)
+    {
+        let Some(ip) = crate::app::addr_parts(&c.key.remote_addr)
+            .0
+            .and_then(|ip| ips.get(ip))
+        else {
+            continue;
+        };
+        let at = seen.entry(ip).or_insert(c.first_seen);
+        *at = (*at).min(c.first_seen);
+    }
+    seen
+}
+
+/// The peers a list draws, each with its cursor index.
+type PeerRows<'a> = Vec<(usize, &'a Peer)>;
+
+fn render_lists(f: &mut Frame, app: &App, peers: &Peers, b: &Bands) {
+    let t = &app.theme;
+    let selected = peers.selected(app);
+    // The same window for the ages as for the rows.
+    let windows: Vec<(Rect, usize, PeerRows)> = peers
+        .lists(b)
+        .into_iter()
+        .map(|(rect, first, len)| {
+            let visible = usize::from(rect.height.saturating_sub(3));
+            let at = selected.checked_sub(first).filter(|&i| i < len);
+            let top = crate::ui::processes::window_top(at.unwrap_or(0), len, visible);
+            let rows = (first + top..first + len)
+                .take(visible)
+                .filter_map(|i| Some((i, peers.get(i)?)))
+                .collect();
+            (rect, len, rows)
+        })
+        .collect();
+    let mut ips: HashSet<&str> = windows
+        .iter()
+        .flat_map(|w| &w.2)
+        .map(|(_, p)| p.ip.as_str())
+        .collect();
+    ips.extend(peers.get(selected).map(|p| p.ip.as_str()));
+    let seen = first_seen(app, &ips);
+
+    for (n, (rect, len, rows)) in windows.iter().enumerate() {
+        let lan = n == 1;
+        let (title, what) = if lan {
+            ("lan peers", "peer")
+        } else {
+            ("remotes", "host")
+        };
+        let mut meta = widgets::plural(*len, what);
+        if *len > rows.len() && !rows.is_empty() {
+            // The cursor index of the first row, less that of the list's.
+            let base = if lan { peers.remote.len() } else { 0 };
+            let top = rows[0].0 - base;
+            meta = format!("{}-{} of {meta}", top + 1, top + rows.len());
+        }
+        let inner = Panel::new(title).meta(meta).render(f, t, *rect);
+        render_peer_rows(f, app, inner, rows, selected, &seen, lan);
+    }
+    if let Some(peer) = peers.get(selected) {
+        render_selected(f, app, b.selected, peer, seen.get(peer.ip.as_str()));
+    } else if !b.selected.is_empty() {
+        let inner = Panel::new("selected").render(f, t, b.selected);
+        f.render_widget(
+            Paragraph::new(" no host selected").style(Style::default().fg(t.text_muted)),
+            inner,
         );
     }
+}
+
+fn render_peer_rows(
+    f: &mut Frame,
+    app: &App,
+    inner: Rect,
+    rows: &[(usize, &Peer)],
+    selected: usize,
+    seen: &HashMap<&str, Instant>,
+    compact: bool,
+) {
+    let t = &app.theme;
+    if inner.height == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    // The cursor, then the host, which takes what the others leave.
+    let conns_w = 7;
+    let named = rows.iter().any(|(_, p)| p.name.is_some());
+    let process_w = if compact { 0 } else { 16 };
+    let state_w = if !compact && w >= 72 { 13 } else { 0 };
+    let age_w = if !compact && w >= 60 { 6 } else { 0 };
+    // Handshakes are timed by capture; with none timed there is no column.
+    let timed = rows.iter().any(|(_, p)| p.rtt_ms.is_some());
+    let rtt_w = if timed && w >= if compact { 44 } else { 66 } {
+        10
+    } else {
+        0
+    };
+    let others = 2 + conns_w + process_w + state_w + age_w + rtt_w;
+    let left = w.saturating_sub(others + 1);
+    let address_w = if named && left >= 38 { 17 } else { 0 };
+    let host_w = left - address_w;
+
+    let line = |cells: [(&str, Style); 7]| {
+        let left = |s: &str, w: usize| {
+            let s = truncate_end(s, w.saturating_sub(1));
+            let pad = w - width(&s).min(w);
+            format!("{s}{}", " ".repeat(pad))
+        };
+        let right = |s: &str, w: usize| {
+            let pad = w.saturating_sub(width(s));
+            format!("{}{s}", " ".repeat(pad))
+        };
+        let [host, address, process, conns, state, rtt, age] = cells;
+        let mut spans = Vec::new();
+        for (cell, w, is_left) in [
+            (host, host_w, true),
+            (address, address_w, true),
+            (process, process_w, true),
+            (conns, conns_w, false),
+            (state, state_w, false),
+            (rtt, rtt_w, false),
+            (age, age_w, false),
+        ] {
+            if w > 0 {
+                let text = if is_left {
+                    left(cell.0, w)
+                } else {
+                    right(cell.0, w)
+                };
+                spans.push(Span::styled(text, cell.1));
+            }
+        }
+        spans
+    };
+    let muted = Style::default().fg(t.text_muted);
+    let mut header = vec![Span::raw("  ")];
+    header.extend(line(
+        ["host", "address", "process", "conns", "state", "rtt", "age"].map(|h| (h, muted)),
+    ));
+    f.render_widget(
+        Paragraph::new(Line::from(header)),
+        Rect { height: 1, ..inner },
+    );
+    if rows.is_empty() && inner.height > 1 {
+        f.render_widget(
+            Paragraph::new("  no connections to other hosts").style(muted),
+            Rect {
+                y: inner.y + 1,
+                height: 1,
+                ..inner
+            },
+        );
+    }
+
+    for (dy, (i, p)) in rows.iter().enumerate() {
+        let rect = Rect {
+            y: inner.y + 1 + dy as u16,
+            height: 1,
+            ..inner
+        };
+        let is_selected = *i == selected;
+        let primary = Style::default().fg(t.text_primary);
+        let conns = p.conns.to_string();
+        let rtt = p.rtt_ms.map_or_else(|| "—".into(), ms);
+        let state = p.state();
+        let seen = seen
+            .get(p.ip.as_str())
+            .map_or_else(|| "—".into(), |at| age(at.elapsed()));
+        let mut spans = vec![Span::styled(
+            if is_selected { "▸ " } else { "  " },
+            Style::default().fg(t.brand),
+        )];
+        // With no column for it, the name stands in for the address.
+        let address = p.name.as_ref().map_or("", |_| p.ip.as_str());
+        spans.extend(line([
+            (p.label(), primary.bold()),
+            (address, muted),
+            match &p.process {
+                Some(name) => (name.as_str(), primary),
+                None => ("—", muted),
+            },
+            (&conns, primary),
+            (&state, muted),
+            (&rtt, primary),
+            (&seen, muted),
+        ]));
+        let row = Paragraph::new(Line::from(spans));
+        f.render_widget(
+            if is_selected {
+                row.style(Style::default().bg(t.selection_bg))
+            } else {
+                row
+            },
+            rect,
+        );
+    }
+}
+
+/// How far back the selected host's graph goes.
+const GRAPH_SPAN: Duration = Duration::from_secs(300);
+
+fn render_selected(f: &mut Frame, app: &App, area: Rect, peer: &Peer, seen: Option<&Instant>) {
+    if area.is_empty() {
+        return;
+    }
+    let t = &app.theme;
+    let title_room = usize::from(area.width).saturating_sub(16);
+    let inner = Panel::new(truncate_end(peer.label(), title_room))
+        .meta("selected")
+        .render(f, t, area);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+
+    let conns = app.connection_collector.connections();
+    let mut ports = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+    let mut processes = BTreeSet::new();
+    for c in conns.iter() {
+        let (ip, port) = crate::app::addr_parts(&c.remote_addr);
+        if ip != Some(peer.ip.as_str()) {
+            continue;
+        }
+        ports.extend(port.and_then(|p| p.parse::<u16>().ok()));
+        pids.extend(c.pid);
+        processes.extend(c.process_name.as_deref());
+    }
+    let list = |mut items: Vec<String>| {
+        let more = items.len().saturating_sub(3);
+        items.truncate(3);
+        let mut text = items.join(", ");
+        if more > 0 {
+            text.push_str(&format!(" +{more}"));
+        }
+        text
+    };
+    let mut address = peer.ip.clone();
+    if !ports.is_empty() {
+        let noun = if ports.len() == 1 { "port" } else { "ports" };
+        let ports = list(ports.iter().map(u16::to_string).collect());
+        address.push_str(&format!("  {noun} {ports}"));
+    }
+    let process = if processes.is_empty() {
+        "—".to_string()
+    } else {
+        let names = list(processes.iter().map(|s| s.to_string()).collect());
+        match pids.len() {
+            0 => names,
+            1 => format!("{names}, pid {}", pids.first().unwrap()),
+            n => format!("{names}, {n} pids"),
+        }
+    };
+    let rtt = match peer.rtt_ms {
+        Some(v) => ms(v),
+        None if app.packet_collector.is_capturing() => "no handshake seen yet".into(),
+        None => "not measured, needs capture".into(),
+    };
+    let facts = [
+        ("address", address),
+        ("process", process),
+        (
+            "conns",
+            if peer.established == peer.conns {
+                format!("{} established", peer.conns)
+            } else {
+                format!("{}, {} established", peer.conns, peer.established)
+            },
+        ),
+        (
+            "first seen",
+            seen.map_or_else(|| "—".into(), |at| format!("{} ago", age(at.elapsed()))),
+        ),
+        ("rtt", rtt),
+    ];
+    let value_w = usize::from(inner.width).saturating_sub(12);
+    let lines: Vec<Line> = facts
+        .into_iter()
+        .map(|(label, value)| {
+            Line::from(vec![
+                Span::styled(format!("{label:<12}"), Style::default().fg(t.text_muted)),
+                Span::styled(
+                    truncate_end(&value, value_w),
+                    Style::default().fg(t.text_primary),
+                ),
+            ])
+        })
+        .collect();
+    let facts_h = lines.len() as u16;
+    f.render_widget(Paragraph::new(lines), inner);
+
+    // A blank, the caption, two rows of plot or more, and the axis.
+    let (_, rest) = widgets::take_top(inner, facts_h + 1);
+    if rest.height >= 4 {
+        render_open_conns(f, app, rest, &peer.ip);
+    }
+}
+
+/// Connections to `ip` open at each moment of the last five minutes.
+fn render_open_conns(f: &mut Frame, app: &App, area: Rect, ip: &str) {
+    let t = &app.theme;
+    let muted = Style::default().fg(t.text_muted);
+    let now = app.graph_now();
+    let spans: Vec<(Instant, Option<Instant>)> = app
+        .connection_timeline
+        .tracked
+        .iter()
+        .filter(|c| crate::app::addr_parts(&c.key.remote_addr).0 == Some(ip))
+        .map(|c| (c.first_seen, (!c.is_active).then_some(c.last_seen)))
+        .collect();
+    let span = app.graph_span(GRAPH_SPAN);
+    let trace = Trace::single(
+        now,
+        span,
+        usize::from(area.width) * 2,
+        open_at(&spans),
+        |v| v.iter().copied().max().unwrap_or(0),
+    );
+    let peak = trace.ceilings()[0];
+
+    let caption = Line::from(vec![
+        Span::styled(
+            format!("open connections, {}", widgets::last(trace.window())),
+            muted,
+        ),
+        Span::styled(format!("  peak {peak}"), muted),
+    ]);
+    f.render_widget(Paragraph::new(caption), Rect { height: 1, ..area });
+    let plot = Rect {
+        y: area.y + 1,
+        height: area.height - 2,
+        ..area
+    };
+    let ramp = crate::graph::Ramp::flat(t.neutral());
+    crate::graph::show_area(f.buffer_mut(), plot, &trace, 0, &ramp, false);
+    let axis = Rect {
+        y: plot.bottom(),
+        height: 1,
+        ..area
+    };
+    let window = trace.window().as_secs();
+    let start = match (window / 60, window % 60) {
+        (0, s) => format!("-{s}s"),
+        (m, 0) => format!("-{m}m"),
+        (m, s) => format!("-{m}m{s:02}s"),
+    };
+    f.render_widget(Paragraph::new(start).style(muted), axis);
+    f.render_widget(
+        Paragraph::new("now")
+            .style(muted)
+            .alignment(Alignment::Right),
+        axis,
+    );
+}
+
+/// How many of `spans` (opened, and closed if it has) are open at any moment.
+fn open_at(spans: &[(Instant, Option<Instant>)]) -> crate::graph::Signal {
+    let mut changes: Vec<(Instant, i64)> = Vec::new();
+    for &(opened, closed) in spans {
+        changes.push((opened, 1));
+        changes.extend(closed.map(|at| (at, -1)));
+    }
+    // One that closes as another opens is both at once, not neither.
+    changes.sort_by_key(|&(at, d)| (at, -d));
+    let mut open = 0i64;
+    let counts = changes.into_iter().map(|(at, d)| {
+        open += d;
+        (at, Some(open.max(0) as u64))
+    });
+    let forever = Duration::from_secs(1 << 30);
+    crate::graph::Signal::timed(counts, Duration::from_millis(1), forever)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -664,7 +1316,7 @@ enum ConnState {
     Unknown,
 }
 
-/// The connection box's two lines, against an explicit `now` so the
+/// The connection's state in two parts, against an explicit `now` so the
 /// durations can be tested exactly.
 fn connection_text(
     conn: crate::uptime::Connection,
@@ -678,8 +1330,7 @@ fn connection_text(
         let at = jiff::Timestamp::from_second(at as i64)
             .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
             .to_zoned_datetime(now.time_zone().clone());
-        // The box is 34 columns; a date with a time does not fit beside
-        // the outage.
+        // A date is enough for an earlier day.
         if at.date() == now.date() {
             at.strftime("%H:%M").to_string()
         } else {
@@ -720,261 +1371,18 @@ fn connection_text(
     }
 }
 
-fn render_hop_detail(f: &mut Frame, app: &App, area: Rect, graph_hidden: bool) {
-    let t = &app.theme;
-    let result =
-        crate::app::safe_lock(&app.traceroute_runner.result, "topology::render_hop_detail");
-
-    let title_left = format!(" hop detail  self → {} ", result.target);
-    let title_right = match result.status {
-        TracerouteStatus::Idle => " press T to traceroute ".to_string(),
-        TracerouteStatus::Running => " ⏳ running… ".to_string(),
-        TracerouteStatus::Done => format!(" {} hops ", result.hops.len()),
-        TracerouteStatus::Error(_) => " error ".to_string(),
-    };
-    // The graph gives its rows to this table when it cannot draw. Say so, or
-    // a narrow terminal just looks like a tab with no topology on it.
-    let title_right = if graph_hidden {
-        format!(
-            "{}· graph needs {}×{} ",
-            title_right,
-            GRAPH_MIN_W + 2,
-            3 + 10 + 5 + 3
-        )
-    } else {
-        title_right
-    };
-    let title_right_color = match &result.status {
-        TracerouteStatus::Running => t.status_warn,
-        TracerouteStatus::Error(_) => t.status_error,
-        _ => t.text_muted,
-    };
-
-    let block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            title_left,
-            Style::default().fg(t.status_warn).bold(),
-        )))
-        .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(title_right_color),
-            ))
-            .alignment(Alignment::Right),
-        );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.height < 2 {
-        return;
-    }
-
-    // The host column gives up what an 80-column terminal does not have. At
-    // a fixed 32 the row was 80 wide in a 76-column panel: the header lost
-    // `loss` to `los` and every row lost its jitter.
-    let host_w = (inner.width as usize)
-        .saturating_sub(2 + HOP_FIXED_W)
-        .clamp(12, 32);
-    let header = format!(
-        "  {:>3}  {:<host_w$} {:<19}{:>8} {:>5} {:>6}",
-        "hop", "host", "ip", "rtt", "loss", "jitter"
-    );
-    let header_area = Rect {
-        x: inner.x + 1,
-        y: inner.y,
-        width: inner.width.saturating_sub(2),
-        height: 1,
-    };
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            header,
-            Style::default().fg(t.text_muted),
-        ))),
-        header_area,
-    );
-
-    if let TracerouteStatus::Error(ref msg) = result.status {
-        let msg_area = Rect {
-            x: inner.x + 2,
-            y: inner.y + 1,
-            width: inner.width.saturating_sub(2),
-            height: 1,
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("✗ {}", msg),
-                Style::default().fg(t.status_error),
-            ))),
-            msg_area,
-        );
-        return;
-    }
-
-    if matches!(result.status, TracerouteStatus::Idle) && result.hops.is_empty() {
-        let msg_area = Rect {
-            x: inner.x + 2,
-            y: inner.y + 1,
-            width: inner.width.saturating_sub(2),
-            height: 1,
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Press T to run traceroute against the gateway/selected remote.",
-                Style::default().fg(t.text_muted),
-            ))),
-            msg_area,
-        );
-        return;
-    }
-
-    let max_rows = inner.height.saturating_sub(1) as usize;
-    for (i, hop) in result.hops.iter().take(max_rows).enumerate() {
-        let row_y = inner.y + 1 + i as u16;
-        let later_hop_clean = result.hops[i + 1..]
-            .iter()
-            .any(|h| !h.rtt_ms.is_empty() && h.rtt_ms.iter().all(|r| r.is_some()));
-        render_hop_row(f, t, inner, row_y, hop, later_hop_clean, host_w);
-    }
-}
-
-fn render_hop_row(
-    f: &mut Frame,
-    t: &Theme,
-    inner: Rect,
-    row_y: u16,
-    hop: &crate::collectors::traceroute::TracerouteHop,
-    // Whether a hop further along answered every probe.
-    later_hop_clean: bool,
-    host_w: usize,
-) {
-    let host = hop
-        .host
-        .clone()
-        .or_else(|| hop.ip.clone())
-        .unwrap_or_else(|| "*".to_string());
-    let ip = hop.ip.clone().unwrap_or_else(|| "—".to_string());
-
-    let valid: Vec<f64> = hop.rtt_ms.iter().filter_map(|r| *r).collect();
-    let lost = hop.rtt_ms.len() - valid.len();
-    let loss_pct = if hop.rtt_ms.is_empty() {
-        100.0
-    } else {
-        (lost as f64) / (hop.rtt_ms.len() as f64) * 100.0
-    };
-    let avg_rtt = if valid.is_empty() {
-        None
-    } else {
-        Some(valid.iter().sum::<f64>() / valid.len() as f64)
-    };
-    let jitter = if valid.len() < 2 {
-        None
-    } else {
-        let mean = valid.iter().sum::<f64>() / valid.len() as f64;
-        let var = valid.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / valid.len() as f64;
-        Some(var.sqrt())
-    };
-
-    // The panel's own legend: ok, over 50 ms, over 200 ms. The table used a
-    // different scale — amber from 10 ms — so a 14 ms hop was drawn as a
-    // warning two rows under a legend that called it fine.
-    let rtt_color = match avg_rtt {
-        Some(r) if r < 50.0 => t.status_good,
-        Some(r) if r < 200.0 => t.status_warn,
-        Some(_) => t.status_error,
-        None => t.text_muted,
-    };
-
-    let rtt_str = avg_rtt
-        .map(|r| format!("{:.1}ms", r))
-        .unwrap_or_else(|| "—".to_string());
-    // A router that drops or rate-limits probes addressed to itself while
-    // the hops behind it answer every one is not losing traffic: packets
-    // plainly got through it. Calling that `67%` loss sends people to
-    // debug a gateway that is working.
-    let silent = loss_pct > 0.0 && later_hop_clean;
-    let loss_str = if loss_pct == 0.0 {
-        "0%".to_string()
-    } else if silent {
-        "quiet".to_string()
-    } else {
-        format!("{:.0}%", loss_pct)
-    };
-    let jitter_str = jitter
-        .map(|j| format!("{:.1}", j))
-        .unwrap_or_else(|| "—".to_string());
-
-    let line = Line::from(vec![
-        Span::styled("● ", Style::default().fg(rtt_color)),
-        Span::styled(
-            format!("{:>3} ", hop.hop_number),
-            Style::default().fg(t.text_muted),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("{:<host_w$}", truncate(&host, host_w)),
-            Style::default().fg(if hop.ip.is_some() {
-                t.text_primary
-            } else {
-                t.text_muted
-            }),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("{:<19}", truncate(&ip, 19)),
-            Style::default().fg(t.text_muted),
-        ),
-        Span::styled(format!("{:>8}", rtt_str), Style::default().fg(rtt_color)),
-        Span::raw(" "),
-        Span::styled(
-            format!("{:>5}", loss_str),
-            Style::default().fg(if loss_pct == 0.0 {
-                t.status_good
-            } else if silent {
-                t.text_muted
-            } else {
-                t.status_warn
-            }),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("{:>6}", jitter_str),
-            Style::default().fg(t.text_muted),
-        ),
-    ]);
-
-    let row_area = Rect {
-        x: inner.x + 1,
-        y: row_y,
-        width: inner.width.saturating_sub(2),
-        height: 1,
-    };
-    f.render_widget(Paragraph::new(line), row_area);
-}
-
-// ── helpers ─────────────────────────────────────────────────
-
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = vec![
-        widgets::hint("↑↓", "remote"),
+        widgets::hint("↑↓", "select"),
         widgets::hint("T", "trace"),
         widgets::hint("↵", "connections"),
     ];
     widgets::render_footer(f, app, area, hints);
 }
 
-fn health_dot(rtt: Option<f64>, loss: f64, t: &Theme) -> (&'static str, Color) {
-    match rtt {
-        Some(r) if loss == 0.0 && r < 50.0 => ("●", t.status_good),
-        Some(r) if loss < 50.0 && r < 200.0 => ("●", t.status_warn),
-        Some(_) => ("●", t.status_error),
-        None => ("○", t.text_muted),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{connection_text, ConnState};
-    use crate::app::App;
+    use super::*;
     use crate::config::NetwatchConfig;
     use crate::uptime::{Connection, Hop, LastOutage, Monitor};
     use ratatui::{backend::TestBackend, Terminal};
@@ -1021,8 +1429,7 @@ mod tests {
                 "since 14:50 (internet, 3m 00s)".into()
             )
         );
-        // An outage on an earlier day shows the date; a time beside it
-        // would not fit the box.
+        // An outage on an earlier day shows the date.
         let yesterday = Connection::Up {
             since: ago(86_400 + 3_600),
             last_outage: Some(LastOutage {
@@ -1080,14 +1487,54 @@ mod tests {
         );
     }
 
+    /// A hop at `n` with one probe result per entry.
+    fn hop(n: u8, ip: &str, rtt: &[Option<f64>]) -> TracerouteHop {
+        TracerouteHop {
+            hop_number: n,
+            host: None,
+            ip: (!ip.is_empty()).then(|| ip.to_string()),
+            rtt_ms: rtt.to_vec(),
+        }
+    }
+
+    fn traced(target: &str, hops: Vec<TracerouteHop>) -> TracerouteResult {
+        TracerouteResult {
+            completed: Some(Instant::now()),
+            completed_at: String::new(),
+            target: target.into(),
+            status: TracerouteStatus::Done,
+            reached: None,
+            hops,
+        }
+    }
+
+    fn home_trace() -> TracerouteResult {
+        traced(
+            "1.1.1.1",
+            vec![
+                hop(1, "192.168.0.1", &[Some(1.0), Some(1.2)]),
+                hop(2, "100.96.96.1", &[Some(10.6), Some(10.8)]),
+                hop(3, "1.1.1.1", &[Some(12.1), Some(12.3)]),
+            ],
+        )
+    }
+
+    fn app_with(conn: Connection, trace: Option<TracerouteResult>) -> App {
+        let mut app = App::prepare_with_config(NetwatchConfig::default());
+        app.uptime = Monitor::showing(conn);
+        app.config_collector.config.gateway = Some("192.168.0.1".into());
+        if let Some(trace) = trace {
+            *app.traceroute_runner.result.lock().unwrap() = trace;
+        }
+        app
+    }
+
     /// The rendered screen. Durations depend on the wall clock and on how
     /// long building the app took (seconds on Windows), so the render tests
     /// check layout and words, and the text tests above check durations.
-    fn screen(conn: Connection, w: u16, h: u16) -> String {
-        let mut app = App::prepare_with_config(NetwatchConfig::default());
-        app.uptime = Monitor::showing(conn);
+    fn screen(app: &App, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| super::render(f, &app, f.area())).unwrap();
+        terminal.draw(|f| render(f, app, f.area())).unwrap();
         let buf = terminal.backend().buffer();
         (0..buf.area.height)
             .map(|y| {
@@ -1099,53 +1546,177 @@ mod tests {
             .join("\n")
     }
 
-    fn secs_ago(s: u64) -> u64 {
-        jiff::Timestamp::now().as_second() as u64 - s
-    }
-
-    #[test]
-    fn the_connection_box_sits_under_the_router() {
-        let up = Connection::Up {
-            since: secs_ago(3 * 3600),
+    fn up() -> Connection {
+        Connection::Up {
+            since: jiff::Timestamp::now().as_second() as u64 - 3 * 3600,
             last_outage: None,
-        };
-        let s = screen(up, 140, 46);
-        let row = |needle: &str| s.lines().position(|l| l.contains(needle));
-        let (router, conn) = (row("╭ router"), row("╭ connection"));
-        assert!(router.is_some() && conn.is_some(), "{s}");
+        }
+    }
+
+    /// One hop, one round trip: the box and the table agree, each stretch is
+    /// the difference, and the sentence names the widest.
+    #[test]
+    fn the_path_shows_where_the_time_goes() {
+        let s = screen(&app_with(up(), Some(home_trace())), 150, 46);
+        for title in ["this machine", "router", "isp gateway", "target"] {
+            assert!(s.contains(&format!("╭ {title} ─")), "{title}: {s}");
+        }
+        for text in [
+            "+1.1 ms",
+            "+9.6 ms",
+            "+1.5 ms",
+            "hop 2 · 10.7 ms",
+            "79% of the round trip is between the router and the isp gateway.",
+            "● connection up 3h",
+            "since netwatch started",
+        ] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        let row = s
+            .lines()
+            .find(|l| l.contains("│ 2    100.96.96.1"))
+            .unwrap();
         assert!(
-            conn > router,
-            "connection box is not under the router:\n{s}"
+            row.contains("10.7 ms") && row.contains("isp gateway"),
+            "{row}"
         );
-        assert!(s.contains("● up 3h"), "{s}");
-        assert!(s.contains("since netwatch started"), "{s}");
     }
 
     #[test]
-    fn a_down_gateway_shows_in_the_box_and_on_the_router() {
+    fn a_down_gateway_shows_on_the_router_and_under_the_path() {
         let down = Connection::Down {
-            since: secs_ago(45),
+            since: jiff::Timestamp::now().as_second() as u64 - 45,
             hop: Hop::Gateway,
         };
-        let s = screen(down, 140, 46);
-        assert!(s.contains("● down "), "{s}");
+        let s = screen(&app_with(down, None), 140, 46);
+        assert!(s.contains("● connection down "), "{s}");
         assert!(s.contains("gateway not answering"), "{s}");
-        assert!(s.contains("│ down  —"), "router box: {s}");
+        assert!(s.contains("│ down "), "router box: {s}");
+    }
+
+    /// A short or narrow terminal loses the boxes, then hops from the middle,
+    /// and keeps the table's far end, the connection's state and the hosts.
+    #[test]
+    fn a_small_terminal_keeps_the_table_and_the_state() {
+        let mut hops: Vec<_> = (1..=14)
+            .map(|n| hop(n, &format!("203.0.113.{n}"), &[Some(f64::from(n))]))
+            .collect();
+        hops.push(hop(15, "1.1.1.1", &[Some(15.0)]));
+        let s = screen(&app_with(up(), Some(traced("1.1.1.1", hops))), 80, 24);
+        assert!(!s.contains("╭ router"), "{s}");
+        for text in ["more hops", "│ 15   1.1.1.1", "● connection up", "remotes"] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+    }
+
+    /// A router that ignores probes to itself is not losing traffic, and a
+    /// target that never answered is not a hop with 100% loss.
+    #[test]
+    fn silence_is_not_loss() {
+        let stats = hop_stats(&[
+            hop(1, "192.168.0.1", &[Some(1.0), None]),
+            hop(2, "", &[None, None]),
+            hop(3, "1.1.1.1", &[Some(9.0), Some(9.0)]),
+        ]);
+        assert!(stats[0].quiet && stats[1].quiet && !stats[2].quiet);
+        let s = screen(
+            &app_with(
+                up(),
+                Some(traced(
+                    "198.51.100.7",
+                    vec![
+                        hop(1, "192.168.0.1", &[Some(1.0)]),
+                        hop(2, "", &[None, None]),
+                    ],
+                )),
+            ),
+            150,
+            46,
+        );
+        assert!(!s.contains("100%"), "{s}");
+        assert!(
+            s.contains("198.51.100.7 did not answer. The last reply was from hop 1."),
+            "{s}"
+        );
     }
 
     #[test]
-    fn a_short_terminal_gets_one_line() {
-        let up = Connection::Up {
-            since: secs_ago(60),
-            last_outage: None,
-        };
-        // At the graph's minimum height there is no room for the box.
-        let s = screen(up, 140, 26);
-        assert!(!s.contains("╭ connection"), "{s}");
-        assert!(
-            s.lines()
-                .any(|l| l.contains("● up ") && l.contains("since netwatch started")),
-            "{s}"
+    fn a_hop_that_answers_sooner_than_a_nearer_one_adds_nothing() {
+        let stats = hop_stats(&[
+            hop(1, "192.168.0.1", &[Some(4.0)]),
+            hop(2, "100.96.96.1", &[Some(3.0)]),
+            hop(3, "", &[None]),
+            hop(4, "1.1.1.1", &[Some(10.0)]),
+        ]);
+        let s = stretches(&stats);
+        assert_eq!(
+            s,
+            [Some((0.0, 4.0)), Some((4.0, 4.0)), None, Some((4.0, 10.0))]
         );
+        assert_eq!(widest(&s), Some((3, 0.6)));
+        assert_eq!(bar_cells(s[0], 10.0, 20), (0, 8));
+        assert_eq!(bar_cells(s[1], 10.0, 20), (8, 9));
+        assert_eq!(bar_cells(s[2], 10.0, 20), (0, 0));
+        assert_eq!(bar_cells(s[3], 10.0, 20), (8, 20));
+        assert_eq!(bar_cells(Some((10.0, 10.0)), 10.0, 20), (19, 20));
+    }
+
+    #[test]
+    fn a_long_trace_loses_its_middle() {
+        use HopRow::{Hop, Skipped};
+        assert_eq!(shown_hops(3, 5), [Hop(0), Hop(1), Hop(2)]);
+        assert_eq!(shown_hops(9, 4), [Hop(0), Hop(1), Skipped(6), Hop(8)]);
+        assert_eq!(shown_hops(9, 0), []);
+    }
+
+    #[test]
+    fn open_connections_are_counted_at_each_moment() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(400);
+        let at = |s| start + Duration::from_secs(s);
+        let spans = [
+            (at(0), None),            // open all along
+            (at(240), Some(at(290))), // came and went
+            (at(10), Some(at(40))),
+        ];
+        let open = |spans: &[_], secs| {
+            let span = crate::graph::Stretch::new(start, Duration::from_secs(secs));
+            Trace::single(now, span, 8, open_at(spans), |_| 9).values(0)
+        };
+        // The most at once in each fifty seconds.
+        assert_eq!(open(&spans, 400), [2, 1, 1, 1, 2, 2, 1, 1]);
+        assert_eq!(open(&spans[2..3], 100), [0; 8]);
+    }
+
+    /// A click lands on the row under it, in either list.
+    #[test]
+    fn a_click_selects_the_host_under_it() {
+        let mut app = app_with(up(), Some(home_trace()));
+        let row = |remote: &str| crate::collectors::connections::Connection {
+            remote_addr: remote.into(),
+            ..crate::testutil::connections::synthetic_connections(1, 1).remove(0)
+        };
+        app.connection_collector.publish_for_test(vec![
+            row("203.0.113.5:443"),
+            row("203.0.113.6:443"),
+            row("192.168.1.9:22"),
+            // This machine, not a host it talks to.
+            row("[::ffff:127.0.0.1]:3000"),
+        ]);
+        assert_eq!(selectable_peers(&app).len(), 3);
+        let area = Rect::new(0, 0, 150, 46);
+        for (ip, index) in [("203.0.113.6", 1), ("192.168.1.9", 2), ("203.0.113.5", 0)] {
+            let s = screen(&app, area.width, area.height);
+            let (y, line) = s
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.contains(ip))
+                .last()
+                .unwrap();
+            let x = line[..line.find(ip).unwrap()].chars().count();
+            click(&mut app, area, x as u16, y as u16);
+            assert_eq!(app.ui.scroll.topology_scroll, index, "{ip}\n{s}");
+            assert_eq!(selected_peer(&app).as_deref(), Some(ip));
+        }
     }
 }

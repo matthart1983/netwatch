@@ -475,6 +475,9 @@ impl Report {
                     StepKind::Escalate => "escalate",
                 };
                 m.push_str(&format!("- _{marker}_ {} — {}", step.text, step.detail));
+                if let Some(command) = step.command.as_ref().filter(|c| **c != step.detail) {
+                    m.push_str(&format!("\n  - `{command}`"));
+                }
                 match &step.applied {
                     Some(Applied::Yes { at, before, after }) => {
                         m.push_str(&format!(

@@ -96,7 +96,7 @@ NetWatch ships the FoxIO BSD-3 lookup database and lets you overlay your own ent
 ### Capture export
 
 Press `w` in the Packets tab to export the packets the list shows, after any display filter
-and `x` (expert findings only).
+and `x` (findings only).
 `Shift+E` does the same for a frozen [Flight Recorder](#flight-recorder) incident. Either one
 opens a preview first. The preview freezes the selection, counts what will be written and
 what will be left out, and says what the file will hold. `Enter` writes, `f` switches between
@@ -326,12 +326,13 @@ The loop is **observe → promote → warn**:
    SNI (read from the cleartext TLS/QUIC ClientHello — no decryption needed),
    ASN organization, and port. The learned baseline **persists across
    restarts** (`<state_dir>/netwatch/egress-profiles.json`; saved once a
-   minute and at quit) and ages out destinations not seen for 30 days. The
-   `First`/`Last` columns show how long each destination has been known —
-   the evidence you review before promoting.
-2. **Promote** — `Enter` ratifies just the selected process (the status line
-   reports what the promotion adds, e.g. `+2 SNI, +1 ports`); `Shift+P`
-   ratifies everything observed. Both **merge** into
+   minute and at quit) and ages out destinations not seen for 30 days. What the
+   policy does not cover is under `to review`, with who runs the network, when it was
+   first seen and the reason; the rest is under `allowed`, with what in the rule
+   matched it.
+2. **Promote** — `Enter` allows what is selected: one destination, or everything a
+   program has done when its row is selected. `what allowing it changes` shows the lines
+   first. `Shift+P` allows everything observed. Both **merge** into
    `<config_dir>/netwatch/egress-policy.toml` (e.g. `~/.config/netwatch/` on
    Linux) — hand edits, comments, and rules for other processes survive.
    Review before trusting: human ratification is what keeps a compromised
@@ -346,8 +347,8 @@ The loop is **observe → promote → warn**:
 Sharp edges handled for you:
 
 - **ECH**: a flow with Encrypted ClientHello has no readable inner SNI, so a policy
-  miss may be "name unreadable" rather than real drift — those rows show `? ech`
-  (and the alert says so) instead of a red `✗ drift`.
+  miss may be "name unreadable" rather than real drift — those rows say `name is
+  encrypted, cannot check` (and the alert says so) instead of `new, not in its rule`.
 - **Wildcard suggestions**: when ≥3 subdomains of one apex accumulate in a rule,
   promotion writes a `# suggestion: *.apex.tld would cover N entries` comment above
   the rule. It never collapses silently — widening the allowlist is your call.
@@ -358,7 +359,7 @@ Sharp edges handled for you:
   key and the file, on stderr when a session starts, in the log, in Settings, in the
   Egress tab and in `netwatch doctor`, as for [`config.toml`](#configuration). It
   matters more here. An empty list means unrestricted, so `allow_snis` for `allow_sni`
-  is a rule that restricts no name. The tab stops calling such a policy `all precise`.
+  is a rule that restricts no name. The tab does not say `● nothing to review` in green for such a policy.
   Promoting a rule keeps such a key, as it keeps the rule's `block` table.
 
 **Structured export.** Press `e` on the Egress tab to write the attributed
@@ -599,7 +600,7 @@ The format is experimental: it can change in any release.
 
 ### Uptime report
 
-The Topology tab's *connection* box shows the live state: how long the connection has been up
+The last line of the Topology tab's path panel shows the live state: how long the connection has been up
 (since netwatch started, or since the last outage it saw, with the hop and how long it lasted),
 or how long it has been down and which hop is not answering. It follows the rules below and
 works with `record_uptime = false`.
@@ -808,7 +809,7 @@ start, so there is nothing to validate.
 | `1`–`9`, `0` | Switch tabs (`9` Diagnose, `0` Egress) |
 | `P` | Promote observed egress baseline → `egress-policy.toml` |
 | `↑` `↓` | Navigate |
-| `p` | Pause / resume |
+| `p` | Pause / resume collection, the packet capture included. Packets that arrive while paused are not kept, so the egress policy does not see them either |
 | `r` | Force refresh |
 | `R` | Arm / reset flight recorder |
 | `F` | Freeze current incident window |
@@ -820,8 +821,9 @@ start, so there is nothing to validate.
 | `T` | Traceroute |
 | `W` | Whois lookup |
 | `t` | The tab's own time control: scale (Dashboard), range (Stats, Timeline), run test (Diagnose) |
-| `V` | Cycle view: full → lite → dense (dense needs 130×44, then grows to fit) |
+| `V` | Cycle view: full → lite → dense (all four dense boxes need 130×30, and grow to fit) |
 | `L` | Switch to the Lite view |
+| `C` | How to turn capture on, when it was refused. `y` copies the commands |
 | `,` | Settings |
 | `:` | Command palette: type part of an action's name, `↵` runs it |
 | `Esc` | Back to the tab `↵` drilled in from |
@@ -842,6 +844,16 @@ start, so there is nothing to validate.
 | `e` | Export connections to JSON + CSV |
 | `g` | Toggle GeoIP column |
 
+A filter of `local:` and an address keeps the connections from it.
+
+### Interfaces
+| Key | Action |
+|-----|--------|
+| `↑` `↓` | Select an interface |
+| `f` | Cycle the list: active, all, wifi, vpn, idle |
+| `t` | Throughput scale: linear or log |
+| `Enter` | List the connections from its address |
+
 ### Packets
 | Key | Action |
 |-----|--------|
@@ -854,11 +866,22 @@ start, so there is nothing to validate.
 | `/` | Display filter |
 | `s` | Stream view |
 | `w` | Preview and export the shown packets as PCAPNG or PCAP |
-| `x` | Clear packets |
+| `d` | More rows for the selected packet |
+| `y` | Copy the selected packet |
+| `x` | Show only findings: warnings, errors and resends |
+| `n`/`N` | Next/previous finding |
 | `m` | Bookmark packet |
-| `n`/`N` | Next/prev bookmark |
+| `]`/`[` | Next/previous bookmark |
+| `X` | Clear packets |
 | `f` | Auto-follow |
 | `W` | Whois lookup for selected packet IPs |
+
+The info column says what a packet did before what it carries: `resend of #9, 250 ms later`,
+`rst, the server closed it`, `slow: 40 ms, usually 1.2 ms`. `gap` is the time since the packet on
+the row above, so with a filter on it is the time since the last packet that passed. "Client" and
+"server" are named only when the capture saw the connection open, and an answer is called slow only
+against what that resolver has been learned to take. A resend is data sent twice with one sequence
+number; the capture cannot say whether the data or its acknowledgement was lost.
 
 ### Stream View
 | Key | Action |
@@ -868,31 +891,58 @@ start, so there is nothing to validate.
 | `h` | Toggle hex/text |
 | `Esc` | Close |
 
+### Stats
+| Key | Action |
+|-----|--------|
+| `t` | Cycle range: 1m, 5m, 15m, 1h, 24h, session |
+
+Counts start when netwatch does. A range is compared with the same length of time before it once
+both have been watched; 24h and the session have no comparison. Protocols, processes, remotes and
+DNS lookups are read from packets, so they need capture. Round trips and retransmits are the
+kernel's (Linux and macOS): round trips are for the connections open now, whatever the range, and
+a socket that opens and closes between two reads, five refreshes apart, is missed.
+
 ### Topology
 | Key | Action |
 |-----|--------|
-| `T` | Traceroute to selected host |
-| `Enter` | Jump to Connections for host |
-| `Esc` | Close traceroute overlay |
+| `↑` `↓` | Select a host: remotes, then LAN peers |
+| `T` | Trace the path to the selected host |
+| `Enter` | Open Connections, filtered to the host |
+| `Esc` | Clear the trace |
+
+The path panel splits the round trip by hop: a box's `+9.6 ms` and the filled part of its bar
+are what that stretch adds. Hop times come from one trace, so they are a snapshot; `recent rtt`
+is drawn for the hops netwatch also probes continuously, the router and `1.1.1.1`.
 
 ### Timeline
 | Key | Action |
 |-----|--------|
-| `t` | Cycle time window (1m–1h) |
+| `↑` `↓` | Select an event; the cursor goes to its time |
+| `←` `→` | Move the cursor through time, to compare each metric before and after |
+| `Esc` | Put the cursor back on now |
+| `f` | Cycle events: notable, all, crit, warn, conn, dns, rtt, iface |
+| `t` | Cycle time window (1m–1h; metrics are kept for 10 minutes) |
 | `Enter` | Jump to Connections |
 
 ### Processes
 | Key | Action |
 |-----|--------|
 | `↑` `↓` | Navigate |
+| `Space` | Fold or open the pids of the program under the cursor |
+| `z` | Fold or open every program |
+| `Enter` | List its connections |
 | `e` | Export connections to JSON + CSV |
 
 ### Egress
 | Key | Action |
 |-----|--------|
-| `↑` `↓` | Select / scroll profiles |
-| `Enter` | Promote selected process (merges; status line shows the diff) |
-| `P` | Promote all → `egress-policy.toml` |
+| `↑` `↓` | Move through `to review`, then `allowed` |
+| `Enter` | Allow the selected destination, or all the selected program has done |
+| `P` | Allow everything observed → `egress-policy.toml` |
+| `x` | Remove the selected program's rule, after a confirm |
+| `Space` `z` | Fold one program, or every one |
+| `d` | Show or hide the detail and what allowing it changes |
+| `H` | Include programs from earlier sessions |
 | `e` | Export attributed egress records → `~/netwatch_egress_<ts>.ndjson` |
 
 ### Dense view
@@ -1051,9 +1101,9 @@ echo "After logging in again, run $bin"
 When capture is refused, netwatch prints a shorter form of this for a binary it can change in
 place, such as a package's. A binary on a read-only store stops
 it at `chown` before anything is granted, and needs the recipe above. `netwatch doctor
---check-capture` prints it with each command on its own row. The Dashboard and Packets headers
-draw it whole, or, when the terminal has too few rows or columns, point to doctor and to this
-section instead:
+--check-capture` prints it with each command on its own row. On screen, `C` shows it
+and `y` copies it; in a terminal too narrow to draw it whole, the panel points to doctor and to
+this section instead:
 
 ```bash
 b=$(readlink -f "$(which netwatch)") && [ -f "$b" ] && sudo groupadd -f netwatch && sudo usermod -aG netwatch "$USER" && sudo chown root:netwatch "$b" && sudo chmod 0750 "$b" && sudo setcap 'cap_net_raw,cap_bpf,cap_perfmon+eip' "$b" && echo 'Log in again to join the group: netwatch cannot start until you do'
@@ -1237,6 +1287,7 @@ defaults apply as before.
 | `default_tab` | `"dashboard"` | `dashboard` `connections` `interfaces` `packets` `stats` `topology` `timeline` `processes` `diagnose` `egress` `insights` | `insights` is a legacy alias for Diagnose. Tab shown on launch in the full view. |
 | `graph_style` | `"dots"` | `dots` `bars` | Chart rendering for every sparkline in the app. `dots` is the braille area plot: two samples per cell column and four times the vertical resolution, so a sparkline carries twice the history in the same width. `bars` is solid blocks, for terminals whose font has no braille coverage — there the area plot renders as empty boxes. |
 | `graph_fade` | `true` | `true` `false` | The magnitude gradient: every cell is coloured by how high it sits — dim at the baseline, the series colour in the middle, lightened at the peak. It is what makes a filled area read as depth rather than as a block. Under the `terminal` theme it steps from each series colour to its bright palette variant instead of blending, so no colour is invented. |
+| `graph_motion` | `false` | `true` `false` | How graphs update; `graph updates` in the settings popup. `false` (`tick`): one step per sample, every `refresh_rate_ms`. A sample comes in at the right edge and moves left, and a window has its full length from the start. `true` (`smooth`): graphs slide all the time, at up to 60 frames a second, or 30 over SSH, and ease into a new scale. Only the graphs are repainted in between. On Linux the smooth throughput graphs read the interface counters every 100 ms, whatever `refresh_rate_ms` is. |
 | `groups_start_collapsed` | `true` | `true` `false` | Whether the grouped tables (Connections, Egress) open folded. Folded answers "what is on this machine" in one glance; `false` is closer to the old flat tables. |
 | `confirm_quit` | `false` | `true` `false` | Ask "Quit netwatch?" before `q` quits; `y`, `q` or `Enter` confirms, any other key stays. `Ctrl+C` always quits at once. |
 
@@ -1247,8 +1298,8 @@ graph_style = "bars"
 graph_fade  = false
 ```
 
-`graph_style` governs *every* chart routed through the graph module — the Dashboard's hero
-tiles and throughput plot, per-interface sparklines, in-row connection lines, RTT history,
+`graph_style` governs *every* chart routed through the graph module — the Dashboard's health
+strip and throughput plot, per-interface sparklines, in-row connection lines, RTT history,
 timeline tracks, and Lite's charts. There is one braille renderer behind it, shared with the
 Dense view's mirrored plot, so no two graphs in the tool can drift apart in texture or in
 colour. The Dense view is the one place that stays braille regardless of the setting: it has

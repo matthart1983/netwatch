@@ -63,7 +63,7 @@ pub struct NetwatchConfig {
     pub theme: String,
 
     /// Which view starts: `full` (the tabbed TUI), `lite` (one 80×24 screen),
-    /// or `dense` (the four-box 130×44 screen). `full` stays the default —
+    /// or `dense` (the four-box screen, 130×30 or larger). `full` stays the default —
     /// the other two are opt-in, and `--view` overrides this for one run.
     #[serde(default = "default_view")]
     pub view: String,
@@ -89,6 +89,11 @@ pub struct NetwatchConfig {
     /// is invented.
     #[serde(default = "default_graph_fade")]
     pub graph_fade: bool,
+
+    /// How graphs update: `graph updates` in the settings. `false`, `tick`:
+    /// one step a refresh. `true`, `smooth`: they move all the time.
+    #[serde(default = "default_graph_motion")]
+    pub graph_motion: bool,
 
     /// Sandbox enforcement mode — `"on"` (best-effort, default),
     /// `"strict"` (refuse to start if the platform backend can't apply),
@@ -284,6 +289,10 @@ fn default_graph_style() -> String {
     "dots".into()
 }
 
+fn default_graph_motion() -> bool {
+    false
+}
+
 /// On: the gradient is what makes a filled area read as depth.
 fn default_graph_fade() -> bool {
     true
@@ -329,6 +338,7 @@ impl Default for NetwatchConfig {
             view: default_view(),
             graph_style: default_graph_style(),
             graph_fade: default_graph_fade(),
+            graph_motion: default_graph_motion(),
             diagnose_record_episodes: default_record_episodes(),
             record_uptime: default_record_uptime(),
             third_party_probes: default_third_party_probes(),
@@ -3144,6 +3154,7 @@ api_only = 1
             view: "dense".into(),
             graph_style: "bars".into(),
             graph_fade: false,
+            graph_motion: true,
             sandbox: "strict".into(),
             tls_keylog_path: "/tmp/sslkeylog.txt".into(),
             egress_violation_cooldown_secs: 120,

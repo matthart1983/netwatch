@@ -3,6 +3,7 @@ use crate::collectors::packets::{
     ascii_dump_wide, format_endpoint, hex_dump_wide, matches_packet_in, parse_filter, port_label,
     CapturedPacket, ExpertSeverity, FilterExpr, StreamDirection,
 };
+use crate::ui::packet_words::{self, duration, Context, Resend, Tone};
 use crate::ui::stream_context;
 use crate::ui::text::truncate_end as truncate_info;
 use crate::ui::widgets;
@@ -10,6 +11,7 @@ use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap},
 };
+use std::collections::HashMap;
 
 /// Below this the decode and the stream will not both fit, so the decode
 /// takes the row on its own.
@@ -38,35 +40,30 @@ fn lower_panes(area: Rect) -> (Rect, Option<Rect>) {
     (cols[0], Some(cols[1]))
 }
 
-/// Split the decode column into protocol detail, payload and hex.
+/// Split the decode into what the packet is, its layers, and its bytes.
 ///
 /// Fixed proportions, for the same reason as [`lower_panes`]: sizing the
-/// protocol box to its own line count made the payload and hex boxes below it
-/// slide up and down by several rows on every arrow keypress, because a dns
-/// reply and a tcp ack do not decode to the same number of lines. The boxes
-/// below have to stay where they are; a decode that overruns its box is a
-/// smaller problem than three boxes that never sit still.
-fn detail_rows(area: Rect) -> std::rc::Rc<[Rect]> {
-    // Three boxes need three rows of content and six of border. In fewer than
-    // twelve the payload and hex boxes were two borders with nothing between
-    // them, so a short column is the protocol decode and nothing else.
-    let constraints = if area.height < 12 {
-        [
-            Constraint::Min(0),
-            Constraint::Length(0),
-            Constraint::Length(0),
-        ]
+/// layers to their own line count made the bytes below them slide up and down
+/// on every arrow keypress, because a dns reply and a tcp ack do not decode
+/// to the same number of lines. A decode that overruns its rows is a smaller
+/// problem than a panel that never sits still; `d` gives it more.
+fn detail_rows(area: Rect) -> [Rect; 3] {
+    // With fewer rows than this the bytes would be a heading and nothing.
+    let bytes = if area.height < 9 {
+        0
     } else {
-        [
-            Constraint::Percentage(50),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ]
+        (area.height * 2 / 5).max(4)
     };
-    Layout::default()
+    let says = if area.height < 9 { 1 } else { 3 };
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area)
+        .constraints([
+            Constraint::Length(says),
+            Constraint::Min(0),
+            Constraint::Length(bytes),
+        ])
+        .split(area);
+    [rows[0], rows[1], rows[2]]
 }
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
@@ -83,54 +80,41 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         // the layout asked for 33 rows, and in an 80×24 terminal the solver
         // found the missing nine by shrinking the header to nothing: the tab
         // bar was not drawn at all.
-        let detail = 16.min(area.height.saturating_sub(3 + 1 + 8 + 3)).max(5);
+        let wanted = (area.height * 9 / 20).clamp(16, 24);
+        let detail = wanted.min(area.height.saturating_sub(3 + 1 + 8 + 3)).max(5);
         (Constraint::Min(4), Constraint::Length(detail))
     };
-    // The failure takes the verdict's row, and more for a fix that fits. Those
-    // rows come off the top before the layout runs, which could shrink a header
-    // and cut the fix short. The whole fix takes only rows the panes below can
-    // do without; anything shorter gets the pointer.
-    let spare = area.height.saturating_sub(2 + 1 + 10 + 16 + 3);
-    let failure_rows = crate::ui::widgets::capture_failure(app).map_or(0, |error| {
-        crate::ui::widgets::capture_failure_lines(&app.theme, &error, area.width, spare).len()
-            as u16
-    });
-    let (header, area) = if failure_rows > 0 {
-        let (header, rest) = crate::ui::widgets::take_top(area, 2 + failure_rows);
-        (Some(header), rest)
-    } else {
-        (None, area)
-    };
+    let (header, area) = crate::ui::widgets::take_top(area, 3);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(if header.is_some() { 0 } else { 3 }), // header
-            Constraint::Length(1),                                    // capture control strip
-            list_constraint,                                          // packet list
-            detail_constraint,                                        // detail pane
-            Constraint::Length(3),                                    // footer
+            Constraint::Length(1), // capture control strip
+            list_constraint,       // packet list
+            detail_constraint,     // detail pane
+            Constraint::Length(3), // footer
         ])
         .split(area);
 
     let packets = app.packet_collector.get_packets();
-    render_header(f, app, header.unwrap_or(chunks[0]), packets.len());
-    render_capture_strip(f, app, &packets, chunks[1]);
-    render_packet_list(f, app, &packets, chunks[2]);
+    let resends = resends(app, &packets);
+    render_header(f, app, header, packets.len());
+    render_capture_strip(f, app, &packets, chunks[0]);
+    render_packet_list(f, app, &packets, &resends, chunks[1]);
     if app.ui.stream_view_open {
         // `s` opens the full conversation, which wants the whole row.
-        render_stream_view(f, app, chunks[3]);
+        render_stream_view(f, app, chunks[2]);
     } else {
         // Decode on the left, the flow it belongs to on the right. A decoded
         // packet without its stream is a sentence without the paragraph: the
         // reply is 41ms, and whether that matters is a property of the other
         // thirty-seven queries this resolver answered in the last minute.
-        let (detail, stream) = lower_panes(chunks[3]);
-        render_detail(f, app, &packets, detail);
+        let (detail, stream) = lower_panes(chunks[2]);
+        render_detail(f, app, &packets, &resends, detail, stream.is_some());
         if let Some(stream) = stream {
             render_stream_summary(f, app, &packets, stream);
         }
     }
-    render_footer(f, app, chunks[4]);
+    render_footer(f, app, chunks[3]);
 }
 
 /// What the capture is doing, on its own row.
@@ -152,6 +136,11 @@ fn render_capture_strip(f: &mut Frame, app: &App, packets: &[CapturedPacket], ar
         // mistake for their own traffic are worse than no packets.
         if app.diagnose.is_demo() {
             crate::ui::widgets::Control::state("capture", "DEMO recorded conversation")
+        } else if capturing && app.ui.paused {
+            crate::ui::widgets::Control::state(
+                "capture",
+                format!("⏸ {} paused", app.capture_interface),
+            )
         } else if capturing {
             crate::ui::widgets::Control::state("capture", format!("● {}", app.capture_interface))
         } else {
@@ -211,7 +200,7 @@ fn render_capture_strip(f: &mut Frame, app: &App, packets: &[CapturedPacket], ar
             Style::default().fg(t.text_muted),
         ),
     ];
-    if capturing {
+    if capturing && !app.ui.paused {
         meta.push(Span::styled(
             format!(" · {} pkt/s", stats.rate_pps()),
             Style::default().fg(t.text_muted),
@@ -224,9 +213,9 @@ fn render_capture_strip(f: &mut Frame, app: &App, packets: &[CapturedPacket], ar
         crate::ui::widgets::hint(
             "x",
             if app.ui.packet_expert_only {
-                "expert only ✓"
+                "findings only ✓"
             } else {
-                "expert only"
+                "findings only"
             },
         ),
         crate::ui::widgets::hint("c", if capturing { "stop" } else { "capture" }),
@@ -263,29 +252,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect, pkt_count: usize) {
         ));
     }
 
-    if let Some(e) = crate::ui::widgets::capture_failure(app) {
-        let line1 = crate::ui::widgets::build_header_line(app, Some(extra), area.width);
-        let mut lines = vec![line1];
-        // The tab row above and the border below.
-        lines.extend(crate::ui::widgets::capture_failure_lines(
-            &app.theme,
-            &e,
-            area.width,
-            area.height.saturating_sub(2),
-        ));
-        let header = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(app.theme.border)),
-        );
-        f.render_widget(header, area);
-    // No export-status branch here: the toast belongs to the footer, which
-    // draws it for every tab. Packets used to render its own because the
-    // header's copy was suppressed on this tab; with one owner, a second
-    // copy is just the same sentence twice on one screen.
-    } else {
-        crate::ui::widgets::render_header_with_extra(f, app, area, extra);
-    }
+    crate::ui::widgets::render_header_with_extra(f, app, area, extra);
 }
 
 /// A packet's summary without the `src → dst` it opens with.
@@ -543,23 +510,88 @@ pub fn effective_packet_filter(app: &App) -> Option<FilterExpr> {
 pub fn visible_packets<'a>(app: &App, packets: &'a [CapturedPacket]) -> Vec<&'a CapturedPacket> {
     let expr = effective_packet_filter(app);
     let index_space = app.packet_collector.index_space();
+    let resends = if app.ui.packet_expert_only {
+        resends(app, packets)
+    } else {
+        HashMap::new()
+    };
     packets
         .iter()
         .filter(|p| {
             expr.as_ref()
                 .is_none_or(|e| matches_packet_in(e, p, &index_space))
         })
-        .filter(|p| !app.ui.packet_expert_only || is_expert(p))
+        .filter(|p| !app.ui.packet_expert_only || is_finding(p, &resends))
         .collect()
 }
 
 /// Whether the expert classifier flagged this packet as something to look at.
 ///
 /// `Chat` and `Note` are the ordinary run of a capture — a SYN, a DNS query, a
-/// clean FIN. Only `Warn` and `Error` are findings, and they are what `x`
-/// narrows to and `n` walks between.
+/// clean FIN. Only `Warn` and `Error` are findings.
 pub fn is_expert(p: &CapturedPacket) -> bool {
     matches!(p.expert, ExpertSeverity::Warn | ExpertSeverity::Error)
+}
+
+/// The segments in the ring that repeat an earlier one.
+pub fn resends(app: &App, packets: &[CapturedPacket]) -> HashMap<u64, Resend> {
+    packet_words::resends(packets, &app.packet_collector.index_space())
+}
+
+/// What `x` narrows to and `n` walks between: the classifier's warnings and
+/// errors, and the resent segments. The classifier sees one packet at a time,
+/// so a resend is a finding only once the ones before it are looked at.
+pub fn is_finding(p: &CapturedPacket, resends: &HashMap<u64, Resend>) -> bool {
+    is_expert(p) || resends.contains_key(&p.id)
+}
+
+/// What this resolver usually takes to answer, once enough has been learned:
+/// the same baseline Diagnose judges it by.
+fn resolver_usual_ms(app: &App, resolver: &str) -> Option<f64> {
+    let b = &app.diagnose.baselines;
+    b.get(resolver, "dns.rtt_p50")
+        .filter(|_| b.readiness(resolver, "dns.rtt_p50").is_ready())
+        .map(|base| base.mean)
+}
+
+/// Everything the wording of a packet needs beyond the packet itself.
+fn context<'a>(
+    app: &App,
+    pkt: &CapturedPacket,
+    packets: &[CapturedPacket],
+    resends: &HashMap<u64, Resend>,
+    stream: Option<&'a crate::collectors::packets::Stream>,
+) -> Context<'a> {
+    let answered_ms = dns_reply_latency(pkt, packets).map(|l| l.ms);
+    Context {
+        resend: resends.get(&pkt.id).copied(),
+        stream,
+        answered_ms,
+        usual_ms: answered_ms.and_then(|_| resolver_usual_ms(app, &pkt.src_ip)),
+    }
+}
+
+/// A packet that ends its connection, whose wording depends on who opened it.
+fn ends_connection(p: &CapturedPacket) -> bool {
+    use crate::collectors::packets::{TCP_FLAG_FIN, TCP_FLAG_RST};
+    p.tcp_flags
+        .is_some_and(|f| f & (TCP_FLAG_RST | TCP_FLAG_FIN) != 0)
+}
+
+fn tone_colour(tone: Tone, t: &crate::theme::Theme) -> Color {
+    match tone {
+        Tone::Plain => t.text_primary,
+        Tone::Warn => t.status_warn,
+        Tone::Error => t.status_error,
+    }
+}
+
+/// The name an address has been given, else the address.
+fn host_of(app: &App, ip: &str, stored: Option<&String>) -> String {
+    stored
+        .cloned()
+        .or_else(|| app.packet_collector.dns_cache.lookup(ip))
+        .unwrap_or_else(|| ip.to_string())
 }
 
 /// A Source or Destination cell: the host (its resolved name, else its
@@ -576,24 +608,18 @@ fn endpoint_cell(host: &str, port: Option<u16>) -> String {
     }
 }
 
-const PACKET_HEADERS: [&str; 9] = [
-    "!",
-    "#",
-    "time",
-    "source",
-    "destination",
-    "proto",
-    "len",
-    "stream",
-    "info",
+const PACKET_HEADERS: [&str; 10] = [
+    "", "#", "time", "gap", "from", "", "to", "proto", "bytes", "info",
 ];
-const INFO_COL: usize = 8;
+const GAP_COL: usize = 3;
+const BYTES_COL: usize = 8;
+const INFO_COL: usize = 9;
 /// The widest an endpoint cell gets, which fits `host:port (service)`.
 const ENDPOINT_FULL: u16 = 28;
 
 /// The packet list's column widths for a terminal width. Zero hides a column.
 struct PacketCols {
-    widths: [u16; 9],
+    widths: [u16; 10],
 }
 
 /// Fit the packet list to the terminal instead of letting the solver squeeze
@@ -602,24 +628,31 @@ struct PacketCols {
 /// At a fixed 28 columns per endpoint the table wanted 129 columns. In an
 /// 80-column terminal the solver took the shortfall from the time and the two
 /// endpoints, which left `20:10:` and `104.18.`: three columns on screen and
-/// nothing readable in any of them. Narrow terminals now give up the stream
-/// number and the length (both are in the detail pane), then the milliseconds,
-/// and the endpoints share what is left.
+/// nothing readable in any of them. Narrow terminals now give up the gap and
+/// the length, then the milliseconds, and the endpoints share what is left.
+/// The info column holds the finding, so it has room for one before the
+/// endpoints get their full width.
 fn packet_cols(width: u16) -> PacketCols {
     let inner = width.saturating_sub(2);
     let narrow = inner < 112;
-    let (time, len, stream, info_min) = if narrow {
+    let (time, gap, bytes, info_min) = if narrow {
         (8, 0, 0, 16)
     } else {
-        (13, 5, 7, 22)
+        // Two addresses with their ports, then the info column's 40.
+        (12, 8, 5, inner.saturating_sub(49 + 2 * 21).clamp(22, 40))
     };
-    let fixed = [2, 6, time, 7, len, stream];
+    let fixed = [1, 6, time, gap, 1, 7, bytes];
     let shown = fixed.iter().filter(|w| **w > 0).count() as u16 + 3;
     let spare = inner.saturating_sub(fixed.iter().sum::<u16>() + (shown - 1) + info_min);
     let endpoint = (spare / 2).clamp(10, ENDPOINT_FULL);
     PacketCols {
-        widths: [2, 6, time, endpoint, endpoint, 7, len, stream, info_min],
+        widths: [1, 6, time, gap, endpoint, 1, endpoint, 7, bytes, info_min],
     }
+}
+
+/// The time since the packet on the row above.
+fn gap_cell(ns: u64) -> String {
+    format!("+{}", duration(ns as f64 / 1e6))
 }
 
 /// An endpoint that fits `width` columns and still ends in its port.
@@ -650,14 +683,29 @@ fn endpoint_fit(host: &str, port: Option<u16>, width: usize) -> String {
     format!("{}{tail}", truncate_info(host, room))
 }
 
-fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rect) {
+fn render_packet_list(
+    f: &mut Frame,
+    app: &App,
+    packets: &[CapturedPacket],
+    resends: &HashMap<u64, Resend>,
+    area: Rect,
+) {
     let cols = packet_cols(area.width);
     let header = Row::new(
         PACKET_HEADERS
             .iter()
+            .enumerate()
             .zip(cols.widths)
             .filter(|(_, w)| *w > 0)
-            .map(|(h, _)| Cell::from(*h).style(Style::default().fg(app.theme.text_muted))),
+            .map(|((i, h), _)| {
+                let right = i == GAP_COL || i == BYTES_COL;
+                Cell::from(Line::from(*h).alignment(if right {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                }))
+                .style(Style::default().fg(app.theme.text_muted))
+            }),
     )
     .height(1);
 
@@ -689,8 +737,9 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
         .take(visible_height)
         .enumerate()
         .map(|(row_idx, pkt)| {
-            let proto_style = protocol_color(&pkt.protocol, &app.theme);
+            let proto_style = Style::default().fg(app.theme.neutral());
             let selected = app.ui.scroll.packet_selected == Some(pkt.id);
+            let resend = resends.get(&pkt.id);
             // Distinguish packets where netwatch successfully decrypted the
             // TLS application data — operators scanning a long list want to
             // see "I have plaintext for this one" without selecting every
@@ -703,7 +752,7 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
             } else if decrypted {
                 Style::default().fg(app.theme.status_good).bold()
             } else {
-                expert_row_style(pkt.expert, &app.theme)
+                Style::default()
             };
             // Position-based fade alpha; selected row stays at full intensity
             // so it remains visually grounded regardless of where it sits.
@@ -729,7 +778,9 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
 
             let is_bookmarked = app.caches.bookmarks.contains(&pkt.id);
             let (expert_icon, expert_style) = if is_bookmarked {
-                ("★", Style::default().fg(app.theme.status_warn).bold())
+                ("★", Style::default().fg(app.theme.text_primary).bold())
+            } else if resend.is_some() && !is_expert(pkt) {
+                expert_indicator(ExpertSeverity::Warn, &app.theme)
             } else {
                 expert_indicator(pkt.expert, &app.theme)
             };
@@ -747,13 +798,15 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
             let src_label = src_resolved.as_deref().unwrap_or(&pkt.src_ip);
             let dst_label = dst_resolved.as_deref().unwrap_or(&pkt.dst_ip);
 
-            let endpoint_w = cols.widths[3] as usize;
+            let endpoint_w = cols.widths[4] as usize;
             let src_display = endpoint_fit(src_label, pkt.src_port, endpoint_w);
             let dst_display = endpoint_fit(dst_label, pkt.dst_port, endpoint_w);
 
-            let stream_label = pkt
-                .stream_index
-                .map(|i| format!("#{i}"))
+            // Between shown rows, so with a filter on it is the time since
+            // the last packet that passed it.
+            let gap = (offset + row_idx)
+                .checked_sub(1)
+                .map(|i| gap_cell(pkt.timestamp_ns.saturating_sub(filtered[i].timestamp_ns)))
                 .unwrap_or_default();
 
             // Prefer the DPI-decoded info when we have a hostname —
@@ -851,39 +904,25 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
                 Some(label) => format!("{info_text} ({label})"),
                 None => info_text,
             };
-            // Color the INFO column by L7 app protocol so the eye can
-            // group rows at a glance: HTTPS/QUIC cyan, HTTP green, DNS
-            // brand, SSH yellow. Falls through to default when no DPI
-            // result is attached.
-            let info_style = match &pkt.app_protocol {
-                Some(crate::dpi::AppProtocol::Tls { .. })
-                | Some(crate::dpi::AppProtocol::Quic { .. })
-                | Some(crate::dpi::AppProtocol::Mqtt { .. }) => {
-                    Style::default().fg(app.theme.status_info)
+            // The packet's part in its connection comes before what the flow
+            // is: a classification sticks to every later packet on a flow.
+            // The stream is copied only for the few rows that name an end.
+            let stream = ends_connection(pkt)
+                .then(|| app.packet_collector.get_stream_for_packet(pkt))
+                .flatten();
+            let said =
+                packet_words::info(pkt, &context(app, pkt, packets, resends, stream.as_ref()));
+            let info = match said {
+                Some(i) if i.words.starts_with("data") && pkt.app_protocol.is_some() => {
+                    (info_text, String::new(), i.tone)
                 }
-                Some(crate::dpi::AppProtocol::Http { .. })
-                | Some(crate::dpi::AppProtocol::Ftp { .. }) => {
-                    Style::default().fg(app.theme.status_good)
-                }
-                Some(crate::dpi::AppProtocol::Dns { .. })
-                | Some(crate::dpi::AppProtocol::Llmnr { .. })
-                | Some(crate::dpi::AppProtocol::Snmp { .. }) => {
-                    Style::default().fg(app.theme.brand)
-                }
-                Some(crate::dpi::AppProtocol::Ssh { .. })
-                | Some(crate::dpi::AppProtocol::Ssdp { .. })
-                | Some(crate::dpi::AppProtocol::NetBios { .. }) => {
-                    Style::default().fg(app.theme.status_warn)
-                }
-                Some(crate::dpi::AppProtocol::Stun { .. })
-                | Some(crate::dpi::AppProtocol::BitTorrent { .. }) => {
-                    Style::default().fg(app.theme.text_muted)
-                }
-                Some(crate::dpi::AppProtocol::Dhcp { .. })
-                | Some(crate::dpi::AppProtocol::Ntp { .. }) => {
-                    Style::default().fg(app.theme.status_warn)
-                }
-                None => Style::default(),
+                Some(i) => (i.words, i.detail, i.tone),
+                None => (info_text, String::new(), Tone::Plain),
+            };
+            let info_colour = match (info.2, pkt.expert) {
+                (Tone::Plain, ExpertSeverity::Warn) => app.theme.status_warn,
+                (Tone::Plain, ExpertSeverity::Error) => app.theme.status_error,
+                (tone, _) => tone_colour(tone, &app.theme),
             };
 
             // For cells that previously didn't set an explicit fg, set
@@ -898,23 +937,30 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
             // is most likely to be looking at, and the one whose id they need
             // to quote. Lift them for the selected row only.
             let dim = |s: Style| fade(readable_when_selected(s, selected, &app.theme));
+            let muted = dim(Style::default().fg(app.theme.text_muted));
+            let mut words = vec![Span::styled(
+                truncate_info(&info.0, 120),
+                if decrypted && !selected {
+                    Style::default()
+                } else {
+                    fade(Style::default().fg(info_colour))
+                },
+            )];
+            if !info.1.is_empty() {
+                words.push(Span::styled(format!("  {}", info.1), muted));
+            }
+            let right = |s: String| Line::from(s).alignment(Alignment::Right);
             let cells = [
                 Cell::from(expert_icon).style(fade(expert_style)),
-                Cell::from(pkt.id.to_string())
-                    .style(dim(Style::default().fg(app.theme.text_muted))),
+                Cell::from(pkt.id.to_string()).style(muted),
                 Cell::from(pkt.timestamp.clone()).style(unstyled_fg),
+                Cell::from(right(gap)).style(muted),
                 Cell::from(src_display).style(unstyled_fg),
+                Cell::from("→").style(muted),
                 Cell::from(dst_display).style(unstyled_fg),
-                Cell::from(pkt.protocol.clone()).style(fade(proto_style)),
-                Cell::from(pkt.length.to_string()).style(unstyled_fg),
-                Cell::from(stream_label).style(dim(Style::default().fg(app.theme.text_muted))),
-                // Truncate well above the typical narrow-terminal column
-                // width so ratatui's own column clipping handles narrow
-                // cases, and wide terminals show the full string —
-                // including the decoded JA4 client label suffix like
-                // " (Chromium Browser)" which the older 40-char limit
-                // cut off mid-word.
-                Cell::from(truncate_info(&info_text, 120)).style(fade(info_style)),
+                Cell::from(pkt.protocol.to_lowercase()).style(fade(proto_style)),
+                Cell::from(right(pkt.length.to_string())).style(unstyled_fg),
+                Cell::from(Line::from(words)),
             ];
             Row::new(
                 cells
@@ -948,41 +994,45 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
         // metadata carries what the list itself found. `n` is advertised only
         // when there is somewhere for it to go.
         let t = &app.theme;
+        let resent = filtered
+            .iter()
+            .filter(|p| resends.contains_key(&p.id))
+            .count();
         let warns = filtered
             .iter()
-            .filter(|p| p.expert == ExpertSeverity::Warn)
+            .filter(|p| p.expert == ExpertSeverity::Warn && !resends.contains_key(&p.id))
             .count();
         let errors = filtered
             .iter()
             .filter(|p| p.expert == ExpertSeverity::Error)
             .count();
-        let mut meta = vec![
-            Span::styled("expert: ", Style::default().fg(t.text_muted)),
-            Span::styled(
-                format!("{warns} warn"),
-                Style::default().fg(if warns > 0 {
-                    t.status_warn
-                } else {
-                    t.text_muted
-                }),
-            ),
-            Span::styled(" · ", Style::default().fg(t.separator)),
-            Span::styled(
-                format!("{errors} error"),
-                Style::default().fg(if errors > 0 {
-                    t.status_error
-                } else {
-                    t.text_muted
-                }),
-            ),
-        ];
-        if warns + errors > 0 {
-            meta.push(Span::styled("  ", Style::default()));
-            meta.push(Span::styled("n", Style::default().fg(t.key_hint).bold()));
+        let mut meta: Vec<Span> = Vec::new();
+        for (n, one, many, colour) in [
+            (resent, "resend", "resends", t.status_warn),
+            (warns, "warning", "warnings", t.status_warn),
+            (errors, "error", "errors", t.status_error),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            if !meta.is_empty() {
+                meta.push(Span::styled(" · ", Style::default().fg(t.separator)));
+            }
             meta.push(Span::styled(
-                " next expert",
+                format!("{n} {}", if n == 1 { one } else { many }),
+                Style::default().fg(colour),
+            ));
+        }
+        if filtered.is_empty() {
+            // Nothing was looked at, so nothing is said about it.
+        } else if meta.is_empty() {
+            meta.push(Span::styled(
+                "nothing flagged",
                 Style::default().fg(t.text_muted),
             ));
+        } else {
+            meta.push(Span::styled("   n", Style::default().fg(t.key_hint).bold()));
+            meta.push(Span::styled(" next", Style::default().fg(t.text_muted)));
         }
         if bm_count > 0 {
             meta.insert(
@@ -999,456 +1049,353 @@ fn render_packet_list(f: &mut Frame, app: &App, packets: &[CapturedPacket], area
     f.render_widget(table, area);
 }
 
-fn render_detail(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rect) {
+/// Columns the layer names take in the decode, and the gap after them.
+const LAYER_COLS: usize = 11;
+
+/// One decoded row: its layer or label, then the value.
+fn field_line(label: &str, value: String, colour: Color, t: &crate::theme::Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{:<LAYER_COLS$}", truncate_info(label, LAYER_COLS - 1)),
+            Style::default().fg(t.text_muted),
+        ),
+        Span::styled(value, Style::default().fg(colour)),
+    ])
+}
+
+/// The selected packet's layers, then what netwatch worked out about it.
+fn decode_lines(
+    app: &App,
+    pkt: &CapturedPacket,
+    resend: Option<&Resend>,
+    stream_shown: bool,
+) -> Vec<Line<'static>> {
+    let t = &app.theme;
+    let mut lines: Vec<Line> = Vec::new();
+    for detail in &pkt.details {
+        let (label, parts) = packet_words::layer(detail);
+        for (i, part) in parts.into_iter().enumerate() {
+            let part = match resend {
+                Some(r) if i > 0 && label == "tcp" => {
+                    // Same number, same bytes: this is how it is known.
+                    part.replacen(" · ", &format!(", same as #{} · ", r.first_id), 1)
+                }
+                _ => part,
+            };
+            lines.push(if i == 0 {
+                field_line(&label, part, t.text_primary, t)
+            } else {
+                field_line("", part, t.text_secondary, t)
+            });
+        }
+    }
+
+    if app.ui.show_geo {
+        for (label, ip) in [("geo from", &pkt.src_ip), ("geo to", &pkt.dst_ip)] {
+            if let Some(geo) = app.geo_cache.lookup(ip) {
+                let mut loc = if geo.city.is_empty() {
+                    format!("{} ({})", geo.country, geo.country_code)
+                } else {
+                    format!("{}, {} ({})", geo.city, geo.country, geo.country_code)
+                };
+                if !geo.org.is_empty() {
+                    loc.push_str(&format!(" · {}", geo.org));
+                }
+                lines.push(field_line(label, loc, t.text_secondary, t));
+            }
+        }
+    }
+
+    // Whois for addresses W has looked up. `lookup` only reads the cache, so
+    // drawing them sends nothing.
+    for (label, ip) in [("whois from", &pkt.src_ip), ("whois to", &pkt.dst_ip)] {
+        if let Some(whois) = app.whois_cache.lookup(ip) {
+            let parts: Vec<&str> = [
+                &whois.net_name,
+                &whois.org,
+                &whois.net_range,
+                &whois.country,
+                &whois.description,
+            ]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+            lines.push(field_line(label, parts.join(" · "), t.text_secondary, t));
+        }
+    }
+
+    // The per-flow fingerprint, for TLS over TCP and for QUIC: what operators
+    // match against threat feeds. The list already shows the host name.
+    let (ja4, ech) = match &pkt.app_protocol {
+        Some(
+            crate::dpi::AppProtocol::Tls { ja4, ech, .. }
+            | crate::dpi::AppProtocol::Quic { ja4, ech, .. },
+        ) => (ja4.as_deref(), *ech),
+        _ => (None, false),
+    };
+    if let Some(j) = ja4 {
+        // An unknown fingerprint stays raw: an empty name would be worse
+        // than none.
+        let value = match crate::dpi::ja4_db::lookup(j) {
+            Some(name) => format!("{j} ({name})"),
+            None => j.to_string(),
+        };
+        lines.push(field_line("ja4", value, t.text_primary, t));
+    }
+    if ech {
+        lines.push(field_line(
+            "ech",
+            "present, so the real host name is hidden".into(),
+            t.text_primary,
+            t,
+        ));
+    }
+
+    let is_quic = is_quic(pkt);
+    if let Some(pt) = &pkt.decrypted_plaintext {
+        lines.push(field_line(
+            "decrypted",
+            format!(
+                "{} bytes of {}",
+                pt.len(),
+                if is_quic { "quic 1-rtt" } else { "tls" }
+            ),
+            t.status_good,
+            t,
+        ));
+        if is_quic {
+            for body in &app.packet_collector.quic_h3_bodies_for_packet(pkt) {
+                lines.push(field_line(
+                    "http/3",
+                    format!(
+                        "stream {} · {} body, {}",
+                        body.stream_id,
+                        body.encoding.label(),
+                        body.size_label()
+                    ),
+                    t.status_good,
+                    t,
+                ));
+            }
+        }
+    }
+
+    // A v1 or v2 Initial can be opened with keys anyone can derive, so its
+    // frames are listed.
+    if pkt.protocol.eq_ignore_ascii_case("UDP") && !pkt.raw_bytes.is_empty() {
+        let payload = crate::collectors::packets::extract_udp_app_payload(&pkt.raw_bytes);
+        if let Some(frames) = crate::dpi::quic::decode_initial_frame_summary(&payload) {
+            for (i, frame) in frames.into_iter().enumerate() {
+                let label = if i == 0 { "quic" } else { "" };
+                lines.push(field_line(
+                    label,
+                    frame.trim().to_string(),
+                    t.text_secondary,
+                    t,
+                ));
+            }
+        }
+    }
+
+    // The stream panel has the handshake when there is room for one.
+    if !stream_shown {
+        if let Some(ms) = app
+            .packet_collector
+            .get_stream_for_packet(pkt)
+            .and_then(|s| s.handshake.as_ref()?.total_ms())
+        {
+            lines.push(field_line("handshake", duration(ms), t.text_secondary, t));
+        }
+    }
+    lines
+}
+
+fn is_quic(pkt: &CapturedPacket) -> bool {
+    matches!(pkt.app_protocol, Some(crate::dpi::AppProtocol::Quic { .. }))
+}
+
+/// The packet's payload as something to read, when it is: what was decrypted,
+/// else what the frame carries in the clear.
+fn readable_payload(app: &App, pkt: &CapturedPacket) -> Option<(&'static str, String)> {
+    if let Some(pt) = &pkt.decrypted_plaintext {
+        let mut body = preview_decrypted_bytes(pt, 16384);
+        if is_quic(pkt) {
+            // The decompressed HTTP/3 bodies, put back together across
+            // packets, are under the raw frames.
+            for d in &app.packet_collector.quic_h3_bodies_for_packet(pkt) {
+                body.push_str(&format!(
+                    "\n── HTTP/3 stream {} · {} body ({}) ──\n",
+                    d.stream_id,
+                    d.encoding.label(),
+                    d.size_label()
+                ));
+                body.push_str(&preview_decrypted_bytes(&d.bytes, 16384));
+            }
+        }
+        return Some(("decrypted payload", body));
+    }
+    // The collector writes `[446 bytes binary data]` when it is not text.
+    (!pkt.payload_text.is_empty() && !pkt.payload_text.starts_with('['))
+        .then(|| ("payload", pkt.payload_text.clone()))
+}
+
+fn render_detail(
+    f: &mut Frame,
+    app: &App,
+    packets: &[CapturedPacket],
+    resends: &HashMap<u64, Resend>,
+    area: Rect,
+    stream_shown: bool,
+) {
+    let t = &app.theme;
     // Only render the selected packet while the list shows it. The display
     // filter and `x` both leave the selection set, and a packet either of
     // them hides must not be decoded here, beside a stream pane and a `W`
     // that already ignore it.
-    match selected_packet(app, packets) {
-        Some(pkt) => {
-            let has_payload = !pkt.payload_text.is_empty() || pkt.decrypted_plaintext.is_some();
-
-            // Geo info lines (if enabled)
-            let mut geo_lines: Vec<Line> = Vec::new();
-            if app.ui.show_geo {
-                for (label, ip) in [("Src", &pkt.src_ip), ("Dst", &pkt.dst_ip)] {
-                    if let Some(geo) = app.geo_cache.lookup(ip) {
-                        let loc = if geo.city.is_empty() {
-                            format!("{} ({})", geo.country, geo.country_code)
-                        } else {
-                            format!("{}, {} ({})", geo.city, geo.country, geo.country_code)
-                        };
-                        let org = if geo.org.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" — {}", geo.org)
-                        };
-                        geo_lines.push(Line::from(Span::styled(
-                            format!("  Geo {label}: {loc}{org}"),
-                            Style::default().fg(app.theme.status_info),
-                        )));
-                    }
-                }
-            }
-
-            // Whois lines for addresses W has looked up. `lookup` only reads
-            // the cache, so drawing them sends nothing.
-            let mut whois_lines: Vec<Line> = Vec::new();
-            for (label, ip) in [("Src", &pkt.src_ip), ("Dst", &pkt.dst_ip)] {
-                if let Some(whois) = app.whois_cache.lookup(ip) {
-                    let mut parts = Vec::new();
-                    if !whois.net_name.is_empty() {
-                        parts.push(whois.net_name.clone());
-                    }
-                    if !whois.org.is_empty() {
-                        parts.push(whois.org.clone());
-                    }
-                    if !whois.net_range.is_empty() {
-                        parts.push(whois.net_range.clone());
-                    }
-                    if !whois.country.is_empty() {
-                        parts.push(whois.country.clone());
-                    }
-                    let summary = parts.join(" │ ");
-                    whois_lines.push(Line::from(Span::styled(
-                        format!("  Whois {label}: {summary}"),
-                        Style::default().fg(Color::LightMagenta),
-                    )));
-                    if !whois.description.is_empty() {
-                        whois_lines.push(Line::from(Span::styled(
-                            format!("         {}", whois.description),
-                            Style::default().fg(app.theme.text_muted),
-                        )));
-                    }
-                }
-            }
-
-            // Protocol detail lines with color per layer
-            let mut detail_lines: Vec<Line> = pkt
-                .details
-                .iter()
-                .map(|line| {
-                    let color = if line.starts_with("Frame:") {
-                        app.theme.text_primary
-                    } else if line.starts_with("Ethernet:") {
-                        app.theme.brand
-                    } else if line.starts_with("IPv4:") || line.starts_with("IPv6:") {
-                        app.theme.status_good
-                    } else if line.starts_with("TCP:") || line.starts_with("UDP:") {
-                        Color::Magenta
-                    } else if line.starts_with("ICMP") {
-                        app.theme.status_warn
-                    } else {
-                        Color::LightYellow
-                    };
-                    Line::from(Span::styled(
-                        format!("  {line}"),
-                        Style::default().fg(color),
-                    ))
-                })
-                .collect();
-            detail_lines.extend(geo_lines);
-            detail_lines.extend(whois_lines);
-
-            // DPI-derived details: JA4 fingerprint + ECH flag for both
-            // TLS-over-TCP and QUIC. The Info column already shows
-            // SNI/ALPN; this section surfaces the per-flow fingerprint,
-            // which is the part operators use for threat hunting and
-            // matching against IOC feeds.
-            let dpi_signal: Option<(Option<&str>, bool)> = match &pkt.app_protocol {
-                Some(crate::dpi::AppProtocol::Tls { ja4, ech, .. }) => Some((ja4.as_deref(), *ech)),
-                Some(crate::dpi::AppProtocol::Quic { ja4, ech, .. }) => {
-                    Some((ja4.as_deref(), *ech))
-                }
-                _ => None,
-            };
-            if let Some((ja4, ech)) = dpi_signal {
-                if ja4.is_some() || ech {
-                    detail_lines.push(Line::from(Span::styled(
-                        "  ── TLS decoded ──",
-                        Style::default().fg(app.theme.status_info).bold(),
-                    )));
-                    if let Some(j) = ja4 {
-                        // Append a friendly client name when the
-                        // bundled JA4 DB knows this fingerprint, e.g.
-                        // "JA4: t13d... (Chromium Browser)". Unknown
-                        // fingerprints stay raw — empty label would be
-                        // worse than no label.
-                        let line = match crate::dpi::ja4_db::lookup(j) {
-                            Some(name) => format!("  JA4: {j} ({name})"),
-                            None => format!("  JA4: {j}"),
-                        };
-                        detail_lines.push(Line::from(Span::styled(
-                            line,
-                            Style::default().fg(app.theme.status_info),
-                        )));
-                    }
-                    if ech {
-                        detail_lines.push(Line::from(Span::styled(
-                            "  ECH: present (inner SNI hidden from observer)",
-                            Style::default().fg(app.theme.status_info),
-                        )));
-                    }
-                }
-            }
-
-            // TLS/QUIC-decrypted application data (when SSLKEYLOGFILE
-            // matched this flow). The detail pane only summarizes what we
-            // recovered — the bytes themselves live in the payload
-            // pane below, so we don't duplicate them here.
-            if let Some(pt) = &pkt.decrypted_plaintext {
-                let is_quic =
-                    matches!(pkt.app_protocol, Some(crate::dpi::AppProtocol::Quic { .. }));
-                let label = if is_quic {
-                    "  ── QUIC 1-RTT decrypted ──"
-                } else {
-                    "  ── TLS decrypted ──"
-                };
-                detail_lines.push(Line::from(Span::styled(
-                    label,
-                    Style::default().fg(app.theme.status_good).bold(),
-                )));
-                detail_lines.push(Line::from(Span::styled(
-                    format!("  {} bytes plaintext", pt.len()),
-                    Style::default().fg(app.theme.status_good),
-                )));
-                // Note any HTTP/3 bodies recovered for this flow — reassembled
-                // across packets when the body spans more than one (Phase 3b).
-                // The decoded bytes render in the payload pane.
-                if is_quic {
-                    let bodies = app.packet_collector.quic_h3_bodies_for_packet(pkt);
-                    for decoded in &bodies {
-                        detail_lines.push(Line::from(Span::styled(
-                            format!(
-                                "  HTTP/3 stream {} · {} body → {}",
-                                decoded.stream_id,
-                                decoded.encoding.label(),
-                                decoded.size_label()
-                            ),
-                            Style::default().fg(app.theme.status_good),
-                        )));
-                    }
-                }
-            }
-
-            // QUIC frame breakdown — for UDP packets that look like a
-            // v1/v2 Initial, decrypt and surface CRYPTO / PADDING /
-            // PING frames as a quick decode of what's inside.
-            if pkt.protocol.eq_ignore_ascii_case("UDP") && !pkt.raw_bytes.is_empty() {
-                // Skip Ethernet + IP + UDP headers to get the QUIC
-                // payload. extract_app_payload handles that; we reuse
-                // the same path the capture loop does.
-                let app_payload =
-                    crate::collectors::packets::extract_udp_app_payload(&pkt.raw_bytes);
-                if let Some(frames) = crate::dpi::quic::decode_initial_frame_summary(&app_payload) {
-                    detail_lines.push(Line::from(Span::styled(
-                        "  ── QUIC decoded ──",
-                        Style::default().fg(app.theme.status_info).bold(),
-                    )));
-                    for line in frames {
-                        detail_lines.push(Line::from(Span::styled(
-                            format!("  {line}"),
-                            Style::default().fg(app.theme.status_info),
-                        )));
-                    }
-                }
-            }
-
-            // DNS query→reply latency, against the resolver's own baseline.
-            //
-            // A reply that took 41ms is unremarkable on its own and alarming
-            // when the resolver normally answers in 1.2 — and the packet list
-            // is where a reader is looking when they want to know which. The
-            // baseline is the same one the Diagnose tab reasons from, so the
-            // two cannot disagree about what "slow" means here.
-            if let Some(latency) = dns_reply_latency(pkt, packets) {
-                detail_lines.push(Line::from(Span::styled(
-                    "  timing",
-                    Style::default().fg(app.theme.brand).bold(),
-                )));
-                detail_lines.push(Line::from(Span::styled(
-                    format!(
-                        "    query #{} {} → reply +{:.1}ms",
-                        latency.query_id, latency.query_time, latency.ms
-                    ),
-                    Style::default().fg(app.theme.text_primary),
-                )));
-
-                let subject = pkt.src_ip.clone();
-                if let Some(base) =
-                    app.diagnose
-                        .baselines
-                        .get(&subject, "dns.rtt_p50")
-                        .filter(|_| {
-                            app.diagnose
-                                .baselines
-                                .readiness(&subject, "dns.rtt_p50")
-                                .is_ready()
-                        })
-                {
-                    let multiple = if base.mean > 0.0 {
-                        latency.ms / base.mean
-                    } else {
-                        1.0
-                    };
-                    let color = if multiple >= 10.0 {
-                        app.theme.status_error
-                    } else if multiple >= 3.0 {
-                        app.theme.status_warn
-                    } else {
-                        app.theme.text_muted
-                    };
-                    detail_lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("    baseline {:.1}ms σ{:.1}", base.mean, base.sigma()),
-                            Style::default().fg(app.theme.text_muted),
-                        ),
-                        Span::styled(
-                            format!(" · {multiple:.0}× baseline"),
-                            Style::default().fg(color),
-                        ),
-                    ]));
-                }
-            }
-
-            // TCP handshake timing (if this packet belongs to a stream with handshake data)
-            if let Some(stream) = app.packet_collector.get_stream_for_packet(pkt) {
-                if let Some(ref hs) = stream.handshake {
-                    let mut hs_parts = Vec::new();
-                    if let Some(syn_sa) = hs.syn_to_syn_ack_ms() {
-                        hs_parts.push(format!("SYN→SYN-ACK: {:.2}ms", syn_sa));
-                    }
-                    if let Some(sa_ack) = hs.syn_ack_to_ack_ms() {
-                        hs_parts.push(format!("SYN-ACK→ACK: {:.2}ms", sa_ack));
-                    }
-                    if let Some(total) = hs.total_ms() {
-                        hs_parts.push(format!("Total: {:.2}ms", total));
-                    }
-                    if !hs_parts.is_empty() {
-                        detail_lines.push(Line::from(Span::styled(
-                            format!("  ⏱ Handshake: {}", hs_parts.join("  │  ")),
-                            Style::default().fg(app.theme.status_good),
-                        )));
-                    }
-                }
-            }
-
-            // Three boxes, always, at the same three heights. `d` expands
-            // the whole column when a packet decodes to more lines than the
-            // protocol box can hold — that is the affordance for a long
-            // decode, rather than the box quietly growing and shoving the
-            // payload and hex down the screen.
-            let rows = detail_rows(area);
-
-            // Titled with what it is decoding, the way the design names its
-            // detail panes: `#29321 · dns reply` says more than "Protocol
-            // Detail" and costs the same row.
-            let proto_detail = Paragraph::new(detail_lines).block(
-                widgets::Panel::styled(vec![
-                    Span::styled(
-                        format!("#{}", pkt.id),
-                        Style::default().fg(app.theme.brand).bold(),
-                    ),
-                    Span::styled(
-                        format!(" · {}", pkt.protocol.to_lowercase()),
-                        Style::default().fg(app.theme.text_secondary),
-                    ),
-                ])
-                .meta_styled(vec![
-                    Span::styled(
-                        format!("{} bytes  ", pkt.length),
-                        Style::default().fg(app.theme.text_muted),
-                    ),
-                    Span::styled("y", Style::default().fg(app.theme.key_hint).bold()),
-                    Span::styled(" copy", Style::default().fg(app.theme.text_muted)),
-                ])
-                .fit(rows[0].width)
-                .block(&app.theme),
+    let Some(pkt) = selected_packet(app, packets) else {
+        let hint = Paragraph::new(" Select a packet with ↑↓ to inspect")
+            .style(Style::default().fg(t.text_muted))
+            .block(
+                widgets::Panel::new("packet detail")
+                    .fit(area.width)
+                    .block(t),
             );
-            f.render_widget(proto_detail, rows[0]);
+        f.render_widget(hint, area);
+        return;
+    };
 
-            if rows[1].height > 0 {
-                // Payload content. For a TLS flow the on-wire payload is
-                // ciphertext (so `payload_text` is just "[N bytes binary
-                // data]"); when we decrypted it, show the actual plaintext
-                // here instead and label the pane accordingly.
-                let (payload_body, payload_title, payload_style) =
-                    if let Some(pt) = &pkt.decrypted_plaintext {
-                        let is_quic =
-                            matches!(pkt.app_protocol, Some(crate::dpi::AppProtocol::Quic { .. }));
-                        // For QUIC, surface the decompressed HTTP/3 body
-                        // (Phase 3a) beneath the raw decrypted frames so the
-                        // readable content is right here in one pane.
-                        let mut body = preview_decrypted_bytes(pt, 16384);
-                        let title = if is_quic {
-                            // Surface the decompressed HTTP/3 body (reassembled
-                            // across packets, Phase 3b) beneath the raw frames so
-                            // the readable content is in one pane.
-                            let bodies = app.packet_collector.quic_h3_bodies_for_packet(pkt);
-                            for decoded in &bodies {
-                                body.push_str(&format!(
-                                    "\n── HTTP/3 stream {} · {} body ({}) ──\n",
-                                    decoded.stream_id,
-                                    decoded.encoding.label(),
-                                    decoded.size_label()
-                                ));
-                                body.push_str(&preview_decrypted_bytes(&decoded.bytes, 16384));
-                            }
-                            " payload  QUIC 1-RTT decrypted "
-                        } else {
-                            " payload  TLS decrypted "
-                        };
-                        (body, title, Style::default().fg(app.theme.status_good))
-                    } else if has_payload {
-                        (
-                            pkt.payload_text.clone(),
-                            " payload ",
-                            Style::default().fg(app.theme.text_primary),
-                        )
-                    } else {
-                        // The box stays; only its contents change. Saying
-                        // "headers only" is information — it tells you the
-                        // capture is not truncating anything — and it keeps
-                        // the hex box below at a fixed row.
-                        (
-                            format!("headers only · {} bytes on the wire", pkt.length),
-                            " payload ",
-                            Style::default().fg(app.theme.text_muted),
-                        )
-                    };
-                let payload = Paragraph::new(payload_body)
-                    .style(payload_style)
-                    .block(
-                        widgets::panel_block(&app.theme)
-                            .title(Line::from(Span::styled(
-                                payload_title,
-                                Style::default().fg(app.theme.brand).bold(),
-                            )))
-                            .border_style(Style::default().fg(app.theme.border)),
-                    )
-                    .wrap(Wrap { trim: false });
-                f.render_widget(payload, rows[1]);
+    let resend = resends.get(&pkt.id);
+    let key = |k: &'static str| Span::styled(k, Style::default().fg(t.key_hint).bold());
+    let quiet = |s: String| Span::styled(s, Style::default().fg(t.text_muted));
+    let inner = widgets::Panel::styled(vec![
+        Span::styled(
+            format!("#{}", pkt.id),
+            Style::default().fg(t.title()).bold(),
+        ),
+        Span::styled(
+            format!("  {}", pkt.protocol.to_lowercase()),
+            Style::default().fg(t.text_secondary),
+        ),
+    ])
+    .meta_styled(vec![
+        quiet(format!("{} bytes   ", pkt.length)),
+        key("d"),
+        quiet(if app.ui.packet_detail_expanded {
+            " smaller  ".into()
+        } else {
+            " larger  ".into()
+        }),
+        key("y"),
+        quiet(" copy".into()),
+    ])
+    .fit(area.width)
+    .render(f, t, area);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    let [says, layers, bytes] = detail_rows(inner);
 
-                // Hex + ASCII side by side
-                let hex_ascii = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                    .split(rows[2]);
+    let stream = app.packet_collector.get_stream_for_packet(pkt);
+    let (sentence, tone) = packet_words::sentence(
+        pkt,
+        &context(app, pkt, packets, resends, stream.as_ref()),
+        &host_of(app, &pkt.src_ip, pkt.src_host.as_ref()),
+        &host_of(app, &pkt.dst_ip, pkt.dst_host.as_ref()),
+    );
+    f.render_widget(
+        Paragraph::new(sentence)
+            .style(Style::default().fg(tone_colour(tone, t)))
+            .wrap(Wrap { trim: true }),
+        // The last of the rows is the gap above the layers.
+        Rect {
+            height: says.height.min(2),
+            ..says
+        },
+    );
+    f.render_widget(
+        Paragraph::new(decode_lines(app, pkt, resend, stream_shown)),
+        layers,
+    );
+    if bytes.height == 0 {
+        return;
+    }
 
-                render_hex_ascii(f, pkt, hex_ascii, &app.theme);
+    // A payload that can be read is worth more than its bytes, so in a short
+    // panel it takes the rows, and `d` makes room for both.
+    match readable_payload(app, pkt) {
+        Some((title, text)) => {
+            let both = bytes.height >= 12;
+            let (top, rest) = if both {
+                widgets::take_top(bytes, bytes.height / 2)
+            } else {
+                (bytes, Rect::default())
+            };
+            let (head, body) = widgets::take_top(top, 1);
+            f.render_widget(Paragraph::new(Line::from(quiet(title.into()))), head);
+            let colour = if pkt.decrypted_plaintext.is_some() {
+                t.status_good
+            } else {
+                t.text_primary
+            };
+            f.render_widget(
+                Paragraph::new(text)
+                    .style(Style::default().fg(colour))
+                    .wrap(Wrap { trim: false }),
+                body,
+            );
+            if both {
+                render_bytes(f, pkt, rest, t);
             }
         }
-        None => {
-            let hint = Paragraph::new(" Select a packet with ↑↓ to inspect")
-                .style(Style::default().fg(app.theme.text_muted))
-                .block(
-                    widgets::Panel::new("packet detail")
-                        .fit(area.width)
-                        .block(&app.theme),
-                );
-            f.render_widget(hint, area);
-        }
+        None => render_bytes(f, pkt, bytes, t),
     }
 }
 
-fn render_hex_ascii(
-    f: &mut Frame,
-    pkt: &CapturedPacket,
-    chunks: std::rc::Rc<[Rect]>,
-    theme: &crate::theme::Theme,
-) {
-    // Sixteen bytes to a line where the hex pane has the 53 columns that
-    // takes, eight where it does not. A wrapped line put bytes 11 to 15 under
-    // the offset of the next one, and the ascii pane beside it, which did not
-    // wrap, stopped lining up with the hex after the first row.
-    let hex_cols = usize::from(chunks[0].width.saturating_sub(2));
-    let per_line = if hex_cols >= 6 + 16 * 3 - 1 { 16 } else { 8 };
-    // Dump only the lines the panes have rows for. Each line takes one row,
-    // and a 64 KB frame dumps to 4096 lines.
-    let rows = usize::from(chunks[0].height.max(chunks[1].height));
-    let shown = &pkt.raw_bytes[..pkt.raw_bytes.len().min(rows * per_line)];
-    render_dumps(
-        f,
-        hex_dump_wide(shown, per_line),
-        ascii_dump_wide(shown, per_line),
-        chunks,
-        theme,
+/// The frame's bytes, in hex with the characters beside them.
+fn render_bytes(f: &mut Frame, pkt: &CapturedPacket, area: Rect, t: &crate::theme::Theme) {
+    let (head, body) = widgets::take_top(area, 1);
+    f.render_widget(
+        Paragraph::new("bytes").style(Style::default().fg(t.text_muted)),
+        head,
+    );
+    f.render_widget(
+        Paragraph::new(
+            byte_lines(&pkt.raw_bytes, body.width, body.height)
+                .into_iter()
+                .map(|(hex, ascii)| {
+                    Line::from(vec![
+                        Span::styled(hex, Style::default().fg(t.neutral())),
+                        Span::styled(ascii, Style::default().fg(t.text_secondary)),
+                    ])
+                })
+                .collect::<Vec<_>>(),
+        ),
+        body,
     );
 }
 
-/// The hex and ASCII dump panes, side by side.
-fn render_dumps(
-    f: &mut Frame,
-    hex: String,
-    ascii: String,
-    chunks: std::rc::Rc<[Rect]>,
-    theme: &crate::theme::Theme,
-) {
-    let hex = Paragraph::new(hex)
-        .style(Style::default().fg(theme.status_good))
-        .block(
-            widgets::panel_block(theme)
-                .title(Line::from(Span::styled(
-                    " hex ",
-                    Style::default().fg(theme.brand).bold(),
-                )))
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(hex, chunks[0]);
-
-    let ascii = Paragraph::new(ascii)
-        .style(Style::default().fg(theme.status_warn))
-        .block(
-            widgets::panel_block(theme)
-                .title(Line::from(Span::styled(
-                    " ascii ",
-                    Style::default().fg(theme.brand).bold(),
-                )))
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(ascii, chunks[1]);
+/// As many dump lines as there are rows, sixteen bytes to a line where they
+/// fit and eight where they do not.
+///
+/// Only those bytes are dumped: a 64 KB frame is 4096 lines.
+fn byte_lines(raw: &[u8], width: u16, rows: u16) -> Vec<(String, String)> {
+    // Offset, hex, a gap, characters.
+    let cols = |n: usize| 6 + n * 3 - 1 + 2 + n;
+    let per_line = if usize::from(width) >= cols(16) {
+        16
+    } else {
+        8
+    };
+    let shown = &raw[..raw.len().min(usize::from(rows) * per_line)];
+    let hex_cols = 6 + per_line * 3 - 1 + 2;
+    hex_dump_wide(shown, per_line)
+        .lines()
+        .zip(ascii_dump_wide(shown, per_line).lines())
+        .map(|(hex, ascii)| (format!("{hex:<hex_cols$}"), ascii[6..].to_string()))
+        .collect()
 }
 
 /// Build the stream-view content lines (hex or text) for `stream`, applying the
@@ -1489,8 +1436,8 @@ pub fn build_stream_lines(
             StreamDirection::BtoA => "←",
         };
         let arrow_color = match seg.direction {
-            StreamDirection::AtoB => theme.status_good,
-            StreamDirection::BtoA => Color::Magenta,
+            StreamDirection::AtoB => theme.tx_rate,
+            StreamDirection::BtoA => theme.rx_rate,
         };
         let bytes = seg.decrypted.as_deref().unwrap_or(&seg.payload);
         // Dim raw (handshake / undecrypted) segments once a decrypted
@@ -1503,7 +1450,7 @@ pub fn build_stream_lines(
             let (hex_color, ascii_color) = if dim {
                 (theme.text_muted, theme.text_muted)
             } else {
-                (theme.status_good, theme.status_warn)
+                (theme.neutral(), theme.text_primary)
             };
             for chunk in bytes.chunks(16) {
                 let hex: String = chunk.iter().map(|b| format!("{b:02x} ")).collect();
@@ -1634,7 +1581,7 @@ fn render_stream_view(f: &mut Frame, app: &App, area: Rect) {
             format_endpoint(a_ip, a_port),
             format_endpoint(b_ip, b_port)
         )),
-        Span::styled(dir_label, Style::default().fg(app.theme.key_hint)),
+        Span::styled(dir_label, Style::default().fg(app.theme.text_primary)),
         Span::raw("  "),
         Span::styled(
             format!("[h] {mode_label}"),
@@ -1714,10 +1661,10 @@ fn render_stream_view(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(format!(", {} segments", shown_segments)),
         Span::raw(" │ "),
-        Span::styled("A→B: ", Style::default().fg(app.theme.status_good)),
+        Span::styled("A→B: ", Style::default().fg(app.theme.tx_rate)),
         Span::raw(format_bytes(stream.total_bytes_a_to_b)),
         Span::raw(" │ "),
-        Span::styled("B→A: ", Style::default().fg(Color::Magenta)),
+        Span::styled("B→A: ", Style::default().fg(app.theme.rx_rate)),
         Span::raw(format_bytes(stream.total_bytes_b_to_a)),
     ];
     if let Some(ref hs) = stream.handshake {
@@ -1807,11 +1754,11 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     } else {
         // `c` / `/` / `s` / `x` are advertised in the capture strip directly
         // above; repeating them here would spend the row twice on one keymap.
-        let mut v = vec![hint("n", "next expert"), hint("i", "iface")];
+        let mut v = vec![hint("n", "next finding"), hint("i", "iface")];
         v.push(hint(
             "f",
             if app.ui.packet_follow {
-                "follow stream"
+                "stop following"
             } else {
                 "follow"
             },
@@ -1849,183 +1796,221 @@ pub fn selected_packet<'a>(app: &App, packets: &'a [CapturedPacket]) -> Option<&
         .find(|p| p.id == id)
 }
 
-/// The flow the selected packet belongs to: how much of it there is, how long
-/// it took, and — when it is DNS — how this resolver has been behaving.
-///
-/// The resolver block is the reason this panel exists. One reply's latency is
-/// an anecdote; `queries 38 · replies 38 · timeouts 0` with a p50 beside the
-/// learned baseline is the finding, and it is available right here without
-/// leaving the packet the reader is already looking at.
-/// Rows the summary block above the ladder occupies: counters, timing, and
-/// the `sequence` heading with its blank line.
+/// Rows above the ladder: the conclusion, the figures, a blank line and the
+/// two ends' names.
 const SUMMARY_ROWS: usize = 4;
 /// Rows the dns resolver section occupies when the flow is dns.
-const DNS_ROWS: usize = 4;
+const DNS_ROWS: usize = 3;
 
-/// `1.2s`, `340ms` — a duration a reader does not have to convert.
-fn format_duration_ms(ms: f64) -> String {
-    if ms >= 1000.0 {
-        format!("{:.1}s", ms / 1000.0)
-    } else {
-        format!("{ms:.0}ms")
-    }
-}
+/// Columns of a rung outside the two lifelines: the cursor, the offset, and
+/// after them the packet's number.
+const RUNG_LEFT: usize = 9;
+const RUNG_RIGHT: usize = 8;
 
-/// Columns a rung spends on everything except the label: the cursor marker,
-/// the packet id, the offset, the direction arrow and the byte count.
-const LADDER_FIXED_COLS: usize = 27;
-/// Below this a label says nothing useful, so the panel gives it this much
-/// even when that costs the note its spelled-out form.
-const MIN_LABEL_COLS: usize = 10;
-
-/// The sequence ladder: what happened, in order, around the selected packet.
+/// The ladder: what happened, in order, around the selected packet.
 ///
-/// This is the substance of the panel. A conversation is a sequence, and the
-/// question an operator has when they select a packet mid-capture — "what is
-/// this, and what happened either side of it" — is only answerable by showing
-/// the neighbours. The selected rung is marked and the arrows point away from
-/// whichever end opened the flow, so direction reads consistently down the
-/// column instead of flipping with every packet's src/dst.
+/// A conversation is a sequence, and the question an operator has when they
+/// select a packet mid-capture — "what is this, and what happened either side
+/// of it" — is only answerable by showing the neighbours. The end that opened
+/// the flow is always on the left, so a direction reads the same down the
+/// whole panel instead of flipping with every packet's source.
 fn ladder_lines<'a>(
     convo: &stream_context::Conversation,
+    ends: (&str, &str),
     t: &crate::theme::Theme,
     width: u16,
 ) -> Vec<Line<'a>> {
-    use crate::ui::stream_context::Role;
+    use crate::ui::stream_context::{Note, Role};
+    use crate::ui::text::width as cols;
 
-    let mut out: Vec<Line> = vec![Line::raw("")];
-    out.push(Line::from(vec![
-        Span::styled("sequence", Style::default().fg(t.text_secondary)),
+    // Between the lifelines.
+    let lane = usize::from(width)
+        .saturating_sub(RUNG_LEFT + RUNG_RIGHT + 2)
+        .max(12);
+
+    // The names stand over the lines they belong to.
+    let half = (lane + 2) / 2;
+    let left = truncate_info(ends.0, half.saturating_sub(1));
+    let right = truncate_info(ends.1, half.saturating_sub(1));
+    let gap = (lane + 2).saturating_sub(cols(&left) + cols(&right));
+    let mut out = vec![Line::from(vec![
+        // A ladder that starts at "data" must not be mistaken for a
+        // conversation with no handshake.
         Span::styled(
-            match convo.position {
-                Some(p) => format!("  packet {p} of {}", convo.total),
-                None => format!("  {} packets", convo.total),
-            },
+            format!(
+                "{:<RUNG_LEFT$}",
+                if convo.truncated_above { " ⋯" } else { "" }
+            ),
             Style::default().fg(t.text_muted),
         ),
-        // Say when the window is hiding something, so a ladder that starts at
-        // "data" is not mistaken for a conversation with no handshake.
         Span::styled(
-            match (convo.truncated_above, convo.truncated_below) {
-                (true, true) => "  ⋯ trimmed both ends".to_string(),
-                (true, false) => "  ⋯ earlier packets above".to_string(),
-                (false, true) => "  ⋯ later packets below".to_string(),
-                (false, false) => String::new(),
-            },
-            Style::default().fg(t.text_muted),
+            format!("{left}{}{right}", " ".repeat(gap)),
+            Style::default().fg(t.text_secondary),
         ),
-    ]));
-
-    // Give the label whatever the fixed columns leave. A hard 20 threw away
-    // the end of every dns summary on a panel with room to spare.
-    //
-    // The note has to be in the budget too, or a rung carrying "retransmit"
-    // runs past the panel edge — and that is the rung most worth reading. On
-    // a panel too narrow to spell it, the note keeps its column as a glyph
-    // rather than being dropped: losing the label's tail costs less than
-    // losing the fact that the segment was resent.
-    let longest_note = convo
-        .rungs
-        .iter()
-        .filter_map(|r| r.note)
-        .map(|n| n.label().chars().count())
-        .max();
-    let (note_w, spell_notes) = match longest_note {
-        None => (0, false),
-        Some(n) => {
-            let spelled = n + 2;
-            if (width as usize) >= LADDER_FIXED_COLS + MIN_LABEL_COLS + spelled {
-                (spelled, true)
-            } else {
-                (3, false)
-            }
-        }
-    };
-    let label_w = (width as usize)
-        .saturating_sub(LADDER_FIXED_COLS + note_w)
-        .clamp(MIN_LABEL_COLS, 44);
+    ])];
 
     for rung in &convo.rungs {
-        let role_colour = if rung.role.is_alarming() {
+        let colour = if rung.role.is_alarming() {
             t.status_error
-        } else if matches!(rung.role, Role::Syn | Role::SynAck | Role::Fin) {
-            t.status_info
+        } else if rung.note.is_some() {
+            t.status_warn
         } else if matches!(rung.role, Role::Ack | Role::Other) {
             t.text_muted
         } else {
             t.text_primary
         };
-        // The cursor bar is the same mark the issue list and chronology use
-        // for "this is the one you are on".
+        let mut label = match rung.role {
+            Role::Data if rung.note == Some(Note::Retransmit) => format!("resend {}", rung.bytes),
+            Role::Data if rung.label == "data" => format!("data {}", rung.bytes),
+            _ => rung.label.clone(),
+        };
+        if rung.note == Some(Note::OutOfOrder) {
+            label.push_str(", out of order");
+        }
+        // Three columns of line on one side, an arrowhead and at least one
+        // column of line on the other, and a space each side of the label.
+        let label = truncate_info(&label, lane.saturating_sub(7));
+        let line = "─".repeat(lane.saturating_sub(cols(&label) + 6));
+        let (before, after) = if rung.from_initiator {
+            ("─── ".to_string(), format!(" {line}▶"))
+        } else {
+            (format!("◀{line} "), " ───".to_string())
+        };
+
         let (marker, base) = if rung.selected {
             ("▌", Style::default().bg(t.selection_bg))
         } else {
             (" ", Style::default())
         };
-        // Muted grey on the selection background is the one combination that
-        // does not survive: the row the operator is looking at lost its id
-        // and its timestamp.
-        let gutter = if rung.selected {
+        // Muted grey does not show on the selection background, and this is
+        // the row whose number the reader wants.
+        let gutter = Style::default().fg(if rung.selected {
             t.text_secondary
         } else {
             t.text_muted
-        };
-
-        let mut spans = vec![
-            Span::styled(marker, Style::default().fg(t.brand).bold()),
-            Span::styled(
-                format!("#{:<6}", rung.packet_id),
-                Style::default().fg(gutter),
-            ),
-            Span::styled(
-                format!("{:>8}  ", format_offset(rung.offset_ms)),
-                Style::default().fg(gutter),
-            ),
-            // Arrows point away from the initiator, so a column of → is one
-            // side talking and an alternating column is a conversation.
-            Span::styled(
-                if rung.from_initiator { "→ " } else { "← " },
-                Style::default().fg(if rung.from_initiator {
-                    t.tx_rate
-                } else {
-                    t.rx_rate
-                }),
-            ),
-            Span::styled(
-                format!("{:<label_w$}", truncate_info(&rung.label, label_w)),
-                Style::default().fg(role_colour),
-            ),
-            Span::styled(
-                format!("{:>7}", format_bytes(rung.bytes as u64)),
-                Style::default().fg(gutter),
-            ),
-        ];
-        if let Some(note) = rung.note {
-            spans.push(Span::styled(
-                if spell_notes {
-                    format!("  {}", note.label())
-                } else {
-                    format!("  {}", note.glyph())
-                },
-                Style::default().fg(t.status_warn),
-            ));
-        }
-        out.push(Line::from(spans).style(base));
+        });
+        let arrow = Style::default().fg(if rung.from_initiator {
+            t.tx_rate
+        } else {
+            t.rx_rate
+        });
+        let lifeline = Span::styled("│", Style::default().fg(t.border));
+        out.push(
+            Line::from(vec![
+                Span::styled(marker, Style::default().fg(t.brand).bold()),
+                Span::styled(format!("{:>7} ", duration(rung.offset_ms)), gutter),
+                lifeline.clone(),
+                Span::styled(before, arrow),
+                Span::styled(label, Style::default().fg(colour)),
+                Span::styled(after, arrow),
+                lifeline,
+                Span::styled(
+                    format!(
+                        " {:<w$}",
+                        format!("#{}", rung.packet_id),
+                        w = RUNG_RIGHT - 1
+                    ),
+                    gutter,
+                ),
+            ])
+            .style(base),
+        );
     }
     out
 }
 
-/// Draw the stream panel's body into its inner rect.
-///
-/// The wrap mode is the point of this function existing. `trim: true` strips
-/// leading whitespace from every line, which ate the one-space gutter on each
-/// unselected rung while the selected one's `▌` survived — shifting every
-/// other row of the ladder left by a column, so the arrows no longer formed a
-/// column and the ladder stopped reading as one. The rungs are formatted to
-/// width already; nothing here wants re-trimming.
+/// What the conversation came to, in a sentence.
+fn conclusion(
+    convo: &stream_context::Conversation,
+    stream: &crate::collectors::packets::Stream,
+    usual_ms: Option<f64>,
+) -> (String, Tone) {
+    use crate::collectors::packets::StreamProtocol;
+    use crate::ui::stream_context::Phase;
+
+    let resent = match convo.retransmits {
+        0 => String::new(),
+        n => format!(" after {n} resend{}", if n == 1 { "" } else { "s" }),
+    };
+    let resends_tone = if convo.retransmits > 0 {
+        Tone::Warn
+    } else {
+        Tone::Plain
+    };
+    // "Client" and "server" are only known when the capture saw the opening.
+    let end = |initiator: bool| match (&stream.initiator, initiator) {
+        (None, _) => "one end",
+        (_, true) => "the client",
+        (_, false) => "the server",
+    };
+
+    if stream.key.protocol == StreamProtocol::Udp {
+        if let Some(ms) = convo.answered_ms {
+            return match usual_ms.filter(|u| *u > 0.0) {
+                Some(usual) if ms / usual >= packet_words::SLOW_MULTIPLE => (
+                    format!("Answered in {}, usually {}.", duration(ms), duration(usual)),
+                    Tone::Warn,
+                ),
+                _ => (format!("Answered in {}.", duration(ms)), Tone::Plain),
+            };
+        }
+        return (
+            match (convo.bytes_out > 0, convo.bytes_in > 0) {
+                (true, true) => "Packets both ways.",
+                _ => "One way only so far: nothing has come back.",
+            }
+            .into(),
+            Tone::Plain,
+        );
+    }
+
+    let accepted = stream
+        .handshake
+        .as_ref()
+        .is_none_or(|h| h.syn_ack_ns.is_some());
+    match convo.phase {
+        Phase::Reset if !accepted => ("Refused: the server never accepted it.".into(), Tone::Error),
+        Phase::Reset => (
+            format!(
+                "Reset by {}{resent}.",
+                end(convo.reset_by_initiator.unwrap_or(true))
+            ),
+            Tone::Error,
+        ),
+        Phase::Closing => match convo.fins {
+            [true, true] => (format!("Closed normally{resent}."), resends_tone),
+            [a, _] => (
+                format!("Closing: {} has finished sending.", end(a)),
+                resends_tone,
+            ),
+        },
+        Phase::Opening if !accepted => (
+            match convo.syns {
+                0 | 1 => "Waiting for the server to accept.".into(),
+                n => format!("No answer to {n} requests to connect."),
+            },
+            if convo.syns > 1 {
+                Tone::Warn
+            } else {
+                Tone::Plain
+            },
+        ),
+        Phase::Opening => ("Open, with nothing sent yet.".into(), Tone::Plain),
+        Phase::Active => match convo.retransmits {
+            0 => ("Open, and nothing has been resent.".into(), Tone::Plain),
+            n => (
+                format!("Open, with {n} resend{}.", if n == 1 { "" } else { "s" }),
+                Tone::Warn,
+            ),
+        },
+    }
+}
+
+/// Draw the stream panel's body into its inner rect. Lines are built to the
+/// width, so nothing here wraps: a wrapped rung would break the lifelines.
 fn render_stream_body(f: &mut Frame, lines: Vec<Line>, inner: Rect) {
     f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Paragraph::new(lines),
         Rect {
             x: inner.x + 1,
             width: inner.width.saturating_sub(2),
@@ -2034,16 +2019,12 @@ fn render_stream_body(f: &mut Frame, lines: Vec<Line>, inner: Rect) {
     );
 }
 
-/// Offsets from the conversation's first packet, at a resolution that keeps
-/// a handshake legible without printing six decimals for a long flow.
-fn format_offset(ms: f64) -> String {
-    if ms >= 1000.0 {
-        format!("+{:.2}s", ms / 1000.0)
-    } else {
-        format!("+{ms:.1}ms")
-    }
-}
-
+/// The flow the selected packet belongs to: what came of it, how it went, and
+/// — when it is DNS — how this resolver has been behaving.
+///
+/// One reply's latency is an anecdote. The resolver's own count of answers,
+/// with a p50 beside what it usually takes, is the finding, and it is here
+/// without leaving the packet the reader is already looking at.
 fn render_stream_summary(f: &mut Frame, app: &App, packets: &[CapturedPacket], area: Rect) {
     let t = &app.theme;
     // The column is reserved whatever the selection, so every one of these
@@ -2083,7 +2064,7 @@ fn render_stream_summary(f: &mut Frame, app: &App, packets: &[CapturedPacket], a
 
     // The ladder gets whatever rows are left after the summary block and the
     // dns section, so the panel never asks for more rungs than it can draw.
-    let is_dns = matches!(pkt.protocol.as_str(), "DNS");
+    let is_dns = pkt.protocol == "DNS";
     let overhead = SUMMARY_ROWS + if is_dns { DNS_ROWS } else { 0 };
     let ladder_rows = (area.height as usize)
         .saturating_sub(2)
@@ -2099,161 +2080,120 @@ fn render_stream_summary(f: &mut Frame, app: &App, packets: &[CapturedPacket], a
         ladder_rows,
     );
 
-    let title = vec![
+    let inner = widgets::Panel::styled(vec![Span::styled(
+        format!("stream {idx}"),
+        Style::default().fg(t.title()).bold(),
+    )])
+    .meta_styled(vec![
         Span::styled(
-            format!("stream #{idx}"),
-            Style::default().fg(t.brand).bold(),
+            stream_context::nature(&stream, convo.phase, app_label.as_deref()),
+            Style::default().fg(t.text_muted),
         ),
-        Span::styled(
-            match (&convo.initiator, &convo.peer) {
-                // Naming the initiator first turns an unordered pair into the
-                // sentence "this end called that one".
-                (Some(a), Some(b)) => format!("  {a} → {b}"),
-                _ => format!("  {} ↔ {}", stream.key.addr_a.0, stream.key.addr_b.0),
-            },
-            Style::default().fg(t.text_secondary),
-        ),
-    ];
-    let inner = widgets::Panel::styled(title)
-        .meta_styled(vec![
-            Span::styled(
-                stream_context::nature(&stream, convo.phase, app_label.as_deref()),
-                Style::default().fg(if convo.phase == stream_context::Phase::Reset {
-                    t.status_error
-                } else {
-                    t.text_muted
-                }),
-            ),
-            Span::styled("  f", Style::default().fg(t.key_hint).bold()),
-            Span::styled(" follow", Style::default().fg(t.text_muted)),
-        ])
-        .fit(area.width)
-        .render(f, t, area);
+        Span::styled("   s", Style::default().fg(t.key_hint).bold()),
+        Span::styled(" contents", Style::default().fg(t.text_muted)),
+    ])
+    .fit(area.width)
+    .render(f, t, area);
 
     if inner.height == 0 {
         return;
     }
 
-    // Counters first: how much, how long, and whether the flow is healthy.
-    let mut counters = vec![
-        Span::styled(
-            format!("{} packets", stream.packet_count),
-            Style::default().fg(t.text_primary),
-        ),
-        Span::styled(
-            format!(
-                "  ↑{} ↓{}",
-                format_bytes(convo.bytes_out),
-                format_bytes(convo.bytes_in)
-            ),
-            Style::default().fg(t.text_muted),
-        ),
-    ];
-    if convo.duration_ms >= 1.0 {
-        counters.push(Span::styled(
-            format!("  over {}", format_duration_ms(convo.duration_ms)),
-            Style::default().fg(t.text_muted),
-        ));
-    }
-    // Retransmits and reordering are the two numbers that change whether you
-    // trust the flow, so they take a colour and are named separately — a
-    // resend and a reorder have different causes.
-    for (n, label) in [
-        (convo.retransmits, "retransmit"),
-        (convo.out_of_order, "out of order"),
-    ] {
-        if n > 0 {
-            counters.push(Span::styled(
-                format!("  {n} {label}{}", if n == 1 { "" } else { "s" }),
-                Style::default().fg(t.status_warn),
-            ));
-        }
-    }
-    let mut lines: Vec<Line> = vec![Line::from(counters)];
-
-    // Timing: the dns round trip when we have it, the tcp handshake otherwise.
-    let timing = match dns_reply_latency(pkt, packets) {
-        Some(l) => Some((format!("{:.1}ms round trip", l.ms), t.text_primary)),
-        None => stream.handshake.as_ref().and_then(|h| {
-            h.total_ms().map(|ms| {
-                let detail = match (h.syn_to_syn_ack_ms(), h.syn_ack_to_ack_ms()) {
-                    (Some(a), Some(b)) => {
-                        format!("{ms:.1}ms handshake  (syn→syn·ack {a:.1}  →ack {b:.1})")
-                    }
-                    _ => format!("{ms:.1}ms handshake"),
-                };
-                (detail, t.text_muted)
-            })
-        }),
+    let resolver = if pkt.src_port == Some(53) {
+        &pkt.src_ip
+    } else {
+        &pkt.dst_ip
     };
-    if let Some((text, colour)) = timing {
-        lines.push(Line::from(Span::styled(text, Style::default().fg(colour))));
-    }
+    let usual_ms = is_dns.then(|| resolver_usual_ms(app, resolver)).flatten();
+    let (said, tone) = conclusion(&convo, &stream, usual_ms);
+    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+        said,
+        Style::default().fg(tone_colour(tone, t)),
+    ))];
 
-    lines.extend(ladder_lines(&convo, t, inner.width.saturating_sub(2)));
+    // Then the figures behind it.
+    let mut facts = vec![match convo.position {
+        Some(p) => format!("packet {p} of {}", convo.total),
+        None => format!("{} packets", convo.total),
+    }];
+    if convo.duration_ms > 0.0 {
+        facts[0].push_str(&format!(" over {}", duration(convo.duration_ms)));
+    }
+    if let Some(ms) = stream.handshake.as_ref().and_then(|h| h.total_ms()) {
+        facts.push(format!("handshake {}", duration(ms)));
+    }
+    facts.push(format!(
+        "↑{} ↓{}",
+        format_bytes(convo.bytes_out),
+        format_bytes(convo.bytes_in)
+    ));
+    // A reorder and a resend have different causes, so it is named apart.
+    if convo.out_of_order > 0 {
+        facts.push(format!("{} out of order", convo.out_of_order));
+    }
+    lines.push(Line::from(Span::styled(
+        facts.join(" · "),
+        Style::default().fg(t.text_muted),
+    )));
+    lines.push(Line::raw(""));
+
+    // The initiator is on the left; without one, the key's first address,
+    // which is how the rungs pick their direction too.
+    let (a, b) = (&stream.key.addr_a, &stream.key.addr_b);
+    let (left, right) = match &stream.initiator {
+        Some(init) if init == b => (b, a),
+        _ => (a, b),
+    };
+    let name = |ip: &String| host_of(app, ip, None);
+    lines.extend(ladder_lines(
+        &convo,
+        (&name(&left.0), &name(&right.0)),
+        t,
+        inner.width.saturating_sub(2),
+    ));
 
     // Resolver behaviour over the capture, when this flow is DNS.
-    if matches!(pkt.protocol.as_str(), "DNS") {
+    if is_dns {
         lines.push(Line::raw(""));
-        let resolver = if pkt.src_port == Some(53) {
-            pkt.src_ip.clone()
-        } else {
-            pkt.dst_ip.clone()
-        };
         let mine: Vec<&CapturedPacket> = packets
             .iter()
-            .filter(|p| p.protocol == "DNS" && (p.src_ip == resolver || p.dst_ip == resolver))
+            .filter(|p| p.protocol == "DNS" && (p.src_ip == *resolver || p.dst_ip == *resolver))
             .collect();
-        let queries = mine.iter().filter(|p| p.dst_ip == resolver).count();
-        let replies = mine.iter().filter(|p| p.src_ip == resolver).count();
+        let queries = mine.iter().filter(|p| p.dst_ip == *resolver).count();
+        let replies = mine.iter().filter(|p| p.src_ip == *resolver).count();
 
         let mut latencies: Vec<f64> = mine
             .iter()
-            .filter(|p| p.src_ip == resolver)
+            .filter(|p| p.src_ip == *resolver)
             .filter_map(|p| dns_reply_latency(p, packets).map(|l| l.ms))
             .collect();
         latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+        let muted = Style::default().fg(t.text_muted);
+        let primary = Style::default().fg(t.text_primary);
         lines.push(Line::from(vec![
-            Span::styled("resolver ", Style::default().fg(t.text_muted)),
-            Span::styled(resolver.clone(), Style::default().fg(t.text_primary)),
-        ]));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "queries {queries} · replies {replies} · unanswered {}",
-                queries.saturating_sub(replies)
+            Span::styled("resolver ", muted),
+            Span::styled(resolver.clone(), primary),
+            Span::styled(
+                format!(
+                    "  {queries} asked · {replies} answered · {} not",
+                    queries.saturating_sub(replies)
+                ),
+                muted,
             ),
-            Style::default().fg(t.text_muted),
-        )));
-
+        ]));
         if !latencies.is_empty() {
             let pct = |p: f64| latencies[(((latencies.len() - 1) as f64) * p).round() as usize];
             let mut spans = vec![
-                Span::styled("p50 ", Style::default().fg(t.text_muted)),
-                Span::styled(
-                    format!("{:.0}ms", pct(0.5)),
-                    Style::default().fg(t.text_primary),
-                ),
-                Span::styled("  p95 ", Style::default().fg(t.text_muted)),
-                Span::styled(
-                    format!("{:.0}ms", pct(0.95)),
-                    Style::default().fg(t.text_primary),
-                ),
+                Span::styled("p50 ", muted),
+                Span::styled(duration(pct(0.5)), primary),
+                Span::styled("  p95 ", muted),
+                Span::styled(duration(pct(0.95)), primary),
             ];
-            if let Some(base) = app
-                .diagnose
-                .baselines
-                .get(&resolver, "dns.rtt_p50")
-                .filter(|_| {
-                    app.diagnose
-                        .baselines
-                        .readiness(&resolver, "dns.rtt_p50")
-                        .is_ready()
-                })
-            {
+            if let Some(usual) = usual_ms {
                 spans.push(Span::styled(
-                    format!("   base p50 {:.1}ms", base.mean),
-                    Style::default().fg(t.text_muted),
+                    format!("  usual p50 {}", duration(usual)),
+                    muted,
                 ));
             }
             lines.push(Line::from(spans));
@@ -2310,17 +2250,6 @@ pub fn dns_reply_latency(reply: &CapturedPacket, packets: &[CapturedPacket]) -> 
     })
 }
 
-fn protocol_color(proto: &str, theme: &crate::theme::Theme) -> Style {
-    match proto {
-        "TCP" => Style::default().fg(Color::Magenta),
-        "UDP" => Style::default().fg(Color::Blue),
-        "ICMP" | "ICMPv6" => Style::default().fg(theme.status_warn),
-        "ARP" => Style::default().fg(theme.brand),
-        "DNS" => Style::default().fg(theme.status_good),
-        _ => Style::default().fg(theme.text_primary),
-    }
-}
-
 fn expert_indicator(
     severity: ExpertSeverity,
     theme: &crate::theme::Theme,
@@ -2330,14 +2259,6 @@ fn expert_indicator(
         ExpertSeverity::Warn => ("▲", Style::default().fg(theme.status_warn)),
         ExpertSeverity::Note => ("·", Style::default().fg(theme.status_info)),
         ExpertSeverity::Chat => (" ", Style::default()),
-    }
-}
-
-fn expert_row_style(severity: ExpertSeverity, theme: &crate::theme::Theme) -> Style {
-    match severity {
-        ExpertSeverity::Error => Style::default().fg(theme.status_error),
-        ExpertSeverity::Warn => Style::default().fg(theme.status_warn),
-        _ => Style::default(),
     }
 }
 
@@ -2352,10 +2273,11 @@ mod tests {
             if width >= 80 {
                 assert!(total <= width - 2, "{width}: columns need {total}");
                 assert!(cols.widths[2] >= 8, "{width}: the time is cut");
-                assert!(cols.widths[3] >= 15, "{width}: endpoints are unreadable");
+                assert!(cols.widths[4] >= 15, "{width}: endpoints are unreadable");
             }
         }
-        assert_eq!(packet_cols(140).widths[3], ENDPOINT_FULL);
+        assert!(packet_cols(145).widths[4] >= 21, "an address and port fit");
+        assert_eq!(packet_cols(171).widths[4], ENDPOINT_FULL);
     }
 
     #[test]
@@ -2423,7 +2345,7 @@ mod tests {
     /// Render the ladder to plain text, the way the panel draws it.
     fn ladder_text(convo: &stream_context::Conversation, width: u16) -> Vec<String> {
         let theme = crate::theme::by_name("default");
-        ladder_lines(convo, &theme, width)
+        ladder_lines(convo, ("10.88.0.2", "example.com"), &theme, width)
             .iter()
             .map(|l| {
                 l.spans
@@ -2478,14 +2400,19 @@ mod tests {
         let rungs: Vec<&String> = rows.iter().filter(|r| r.contains('#')).collect();
         assert!(rungs.len() >= 6, "{rows:#?}");
 
-        let arrow_col = |s: &str| {
+        // Both lifelines, in the same two columns on every rung.
+        let lifelines = |s: &str| -> Vec<usize> {
             s.chars()
-                .position(|c| c == '→' || c == '←')
-                .unwrap_or_else(|| panic!("no arrow in {s:?}"))
+                .enumerate()
+                .filter(|(_, c)| *c == '│')
+                .map(|(i, _)| i)
+                .collect()
         };
-        let first = arrow_col(rungs[0]);
+        let first = lifelines(rungs[0]);
+        assert_eq!(first.len(), 2, "{:?}", rungs[0]);
         for r in &rungs {
-            assert_eq!(arrow_col(r), first, "misaligned rung: {r:?}");
+            assert_eq!(lifelines(r), first, "misaligned rung: {r:?}");
+            assert!(r.contains('▶') != r.contains('◀'), "one direction: {r:?}");
         }
         assert!(
             rungs.iter().any(|r| r.starts_with('▌')),
@@ -2515,9 +2442,9 @@ mod tests {
         ] {
             assert!(rows.contains(expected), "missing {expected:?} in:\n{rows}");
         }
-        // Packet #5 is the third packet *of this stream* — the ladder counts
+        // Packet #5 is the third packet *of this stream*: positions count
         // within the conversation, not within the capture.
-        assert!(rows.contains("packet 3 of 9"), "position is shown:\n{rows}");
+        assert_eq!((convo.position, convo.total), (Some(3), 9));
         assert_eq!(convo.phase, stream_context::Phase::Reset);
 
         // Exactly one resend — the client re-sending its unacknowledged data.
@@ -2525,22 +2452,21 @@ mod tests {
         // one, and used to be counted as one.
         assert_eq!(convo.retransmits, 1, "{:#?}", convo.rungs);
         assert_eq!(
-            rows.matches("retransmit").count(),
+            rows.matches("resend").count(),
             1,
             "the ladder and the counter must agree:\n{rows}"
         );
     }
 
-    /// The arrows form a column *on screen*, not just in the line builder.
+    /// The lifelines are columns *on screen*, not just in the line builder.
     ///
-    /// They did not: the panel drew its body with `Wrap { trim: true }`,
-    /// which strips leading whitespace per line — so every unselected rung
-    /// lost its one-space gutter while the selected rung's `▌` survived, and
-    /// the ladder was shifted a column against itself. Asserting on
+    /// The panel once drew its body with `Wrap { trim: true }`, which strips
+    /// leading whitespace per line, so every unselected rung lost its
+    /// one-space gutter while the selected rung's `▌` survived. Asserting on
     /// `ladder_lines` alone missed it, because the defect was in how those
     /// lines were painted.
     #[test]
-    fn the_arrows_form_a_column_once_painted() {
+    fn the_lifelines_are_columns_once_painted() {
         use ratatui::{backend::TestBackend, Terminal};
         // The selection matters: the shift only appears when one rung starts
         // with `▌` and the rest start with a space, so a conversation with
@@ -2551,7 +2477,7 @@ mod tests {
             "the fixture must have a selected rung or this test proves nothing"
         );
         let theme = crate::theme::by_name("default");
-        let lines = ladder_lines(&convo, &theme, 78);
+        let lines = ladder_lines(&convo, ("10.88.0.2", "example.com"), &theme, 78);
 
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal
@@ -2562,7 +2488,7 @@ mod tests {
         let mut cols = Vec::new();
         for y in 0..buf.area.height {
             let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if let Some(c) = row.chars().position(|c| c == '→' || c == '←') {
+            if let Some(c) = row.chars().position(|c| c == '│') {
                 cols.push((y, c, row.trim_end().to_string()));
             }
         }
@@ -2616,28 +2542,23 @@ mod tests {
         assert_eq!(detail, narrow);
     }
 
-    /// The three boxes in the decode column keep their heights whatever is
-    /// selected. Sizing the protocol box to its own line count made the
-    /// payload and hex boxes slide several rows on every keypress, because a
-    /// dns reply and a tcp ack do not decode to the same number of lines.
+    /// The decode's sections keep their rows whatever is selected. Sizing the
+    /// layers to their own line count made the bytes under them slide on
+    /// every keypress.
     #[test]
-    fn the_decode_column_always_has_three_boxes_at_fixed_heights() {
-        for height in [16u16, 24, 40] {
+    fn the_decode_sections_tile_the_panel_at_every_height() {
+        for height in 1u16..=40 {
             let area = Rect::new(0, 0, 90, height);
-            let rows = detail_rows(area);
-            assert_eq!(rows.len(), 3, "protocol, payload, hex");
-            assert_eq!(
-                rows.iter().map(|r| r.height).sum::<u16>(),
-                height,
-                "the boxes must tile the column at height {height}"
-            );
-            // Stacked, in order, with no gaps.
-            assert_eq!(rows[0].y, area.y);
-            assert_eq!(rows[1].y, rows[0].y + rows[0].height);
-            assert_eq!(rows[2].y, rows[1].y + rows[1].height);
-            // The decode gets the majority; the other two are equal.
-            assert!(rows[0].height > rows[1].height, "at height {height}");
-            assert_eq!(rows[1].height, rows[2].height, "at height {height}");
+            let [says, layers, bytes] = detail_rows(area);
+            assert_eq!(says.height + layers.height + bytes.height, height);
+            assert_eq!(says.y, area.y);
+            assert_eq!(layers.y, says.y + says.height);
+            assert_eq!(bytes.y, layers.y + layers.height);
+            // A heading with nothing under it is not worth its row.
+            assert!(bytes.height == 0 || bytes.height >= 4, "at height {height}");
+            if height >= 14 {
+                assert!(layers.height >= 5, "at height {height}");
+            }
         }
     }
 
@@ -2876,7 +2797,6 @@ mod tests {
     #[test]
     fn hex_pane_matches_previous_hex_dump() {
         use crate::collectors::packets::{ascii_dump, hex_dump};
-        use ratatui::{backend::TestBackend, Terminal};
         // Every byte value, then a short last line.
         let raw: Vec<u8> = (0..=255).chain(0..=40).collect();
         for len in 0..=raw.len() {
@@ -2888,33 +2808,21 @@ mod tests {
             );
         }
 
-        let mut pkt = pkt_with_decrypted(None);
-        pkt.raw_bytes = raw;
-        let theme = crate::theme::by_name("default");
-        // The dump has 19 lines and the panes have fewer rows. At 80 columns
-        // the panes take eight bytes to a line, which is not the old dump.
-        for (width, height) in [(120, 12), (120, 30)] {
-            let draw = |old: bool| {
-                let area = Rect::new(0, 0, width, height);
-                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal
-                    .draw(|f| {
-                        let chunks = Layout::default()
-                            .direction(Direction::Horizontal)
-                            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                            .split(area);
-                        if old {
-                            let (hex, ascii) =
-                                (old_hex_dump(&pkt.raw_bytes), old_ascii_dump(&pkt.raw_bytes));
-                            render_dumps(f, hex, ascii, chunks, &theme);
-                        } else {
-                            render_hex_ascii(f, &pkt, chunks, &theme);
-                        }
-                    })
-                    .unwrap();
-                terminal.backend().buffer().clone()
-            };
-            assert_eq!(draw(false), draw(true), "{width}x{height}");
+        // Beside each other, and only as far as there are rows.
+        let hex = old_hex_dump(&raw);
+        let ascii = old_ascii_dump(&raw);
+        let lines = byte_lines(&raw, 78, 30);
+        assert_eq!(lines.len(), hex.lines().count());
+        for ((h, a), (old_h, old_a)) in lines.iter().zip(hex.lines().zip(ascii.lines())) {
+            assert_eq!(h.trim_end(), old_h);
+            assert_eq!(a, &old_a[6..]);
+            assert_eq!(h.len(), lines[0].0.len(), "the characters line up");
+        }
+        assert_eq!(byte_lines(&raw, 78, 5).len(), 5);
+        for width in [40u16, 60, 71, 78] {
+            for (h, a) in byte_lines(&raw, width, 9) {
+                assert!(h.len() + a.len() <= usize::from(width), "{width}: {h}{a}");
+            }
         }
     }
 
@@ -3031,7 +2939,10 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(screen.contains("TCP: 12345 -> 443"), "detail not drawn");
+        assert!(
+            screen.contains("tcp        12345 -> 443"),
+            "detail not drawn"
+        );
         assert_eq!(app.whois_cache.queued_for_test(), Vec::<String>::new());
     }
 
@@ -3066,7 +2977,7 @@ mod tests {
                 .map(|c| c.symbol())
                 .collect::<String>()
         };
-        let decode = "TCP: 10.88.0.2:52344 -> 93.184.216.34:443";
+        let decode = "10.88.0.2:52344 -> 93.184.216.34:443";
         assert!(screen(&app).contains(decode), "packet 3 not decoded");
 
         for hide in ["display filter", "x"] {
@@ -3084,5 +2995,47 @@ mod tests {
             app.ui.packet_filter_active = None;
             assert!(screen(&app).contains(decode), "{hide}: selection lost");
         }
+    }
+
+    /// The list says what each packet is doing, how long after the one above
+    /// it came, and which of them are worth stopping at.
+    #[test]
+    fn the_list_and_panels_tell_the_demo_story() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app =
+            crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.packet_collector.seed_demo_capture();
+        app.ui.scroll.packet_selected = Some(10);
+        let mut terminal = Terminal::new(TestBackend::new(171, 45)).unwrap();
+        terminal.draw(|f| render(f, &app, f.area())).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for want in [
+            "1 resend · 1 error",
+            "+250 ms",
+            "resend of #9, 250 ms later",
+            "rst, the server closed it",
+            "sent again 250 ms later",
+            "Reset by the server after 1 resend.",
+            "handshake 24 ms",
+            "resend 512",
+        ] {
+            assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+        }
+        // `x` keeps the resend, which the per-packet classifier cannot see.
+        app.ui.packet_expert_only = true;
+        let packets = app.packet_collector.get_packets();
+        let ids: Vec<u64> = visible_packets(&app, &packets)
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [10, 11]);
     }
 }
