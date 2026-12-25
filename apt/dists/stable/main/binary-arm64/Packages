@@ -350,3 +350,25 @@ Description: Real-time network diagnostics in your terminal. One command, zero c
  diagnostic engine that learns a per-network baseline and opens an issue when
  that baseline breaks. Runs in a terminal, needs no configuration.
 
+Package: netwatch
+Architecture: arm64
+Version: 1.1.0-1
+Priority: optional
+Section: net
+Maintainer: Matt Hartley <matthew.t.hartley@gmail.com>
+Installed-Size: 14413
+Depends:
+Filename: pool/main/netwatch_1.1.0-1_arm64.deb
+Size: 4520836
+MD5sum: c36473c213ebfed637d10428d3b375a3
+SHA1: f51a2c8365c8819924b0c38100207cfe3cab4ba5
+SHA256: 9028141bec21f4168ca5ed078135811118bb8561262eb53e8d525b19d5132b07
+SHA512: f845ca5af30301409f6d4da4020ef3bfd6688f500ce88ac6d600e27f71f58cd351f8f861b7c529fe857679658f00a8f277d338f63abe47dbf25ca4db98b05d94
+Homepage: https://github.com/matthart1983/netwatch
+Description: Real-time network diagnostics in your terminal. One command, zero config,
+ instant visibility.
+ Live per-connection throughput with application-protocol decoding, process
+ attribution where the platform allows it, packet and interface views, and a
+ diagnostic engine that learns a per-network baseline and opens an issue when
+ that baseline breaks. Runs in a terminal, needs no configuration.
+
