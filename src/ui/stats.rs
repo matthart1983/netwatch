@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use crate::app::{App, StatsRange, Tab};
 use crate::collectors::pulse::Way;
 use crate::collectors::range_stats::{self, Shares, Window};
+use crate::collectors::traffic::InterfaceTraffic;
 use crate::graph::{Signal, Trace};
 use crate::theme::Theme;
 use crate::ui::dashboard::{active_ifaces, mirror_ceilings};
@@ -17,7 +18,7 @@ const NAMED: usize = 5;
 const CHARTS_MIN_H: u16 = 8;
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let now = Instant::now();
+    let now = app.graph_now();
     let window = app.range_stats.window(app.ui.stats_range, now);
     let breakdowns = [
         Breakdown::new(app, "protocols", &window.now.protocols, false),
@@ -536,6 +537,26 @@ fn render_rtt(f: &mut Frame, app: &App, area: Rect) {
 
 // ── throughput ──────────────────────────────────────────────
 
+/// Received and sent, as finely as `shown` allows: the refreshes' own readings
+/// while they reach back that far, and the buckets for the rest.
+///
+/// `shown` is what the plot covers now and not the range that was picked. A
+/// range of an hour opens on the last few minutes, and one-minute buckets
+/// stretched over those are a few wide blocks.
+fn signals(app: &App, actives: &[&InterfaceTraffic], shown: Duration, now: Instant) -> [Signal; 2] {
+    let tick = Duration::from_millis(app.user_config.refresh_rate_ms.max(1000));
+    let kept = tick * crate::app::tick_history_len(app.user_config.refresh_rate_ms) as u32;
+    if shown < kept {
+        return [Way::Rx, Way::Tx].map(|way| app.traffic_signal(actives, way));
+    }
+    let (rx, tx, each) = app.range_stats.rates(shown, now);
+    let end = app.range_stats.rates_end(shown, now);
+    [rx, tx].map(|v| {
+        // A bucket is drawn at the first refresh after it is full.
+        Signal::regular(v, end, Duration::from_secs(each)).read_every(app.refresh_interval())
+    })
+}
+
 fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: Rect) {
     if area.is_empty() {
         return;
@@ -545,19 +566,10 @@ fn render_throughput(f: &mut Frame, app: &App, w: &Window, now: Instant, area: R
     let span = range_stats::span(range)
         .unwrap_or(w.covered)
         .max(Duration::from_secs(60));
-    let tick = Duration::from_millis(app.user_config.refresh_rate_ms.max(1000));
     let interfaces = app.traffic.interfaces();
     let actives = active_ifaces(&interfaces, &app.interface_info);
-    // Every tick is kept for a few minutes, and each bucket for the rest.
-    let kept = tick * crate::app::tick_history_len(app.user_config.refresh_rate_ms) as u32;
-    let [rx, tx] = if span < kept {
-        [Way::Rx, Way::Tx].map(|way| app.traffic_signal(&actives, way))
-    } else {
-        let (rx, tx, each) = app.range_stats.rates(span, now);
-        let end = app.range_stats.rates_end(span, now);
-        [rx, tx].map(|v| Signal::regular(v, end, Duration::from_secs(each)))
-    };
     let window = app.graph_span(span);
+    let [rx, tx] = signals(app, &actives, window.at(now), now);
 
     let head = |arrow: &str, name: &str, rate: f64, color: Color| {
         vec![
@@ -727,6 +739,40 @@ mod tests {
         assert_eq!(b.rows[5], ("all others".to_string(), 350, true));
         assert_eq!(percent(1, 1_000), "<1%");
         assert_eq!(percent(0, 0), "0%");
+    }
+
+    /// An hour's graph was one-minute blocks for its first hour.
+    #[test]
+    fn a_long_range_opens_on_the_refreshes_own_readings() {
+        let mut app = App::prepare_with_config(NetwatchConfig::default());
+        let row = InterfaceTraffic {
+            name: "eth0".into(),
+            rx_history: (1..=30u64).map(|v| v * 100).collect(),
+            tx_history: vec![7; 30].into(),
+            rx_rate: 0.0,
+            tx_rate: 0.0,
+            rx_bytes_total: 0,
+            tx_bytes_total: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+            rx_errors: 0,
+            tx_errors: 0,
+            rx_drops: 0,
+            tx_drops: 0,
+            signal_dbm: None,
+            tx_retries: None,
+            sample_times: Default::default(),
+        };
+        let now = app.graph_now();
+        for (motion, peak) in [(true, 3_000), (false, 0)] {
+            app.user_config.graph_motion = motion;
+            // At one step a refresh the plot is an hour long from the start.
+            let shown = if motion { 30 } else { 3_600 };
+            let [rx, _] = signals(&app, &[&row], Duration::from_secs(shown), now);
+            let span = app.graph_span(Duration::from_secs(shown));
+            let trace = Trace::single(now, span, 100, rx, |v| v.iter().copied().max().unwrap_or(1));
+            assert_eq!(trace.values(0).into_iter().max().unwrap_or(0), peak);
+        }
     }
 
     #[test]

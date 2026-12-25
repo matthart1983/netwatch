@@ -16,8 +16,8 @@ use crate::collectors::tcp_info::{FlowKey, FlowMap};
 use crate::collectors::traffic::InterfaceTraffic;
 
 const FINE: Duration = Duration::from_secs(5);
-/// 15 minutes, the 15 before them, and the bucket being filled.
-const FINE_KEPT: usize = 361;
+/// An hour and the bucket being filled, for an hour's graph.
+const FINE_KEPT: usize = 721;
 const COARSE: Duration = Duration::from_secs(60);
 /// A day and the bucket being filled.
 const COARSE_KEPT: usize = 1_441;

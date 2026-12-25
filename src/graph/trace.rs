@@ -317,6 +317,13 @@ impl Line {
             .unwrap_or(0)
     }
 
+    /// The largest reading in the cells `from..=to`.
+    fn most(&self, from: i64, to: i64) -> u64 {
+        let i = |at: i64| (at - self.first).clamp(0, self.cells.len() as i64) as usize;
+        let cells = &self.cells[i(from)..i(to + 1).max(i(from))];
+        cells.iter().copied().max().unwrap_or(0)
+    }
+
     /// The largest reading in the stretch ending at cell `at`. The latest
     /// holds until there is another.
     fn top(&self, at: i64) -> u64 {
@@ -346,6 +353,8 @@ pub struct Trace {
     slots: usize,
     cell: i64,
     blend: i64,
+    /// Slots stand at fixed moments, and the plot moves a whole one at a time.
+    pinned: bool,
     start: Option<i64>,
     scale: Scale,
     map: fn(u64) -> u64,
@@ -369,6 +378,9 @@ impl Trace {
         let stepped = super::motion::stepped();
         let every = signals.iter().map(|s| s.every).min().unwrap_or(GRID_MS);
         let divides = |cell: &i64| every % cell == 0;
+        // Reckoned back from now, slots that readings do not fill evenly held
+        // other readings after each refresh, and every bar changed its shape.
+        let pinned = stepped && span.fixed && (every * slots as i64) % window != 0;
         let mut cell = match (20..=GRID_MS).rev().find(divides) {
             Some(cell) if stepped => cell,
             _ => GRID_MS,
@@ -415,7 +427,8 @@ impl Trace {
                 let reach = (slot as i64 + blend - s.every).max(0);
                 let reach = (reach as usize).div_ceil(cell as usize) + 1;
                 let reach = if stepped { reach } else { reach.max(2) };
-                let from = at - window - blend - (reach as i64 + 2) * cell;
+                let spare = if pinned { slot as i64 + s.every } else { 0 };
+                let from = at - window - blend - spare - (reach as i64 + 2) * cell;
                 Line::new(s, cell, from, to, reach)
             })
             .collect();
@@ -429,6 +442,7 @@ impl Trace {
             slots,
             cell,
             blend,
+            pinned,
             start,
             scale: Rc::new(scale),
             map: |v| v,
@@ -469,6 +483,31 @@ impl Trace {
         (ago as f64 * slot / self.cell as f64) as i64
     }
 
+    /// Series `line` in every slot at cell `at`, newest first.
+    fn tops(&self, line: &Line, at: i64, smooth: bool) -> Vec<u64> {
+        let late = if smooth { line.late() } else { 0 };
+        if !self.pinned || smooth {
+            return (0..self.slots)
+                .map(|ago| line.top(at - self.back(at, ago).max(late)))
+                .collect();
+        }
+        // The last cell of slot `n`, counted from the origin of time.
+        let slots = self.slots as i128 * i128::from(self.cell);
+        let full = i128::from(self.span.full);
+        let end = |n: i64| (i128::from(n) * full).div_euclid(slots) as i64;
+        // A reading that lies across two slots is in the one it ends in, or
+        // in the next: never in both, unless it is longer than a slot.
+        let reading = (line.signal.every / self.cell).max(1);
+        let first = |n: i64| (end(n - 1) + reading).min(end(n));
+        let mut newest = (i128::from(at) * slots).div_euclid(full) as i64 + 2;
+        while first(newest) > at {
+            newest -= 1;
+        }
+        (0..self.slots as i64)
+            .map(|ago| line.most(first(newest - ago), end(newest - ago).min(at)))
+            .collect()
+    }
+
     /// Slots, from the newest, that reach back no further than the record.
     fn recorded(&self, at: i64) -> usize {
         let Some(start) = self.start else { return 0 };
@@ -503,10 +542,12 @@ impl Trace {
         let mut inner = self.inner.borrow_mut();
         let line = &mut inner.lines[line];
         line.extend(at);
-        let late = if smooth { line.late() } else { 0 };
-        (0..self.slots)
-            .map(|ago| line.top(at - self.back(at, ago).max(late)))
-            .collect()
+        self.tops(line, at, smooth)
+    }
+
+    #[cfg(test)]
+    fn slots_at_now(&self) -> Vec<u64> {
+        self.slots_at(0, self.latest(self.now), false)
     }
 
     /// Every series' ceiling now, for the labels beside the plot.
@@ -587,10 +628,8 @@ impl Trace {
             let mut inner = self.inner.borrow_mut();
             let line = &mut inner.lines[line];
             line.extend(at);
-            let late = if smooth { line.late() } else { 0 };
-            for (ago, h) in out.iter_mut().enumerate() {
-                let v = (self.map)(line.top(at - self.back(at, ago).max(late))) as f32;
-                *h += weight * (v / ceiling).min(1.0);
+            for (h, v) in out.iter_mut().zip(self.tops(line, at, smooth)) {
+                *h += weight * ((self.map)(v) as f32 / ceiling).min(1.0);
             }
         }
         // Slots come into the record one by one. Each grows out of the floor.
@@ -789,6 +828,44 @@ mod tests {
             let woke = span.after(now);
             let shown = Trace::single(now, woke, 60, signal, peak).values(0);
             assert_eq!(shown, [u64::from(secs)]);
+        }
+    }
+
+    /// Five minutes in 182 slots: each refresh put other readings together, so
+    /// every bar grew, shrank and split as it crossed the Stats plot.
+    #[test]
+    fn a_step_moves_the_bars_and_does_not_change_them() {
+        super::super::motion::begin(Instant::now(), super::super::motion::Pace::Off);
+        let t0 = Instant::now();
+        let data = noisy(900);
+        for (secs, slots) in [
+            (300u32, 182usize),
+            (300, 288),
+            (60, 182),
+            (900, 182),
+            (90, 100),
+        ] {
+            let span = Stretch::new(t0, S * secs).fixed();
+            let shown = |n: usize| {
+                let signal = Signal::regular(data[..n].to_vec(), t0 + S * n as u32, S);
+                Trace::single(t0 + S * n as u32, span, slots, signal, peak).slots_at_now()
+            };
+            let mut last = shown(500);
+            for n in 501..600 {
+                let next = shown(n);
+                // All but the newest reading's slots and the oldest slot.
+                let settled = slots.div_ceil(secs as usize) + 1;
+                let by = (0..=settled)
+                    .find(|by| next[by + settled..slots - 1] == last[settled..slots - 1 - by]);
+                assert!(by.is_some(), "{secs} s in {slots} slots, at {n}");
+                last = next;
+            }
+            // Every reading still on show is in some slot, or under a larger.
+            let top = *data[600 - secs.min(599) as usize + 5..599]
+                .iter()
+                .max()
+                .unwrap();
+            assert!(last.contains(&top), "{secs} s in {slots} slots");
         }
     }
 
