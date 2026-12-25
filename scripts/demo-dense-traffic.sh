@@ -48,6 +48,25 @@ STREAMS=(
 PAYLOAD="$(mktemp "${TMPDIR:-/tmp}/netwatch-dense-upload.XXXXXX")"
 head -c 8000000 /dev/urandom > "$PAYLOAD"
 
+# pace RATE: copy stdin to stdout at RATE (as in 2500k), rising and falling by a third
+# over about 20 seconds. curl's own --limit-rate lets data through in bursts
+# half a second apart, which a 250 ms refresh draws as a comb. curl still owns
+# the socket, so netwatch still names it.
+pace() {
+  python3 -Ic '
+import math, sys, time
+rate = float(sys.argv[1].rstrip("k")) * 1000
+due = start = time.monotonic()
+while data := sys.stdin.buffer.raw.read(16384):
+    now = time.monotonic()
+    swell = 1 + math.sin((now - start) * 2 * math.pi / 20 + rate) / 3
+    due = max(due, now - 0.1) + len(data) / (rate * swell)
+    time.sleep(max(0, due - now))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+' "$1"
+}
+
 pids=()
 cleanup() {
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
@@ -60,10 +79,13 @@ trap cleanup INT TERM EXIT
 for spec in "${STREAMS[@]}"; do
   url="${spec%%|*}"
   rate="${spec##*|}"
+  # A different length each, so they never all restart, and drop out of the
+  # graph, together.
+  secs=$((41 + 7 * ${#pids[@]}))
   (
     while :; do
-      curl -s --limit-rate "$rate" --max-time 40 -o /dev/null "$url" || true
-      sleep 2
+      curl -s --max-time "$secs" "$url" | pace "$rate" >/dev/null || true
+      sleep 1
     done
   ) &
   pids+=($!)
@@ -73,9 +95,9 @@ done
 # asymmetric and the graph should look like one, just not like a flat line.
 (
   while :; do
-    curl -s --limit-rate 500k --max-time 40 -o /dev/null \
-      -X POST --data-binary "@$PAYLOAD" https://httpbin.org/post || true
-    sleep 2
+    pace 500k <"$PAYLOAD" | curl -s --max-time 40 -o /dev/null \
+      -X POST -T - https://httpbin.org/post || true
+    sleep 1
   done
 ) &
 pids+=($!)

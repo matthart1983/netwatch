@@ -46,10 +46,11 @@
 # setcap: a `bash` first on vhs's PATH execs this, with resolv.conf holding
 # `nameserver 10.0.2.3` and the wrapper's directory taken off PATH again:
 #
-#   pasta --config-net -q -t none -u none -T none -U none -m 1500 -I demo0 \
+#   pasta -4 --config-net -q -t none -u none -T none -U none -m 1500 -I demo0 \
 #     -a 10.0.2.15 -n 24 -g 10.0.2.2 --dns-forward 10.0.2.3 -- \
 #     unshare --pid --fork --mount-proc --mount /usr/bin/bash -c \
 #     'mount -t sysfs sysfs /sys; mount --bind RESOLV /etc/resolv.conf;
+#      sysctl -qw net.ipv4.tcp_rmem="4096 65536 1500000";
 #      exec /usr/bin/bash "$@"' bash "$@"
 #
 #   - No port forwards, not even DNS. pasta holds a socket in the namespace per
@@ -58,6 +59,10 @@
 #   - pasta's default MTU shows `mss 43520` and a 10 Gb link. `-m 1500` gives a
 #     normal MSS. It needs a build newer than 0.39.0, which read only a flow's
 #     first segment, so at 1500 its ClientHellos lost their hostnames.
+#   - Keep the `-4`. Without it pasta gives the namespace this machine's own
+#     public IPv6 address, and the selected connection's detail row shows it.
+#   - The smaller receive buffer stops each download opening with a burst of
+#     several megabytes, which set the graph's scale and squashed the rest.
 
 # THEN RE-ENCODE IT, for the same reason the hero tape documents: vhs v0.11.0
 # ignores `Set Framerate` for the GIF and writes 25 fps whatever the tape says,
