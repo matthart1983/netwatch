@@ -671,8 +671,8 @@ mod tests {
         assert!(replay.matches(), "{:?}", replay.divergences);
         let safe = export::Redactor::new(b"test").episode(&ep);
         let text = serde_json::to_string(&safe).unwrap();
-        for secret in ["private-tool", "secret-service.internal"] {
-            assert!(!text.contains(secret), "{secret} leaked");
+        for name in ["private-tool", "secret-service.internal"] {
+            assert!(!text.contains(name), "{name} leaked");
         }
         let replay = episode::replay(&safe);
         assert!(replay.matches(), "{:?}", replay.divergences);

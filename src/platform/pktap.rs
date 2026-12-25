@@ -29,6 +29,7 @@
 use crate::collectors::packets::{StreamKey, StreamProtocol};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::mem::MaybeUninit;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -335,14 +336,18 @@ fn run(
 
     let mut last_evict = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let mut header_ptr: *mut ffi::pcap_pkthdr = std::ptr::null_mut();
-        let mut data_ptr: *const u8 = std::ptr::null();
+        let mut header_ptr = MaybeUninit::<*mut ffi::pcap_pkthdr>::zeroed();
+        let mut data_ptr = MaybeUninit::<*const u8>::zeroed();
         // SAFETY: `p` is open and activated, and both out-params are locals
         // that outlive the call. Their values are only read below when the
         // call returns 1, and only once both are checked non-null.
-        let rc = unsafe { ffi::pcap_next_ex(p, &mut header_ptr, &mut data_ptr) };
+        let rc = unsafe { ffi::pcap_next_ex(p, header_ptr.as_mut_ptr(), data_ptr.as_mut_ptr()) };
         match rc {
             1 => {
+                // SAFETY: both were zeroed above, so each is a valid pointer
+                // value, null unless libpcap stored one.
+                let (header_ptr, data_ptr) =
+                    unsafe { (header_ptr.assume_init(), data_ptr.assume_init()) };
                 if !header_ptr.is_null() && !data_ptr.is_null() {
                     // SAFETY: on a return of 1, `header_ptr` points at the
                     // header libpcap keeps for this packet until the next

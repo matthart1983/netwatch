@@ -932,7 +932,7 @@ mod tests {
         let mut r = Redactor::new(b"install");
         let safe = r.episode(&ep);
         let text = serde_json::to_string(&safe).unwrap();
-        for secret in [
+        for name in [
             "payroll",
             "finance.internal",
             "unknown-secret.internal",
@@ -945,7 +945,7 @@ mod tests {
             "tracehost",
             "192.168.8.53",
         ] {
-            assert!(!text.contains(secret), "{secret} escaped redaction");
+            assert!(!text.contains(name), "{name} escaped redaction");
         }
         // A configured target maps to the tokens its probe results carry,
         // so a replay of the export matches one to the other.
@@ -1009,8 +1009,8 @@ mod tests {
 
         let safe = Redactor::new(b"install").episode(&ep);
         let text = serde_json::to_string(&safe).unwrap();
-        for secret in ["payroll-api", "private-test-revision", "unrecorded"] {
-            assert!(!text.contains(secret), "{secret} escaped redaction");
+        for name in ["payroll-api", "private-test-revision", "unrecorded"] {
+            assert!(!text.contains(name), "{name} escaped redaction");
         }
         // The key maps the way the snapshot's name and revision do.
         let snap = safe
