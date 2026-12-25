@@ -792,7 +792,7 @@ fn end_to_end_loss(ctx: &Context) -> Result3 {
             ("total", Some(total as f64)),
             (
                 "loss_pct",
-                (total > 0).then(|| lost as f64 / total as f64 * 100.0),
+                (total > 0).then_some(lost as f64 / total as f64 * 100.0),
             ),
         ]),
     )

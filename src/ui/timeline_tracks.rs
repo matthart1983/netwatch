@@ -122,7 +122,8 @@ pub fn tracks(app: &App, now: Instant) -> Vec<Track> {
         })
         .collect();
     let throughput_signal = if long {
-        Signal::regular(total, end, every)
+        // A bucket is drawn at the first refresh after it is full.
+        Signal::regular(total, end, every).read_every(app.refresh_interval())
     } else {
         crate::ui::dashboard::throughput_signal(app)
     };

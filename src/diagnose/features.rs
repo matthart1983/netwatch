@@ -265,7 +265,7 @@ fn build(input: &Input<'_>) -> Builder {
         let value = value?;
         Some((
             base.sigma_above(value, input.thresholds.sigma_floor()),
-            (base.mean > 0.0).then(|| value / base.mean),
+            (base.mean > 0.0).then_some(value / base.mean),
         ))
     };
     for (name, subject, metric, value) in [

@@ -69,7 +69,7 @@ pub(super) const WIFI_MIN_FRAMES: u64 = 1_000;
 /// Retries as a percentage of the frames sent over the same window, or
 /// `None` under [`WIFI_MIN_FRAMES`].
 fn retry_share(d_retries: u64, d_packets: u64) -> Option<f64> {
-    (d_packets >= WIFI_MIN_FRAMES).then(|| d_retries as f64 * 100.0 / d_packets as f64)
+    (d_packets >= WIFI_MIN_FRAMES).then_some(d_retries as f64 * 100.0 / d_packets as f64)
 }
 
 /// One probe result destined for the baseline store.
