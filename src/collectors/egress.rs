@@ -124,8 +124,9 @@ pub struct EgressDest {
     /// than a misleading 0 B.
     pub bytes_out: u64,
     pub bytes_in: u64,
-    /// Recent per-tick outbound bytes, newest last, for the inline
-    /// sparkline. Bounded to `ACTIVITY_SAMPLES`. Deliberately not persisted
+    /// Recent outbound bytes, one sample a refresh since it was first seen
+    /// this session, zeros included, newest last, for the inline sparkline.
+    /// Bounded to `ACTIVITY_SAMPLES`. Deliberately not persisted
     /// — it is a live-session signal, and restoring one would be a lie
     /// about what is happening now.
     pub activity: VecDeque<u64>,
@@ -378,6 +379,21 @@ impl EgressProfiler {
             .map(|t| now.duration_since(t).as_secs_f64().clamp(0.0, 5.0))
             .unwrap_or(0.0);
         self.last_observe = Some(now);
+        // One sample a refresh for every destination, whether or not it has a
+        // connection now: the graph takes them to be evenly spaced.
+        for dest in self
+            .profiles
+            .values_mut()
+            .flat_map(|p| p.dests.values_mut())
+        {
+            if dest.activity.is_empty() {
+                continue;
+            }
+            dest.activity.push_back(0);
+            while dest.activity.len() > ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES {
+                dest.activity.pop_front();
+            }
+        }
         for conn in connections {
             let Some(process) = conn.process_name.as_deref() else {
                 continue;
@@ -1020,9 +1036,10 @@ impl EgressProfiler {
             }
             dest.bytes_out = dest.bytes_out.saturating_add(bytes_out);
             dest.bytes_in = dest.bytes_in.saturating_add(bytes_in);
-            dest.activity.push_back(bytes_out);
-            while dest.activity.len() > ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES {
-                dest.activity.pop_front();
+            // Into this refresh's sample, which other connections share.
+            match dest.activity.back_mut() {
+                Some(sample) => *sample = sample.saturating_add(bytes_out),
+                None => dest.activity.push_back(bytes_out),
             }
             // Backfill a name/ASN that wasn't resolved on first sight (SNI
             // appears once the ClientHello is parsed; ASN once geo resolves).
@@ -4105,7 +4122,50 @@ ip = ["203.0.113.0/24"]
         let d = snap[0].dests.values().next().unwrap();
         assert_eq!(d.bytes_out, 150);
         assert_eq!(d.bytes_in, 15);
-        assert_eq!(d.activity.len(), 2, "one activity sample per observation");
+        assert_eq!(d.activity, [150], "two flows of one refresh share a sample");
+    }
+
+    /// Only refreshes with an open connection left a sample, so bursts with
+    /// quiet between them were drawn as one block.
+    #[test]
+    fn activity_has_a_sample_for_every_refresh() {
+        use crate::collectors::connections::Connection;
+        let open = |port: u16| Connection {
+            protocol: "TCP".into(),
+            local_addr: format!("192.168.1.10:{port}"),
+            remote_addr: "203.0.113.50:443".into(),
+            state: "ESTABLISHED".into(),
+            pid: Some(1),
+            process_name: Some("curl".into()),
+            handshake_rtt_us: None,
+            rx_rate: None,
+            tx_rate: Some(1e12),
+            attribution: Default::default(),
+            evidence: Default::default(),
+            app_protocol: None,
+            retransmits: 0,
+            out_of_order: 0,
+        };
+        let geo = crate::collectors::geo::GeoCache::new();
+        let mut p = EgressProfiler::new();
+        let busy = [open(5000), open(5001)];
+        for conns in [&busy[..], &busy[..], &[], &[], &busy[..1], &[]] {
+            p.observe(conns, &geo);
+        }
+        let activity = |p: &EgressProfiler| {
+            let snap = p.snapshot();
+            snap[0].dests.values().next().unwrap().activity.clone()
+        };
+        let sent: Vec<bool> = activity(&p).iter().map(|b| *b > 0).collect();
+        // The first look has no time behind it to turn a rate into bytes.
+        assert_eq!(sent, [false, true, false, false, true, false]);
+        for _ in 0..100 {
+            p.observe(&[], &geo);
+        }
+        assert_eq!(
+            activity(&p).len(),
+            ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES
+        );
     }
 
     fn sni(h: &str) -> Option<String> {

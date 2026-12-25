@@ -2,6 +2,18 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- In `tick` mode, bars on the Stats and Timeline graphs changed shape at every refresh. They keep
+  it now, and only move left.
+- With `smooth` graphs, a long range on Stats was empty for its first minute and then a few wide
+  blocks. It opens on the same readings as the dashboard, and an hour is drawn from five-second
+  totals.
+- Egress left quiet seconds out of its activity graph, so separate bursts were drawn as one block,
+  and counted two connections to one destination as two seconds.
+- With `smooth` graphs, the newest edge of a long Timeline range could jump.
+
 ## [1.1.0-rc.2] - 2026-12-24
 
 ### Fixed
