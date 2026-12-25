@@ -1,0 +1,42 @@
+name: Retry without a runner
+
+# GitHub cancels a job that no hosted runner takes within about 15 minutes,
+# which happens to macOS jobs when it is short of machines. This re-runs those
+# jobs, and only those: scripts/retry-no-runner.sh leaves a run alone if any
+# job failed for another reason.
+#
+# `workflow_run` always uses this file and the script from main, never from the
+# pull request that CI ran on. So the write token below is out of its reach.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # The script stays with a run through all its re-runs, so only the first
+    # attempt starts one. A run cancelled by hand concludes `cancelled`.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    # Six tries of about 25 minutes, and room for the jobs to run at the end.
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      # Re-runs the jobs.
+      actions: write
+      # Reads the annotation that says why a job was cancelled.
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Re-run jobs that got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/retry-no-runner.sh "${RUN_ID}"
