@@ -658,7 +658,7 @@ impl Accumulator {
         self.summary.outages = self.outages.len();
         let known = self.summary.up_secs + self.summary.down_secs;
         self.summary.uptime_pct = (known > 0 && self.internet_measured)
-            .then(|| self.summary.up_secs as f64 * 100.0 / known as f64);
+            .then_some(self.summary.up_secs as f64 * 100.0 / known as f64);
         Report {
             since: self.since,
             until: self.until,

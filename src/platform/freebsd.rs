@@ -153,7 +153,7 @@ fn up_interfaces_from_getifaddrs() -> GetifaddrsFlags {
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        if (entry.ifa_flags as u32) & (nix::libc::IFF_UP as u32) != 0 {
+        if entry.ifa_flags & (nix::libc::IFF_UP as u32) != 0 {
             out.up.insert(name.clone());
         }
         if !out.names.contains(&name) {
