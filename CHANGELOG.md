@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.1.0-rc.3] - 2026-12-25
 
 ### Fixed
 - In `tick` mode, bars on the Stats and Timeline graphs changed shape at every refresh. They keep
