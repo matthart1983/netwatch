@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-25
 
 The 1.1 release: 1.1.0-rc.4 with no code changes. The rc entries below list everything new since
 1.0.2.
