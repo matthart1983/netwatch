@@ -20,11 +20,12 @@
 #     and the connection table alone. That is the compact fallback, and it
 #     records the four-box layout as two. 1250x930 gives 133x47.
 #   - The colours are the terminal's. `demo-dense-env.sh` pins `theme = "terminal"`
-#     and `Set Theme` below is diskwatch's `dark` palette, so the two tools' demos
-#     match. Graphs get the two-step gradient btop draws on a 16-colour terminal.
+#     and `Set Theme` below is the `ice` palette from the maintainer's terminal
+#     setup. Graphs get the two-step gradient btop draws on a 16-colour terminal.
 #     Don't pin netwatch's `dark`: its graphs resolve ANSI blue to rgb(0,0,170),
-#     which hides the upload half on this background. brightBlack is a compromise,
-#     because it colours the borders, muted text and the selected row.
+#     which hides half the graph on this background. brightBlack is a compromise,
+#     because it colours the borders, muted text and the selected row, where the
+#     blue download rate is hard to read.
 #   - Traffic must start AFTER netwatch is capturing, or REMOTE shows raw IPs:
 #     the name comes from the ClientHello's SNI, so a handshake that predates
 #     capture is unreadable. Hence the delayed generator below.
@@ -87,7 +88,7 @@ Set Shell "bash"
 Set FontSize 14
 Set Width 1250
 Set Height 930
-Set Theme {"name": "diskwatch dark", "black": "#0c1418", "red": "#ff7878", "green": "#5cd989", "yellow": "#f0c060", "blue": "#5fdcff", "magenta": "#d97aff", "cyan": "#5fdcff", "white": "#c5d1d6", "brightBlack": "#5f747d", "brightRed": "#ff7878", "brightGreen": "#9ae6b4", "brightYellow": "#f0c060", "brightBlue": "#86e6ff", "brightMagenta": "#d97aff", "brightCyan": "#86e6ff", "brightWhite": "#ffffff", "background": "#0c1418", "foreground": "#e6f0f2", "selection": "#1a3340", "cursor": "#c5d1d6"}
+Set Theme {"name": "cyberdeck ice", "black": "#020406", "red": "#ff5c72", "green": "#7fd6b5", "yellow": "#e0d48a", "blue": "#2f5f8f", "magenta": "#5ec8ff", "cyan": "#c9dcea", "white": "#f2f7fb", "brightBlack": "#6b8199", "brightRed": "#ff93a2", "brightGreen": "#aae5ce", "brightYellow": "#ebe3b1", "brightBlue": "#5f95cc", "brightMagenta": "#95dbff", "brightCyan": "#dbe8f1", "brightWhite": "#ffffff", "background": "#05080d", "foreground": "#c9dcea", "selection": "#22405e", "cursor": "#5ec8ff"}
 Set TypingSpeed 30ms
 Set Framerate 10
 Set Padding 10
