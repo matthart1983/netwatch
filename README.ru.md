@@ -17,7 +17,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-dense-light.gif" alt="Режим dense в netwatch на светлом терминале: зеркальный график пропускной способности шрифтом Брайля, загрузка над осью, отдача под ней; скорости по интерфейсам со спарклайнами, бюджеты задержки по четырём хопам и таблица соединений с состоянием TCP в ядре для выбранного сокета" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
+    <img src="docs/media/demo-dense-light.gif" alt="Режим dense в netwatch: зеркальный график пропускной способности шрифтом Брайля, загрузка над осью, отдача под ней; скорости по интерфейсам со спарклайнами, бюджеты задержки по четырём хопам и таблица соединений с состоянием TCP в ядре для выбранного сокета" width="900">
+  </picture>
 </p>
 
 <p align="center">

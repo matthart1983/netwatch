@@ -17,7 +17,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-dense-light.gif" alt="明るいターミナルで表示した netwatch の dense ビュー：点字文字で描いた上下対称のスループットグラフ（ダウンロードは軸の上、アップロードは下）、インターフェースごとの速度とスパークライン、4 ホップ分のレイテンシ予算、選択したソケットのカーネル TCP 状態を含む接続テーブル" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
+    <img src="docs/media/demo-dense-light.gif" alt="netwatch の dense ビュー：点字文字で描いた上下対称のスループットグラフ（ダウンロードは軸の上、アップロードは下）、インターフェースごとの速度とスパークライン、4 ホップ分のレイテンシ予算、選択したソケットのカーネル TCP 状態を含む接続テーブル" width="900">
+  </picture>
 </p>
 
 <p align="center">

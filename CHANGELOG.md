@@ -2,6 +2,10 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+The 1.1 release. It is 1.1.0-rc.3 with new README demos; see the rc entries below for everything new since 1.0.2.
+
 ## [1.1.0-rc.3] - 2026-12-25
 
 ### Fixed

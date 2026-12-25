@@ -17,7 +17,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-dense-light.gif" alt="netwatch 的 dense 视图（浅色终端）：上下镜像的盲文点阵吞吐量图，下载在坐标轴上方，上传在下方；另有各网卡速率和迷你曲线、四跳延迟预算，以及带有所选套接字内核 TCP 状态的连接表" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
+    <img src="docs/media/demo-dense-light.gif" alt="netwatch 的 dense 视图：上下镜像的盲文点阵吞吐量图，下载在坐标轴上方，上传在下方；另有各网卡速率和迷你曲线、四跳延迟预算，以及带有所选套接字内核 TCP 状态的连接表" width="900">
+  </picture>
 </p>
 
 <p align="center">
