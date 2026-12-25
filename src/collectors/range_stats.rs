@@ -80,7 +80,9 @@ impl Counts {
 }
 
 fn keep_largest(shares: &mut Shares, names: usize) {
-    let mut ranked: Vec<(String, u64)> = shares.drain().collect();
+    // A new map, because a drained one keeps the room it had: a bucket that
+    // saw thousands of names in a tick would hold it for as long as it is kept.
+    let mut ranked: Vec<(String, u64)> = std::mem::take(shares).into_iter().collect();
     ranked.sort_by(|a, b| {
         (b.0 != REST)
             .cmp(&(a.0 != REST))
@@ -466,6 +468,27 @@ mod tests {
         assert_eq!(kept.len(), NAMES_KEPT + 1);
         assert_eq!(kept["203.0.113.99"], 100);
         assert_eq!(kept.values().sum::<u64>(), 5_050);
+    }
+
+    /// A flood from thousands of addresses filled an hour of buckets with
+    /// tables that had room for all of them, and 16 names in each.
+    #[test]
+    fn a_bucket_gives_back_the_room_of_the_names_it_drops() {
+        let mut tier = Tier::new(FINE, FINE_KEPT);
+        for bucket in 0..3 {
+            let mut c = counts(1);
+            c.remotes = (0..5_000).map(|i| (format!("peer {i}"), i)).collect();
+            tier.add(FINE * bucket, &c);
+        }
+        for (_, held) in &tier.buckets {
+            assert!(held.remotes.len() <= NAMES_KEPT + 1);
+            assert!(
+                held.remotes.capacity() <= 4 * NAMES_KEPT,
+                "{} names, room for {}",
+                held.remotes.len(),
+                held.remotes.capacity()
+            );
+        }
     }
 
     /// Running totals count from the first look, and a socket that opens
