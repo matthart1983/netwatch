@@ -2,7 +2,7 @@
 
 All notable changes to NetWatch will be documented in this file.
 
-## [Unreleased]
+## [1.1.0-rc.4] - 2026-12-25
 
 ### Fixed
 - The history behind the Stats tab kept the memory of every address it had seen, not only the 16
