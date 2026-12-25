@@ -4,7 +4,13 @@ All notable changes to NetWatch will be documented in this file.
 
 ## [Unreleased]
 
-The 1.1 release. It is 1.1.0-rc.3 with new README demos; see the rc entries below for everything new since 1.0.2.
+### Fixed
+- The history behind the Stats tab kept the memory of every address it had seen, not only the 16
+  busiest it shows, for up to a day. On a host with thousands of peers an hour of it could take
+  over 100 MB; it now takes about one.
+
+### Changed
+- New README demos.
 
 ## [1.1.0-rc.3] - 2026-12-25
 
