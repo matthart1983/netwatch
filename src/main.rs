@@ -48,6 +48,52 @@ fn main() -> Result<()> {
             return netwatch::diagnose::episode::command(&args)
         }
         netwatch::cli::Command::Uptime(args) => return netwatch::uptime::command(&args),
+        netwatch::cli::Command::Egress(args) => {
+            let opts = netwatch::cli::parse_egress_export_opensnitch(&args)?;
+            let policy_path = match opts.policy {
+    Some(path) => path,
+    None => netwatch::collectors::egress::default_policy_path()
+        .ok_or_else(|| anyhow::anyhow!("could not determine default egress policy path"))?,
+        };
+            let policy = netwatch::collectors::egress::load_policy_file(&policy_path)
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "no egress policy found at {}",
+            policy_path.display()
+        )
+    })?;
+
+            let export_opts = netwatch::collectors::egress::opensnitch::ExportOptions {
+                process_paths: opts.process_paths.into_iter().collect(),
+                allow_name_regex: opts.allow_name_regex,
+            };
+            let report =
+                netwatch::collectors::egress::opensnitch::export_policy(&policy, &export_opts)?;
+
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+
+            if opts.dry_run {
+                for (stem, rule) in &report.rules {
+                    let json = serde_json::to_string_pretty(rule)?;
+                    println!("--- {stem}.json ---\n{json}");
+                }
+                eprintln!(
+                    "dry-run: {} OpenSnitch rule(s) prepared (not written)",
+                    report.rules.len()
+                );
+            } else {
+                let written =
+                    netwatch::collectors::egress::opensnitch::write_rules_to_dir(&opts.out, &report)?;
+                eprintln!(
+                    "wrote {} OpenSnitch rule(s) to {}",
+                    written.len(),
+                    opts.out.display()
+                );
+            }
+            return Ok(());
+        }
         netwatch::cli::Command::GeoipUpdate { city } => {
             return netwatch::geoip_update::command(city)
         }
