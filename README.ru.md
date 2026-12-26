@@ -18,8 +18,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
-    <img src="docs/media/demo-dense-light.gif" alt="Режим dense в netwatch: зеркальный график пропускной способности шрифтом Брайля, загрузка над осью, отдача под ней; скорости по интерфейсам со спарклайнами, бюджеты задержки по четырём хопам и таблица соединений с состоянием TCP в ядре для выбранного сокета" width="900">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-tour.gif">
+    <img src="docs/media/demo-tour-light.gif" alt="Обзор netwatch: трафик и соединения на вкладке Dashboard, отдельные программы в Processes, разобранный пакет, куда каждая программа отправляет данные, итоги; затем Diagnose проводит нагрузочный тест на медленном исходящем канале, находит раздувание буфера и предлагает решение; тот же момент на Timeline и режим dense" width="900">
   </picture>
 </p>
 

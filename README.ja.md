@@ -18,8 +18,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
-    <img src="docs/media/demo-dense-light.gif" alt="netwatch の dense ビュー：点字文字で描いた上下対称のスループットグラフ（ダウンロードは軸の上、アップロードは下）、インターフェースごとの速度とスパークライン、4 ホップ分のレイテンシ予算、選択したソケットのカーネル TCP 状態を含む接続テーブル" width="900">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-tour.gif">
+    <img src="docs/media/demo-tour-light.gif" alt="netwatch のツアー：Dashboard の通信量と接続、Processes でのプログラム別表示、デコードしたパケット、各プログラムの送信先、集計、続いて Diagnose が遅い上り回線で負荷テストを行い、バッファブロートを特定して対処法を示す様子、同じ時点の Timeline、最後に dense ビュー" width="900">
   </picture>
 </p>
 
