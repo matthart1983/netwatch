@@ -18,8 +18,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
-    <img src="docs/media/demo-dense-light.gif" alt="netwatch 的 dense 视图：上下镜像的盲文点阵吞吐量图，下载在坐标轴上方，上传在下方；另有各网卡速率和迷你曲线、四跳延迟预算，以及带有所选套接字内核 TCP 状态的连接表" width="900">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-tour.gif">
+    <img src="docs/media/demo-tour-light.gif" alt="netwatch 导览：Dashboard 上的流量和连接、Processes 中的单个程序、解码后的数据包、每个程序把数据发往哪里、总量统计；随后 Diagnose 在较慢的上行链路上运行负载测试，指出缓冲区膨胀并给出解决办法；Timeline 上的同一时刻；最后是 dense 视图" width="900">
   </picture>
 </p>
 

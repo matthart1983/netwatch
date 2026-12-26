@@ -19,8 +19,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-dense.gif">
-    <img src="docs/media/demo-dense-light.gif" alt="netwatch's dense view: a mirrored braille throughput graph with download above the axis and upload below, per-interface rates with sparklines, four-hop latency budgets, and a connection table with the selected socket's kernel TCP state" width="900">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-tour.gif">
+    <img src="docs/media/demo-tour-light.gif" alt="A tour of netwatch: traffic and connections on the Dashboard, one program at a time in Processes, a decoded packet, where each program sends data, totals, then Diagnose running a load test on a slow uplink, naming bufferbloat and suggesting a fix, the same moment on the Timeline, and the Dense view" width="900">
   </picture>
 </p>
 
