@@ -85,6 +85,11 @@ the tag with `gh workflow run ci.yml --ref vX.Y.Z`. For a release branch,
 was flaky, re-run the failed run with the `gh run rerun <id> --failed` the
 guard prints, and then the release workflow.
 
+When GitHub has no runner free for a job, it cancels the job after about 15
+minutes. `retry-no-runner.yml` re-runs such jobs in CI and in the release
+workflow, up to six times. If that happened to CI on the tagged commit, the
+guard has already refused the tag: once CI passes, re-run the release workflow.
+
 Once the guard passes, the workflow builds every target, produces the
 packages, generates `SHA256SUMS`, attests provenance, publishes to crates.io,
 and attaches everything to the GitHub release. Homebrew and Scoop follow on
