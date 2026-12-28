@@ -2,6 +2,12 @@
 
 All notable changes to NetWatch will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- The Diagnose replay corpus has an episode for `tcp.bufferbloat_local`: an upload that fills our own
+  uplink, with the upload's own socket suppressed under it.
+
 ## [1.1.0] - 2026-12-25
 
 The 1.1 release: 1.1.0-rc.4 with no code changes. The rc entries below list everything new since
