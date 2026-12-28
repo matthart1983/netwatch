@@ -29,6 +29,12 @@ rules = ["tcp.bufferbloat_remote"]
 note = "The demo's LAN socket goes from 1.1 ms to 184 ms at 120 s and closes at 300 s beside a healthy browser socket. It expires a minute after the close."
 
 [[episode]]
+id = "bufferbloat-local-upload"
+kind = "synthetic"
+rules = ["tcp.bufferbloat_local"]
+note = "An scp upload fills our own uplink from 120 s and ends at 300 s: the load test reads 320 ms against 12 ms idle, and the upload's socket 184 ms. The local issue opens on the third sample and closes 60 s after the load test reads 18 ms again. The socket also trips tcp.bufferbloat_remote, which stays suppressed throughout, so it is not listed."
+
+[[episode]]
 id = "zero-window-socket-closes"
 kind = "synthetic"
 rules = ["tcp.zero_window"]
