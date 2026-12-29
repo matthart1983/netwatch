@@ -248,16 +248,18 @@ fn build_allow_operators(proc_op: &RuleOperator, rule: &ProcessRule) -> Vec<Rule
         .collect()
 }
 
+// Escapes rather than replaces, so two process names never share a file: `a.b` and `a_b`
+// are different rules, and one overwriting the other would drop a block.
 fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 // OpenSnitch sorts rules by name and evaluates matching deny rules ahead of allow rules.
@@ -425,7 +427,7 @@ pub fn command(args: &[String]) -> Result<()> {
     }
 
     eprintln!(
-        "note: OpenSnitch rules assume a default-deny baseline; TLS SNI matching only inspects observed TLS handshakes (not raw IP/DNS traffic)"
+        "note: these rules assume OpenSnitch denies by default, which also stops programs and DNS lookups that no rule allows; hostname rules match the name OpenSnitch saw in DNS, not TLS SNI"
     );
 
     if opts.dry_run {
@@ -764,6 +766,28 @@ mod tests {
         let report = export_policy(&policy, &opts).unwrap();
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("typo-proc"));
+    }
+
+    #[test]
+    fn similar_process_names_get_their_own_files() {
+        let mut policy = EgressPolicy::default();
+        let mut opts = ExportOptions::default();
+        for name in ["a.b", "a_b", "a b", "a/b", "a%20b", "é"] {
+            policy.process.insert(
+                name.to_string(),
+                ProcessRule {
+                    allow_ports: vec![443],
+                    ..Default::default()
+                },
+            );
+            opts.process_paths
+                .insert(name.to_string(), format!("/opt/{name}"));
+        }
+
+        let report = export_policy(&policy, &opts).unwrap();
+        let files: HashSet<&String> = report.rules.iter().map(|(stem, _)| stem).collect();
+        assert_eq!(files.len(), 6);
+        assert!(files.iter().all(|f| !f.contains('/')));
     }
 
     #[test]
