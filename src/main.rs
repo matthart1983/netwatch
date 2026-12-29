@@ -48,6 +48,11 @@ fn main() -> Result<()> {
             return netwatch::diagnose::episode::command(&args)
         }
         netwatch::cli::Command::Uptime(args) => return netwatch::uptime::command(&args),
+        // Runs before logging is initialized, so the subcommand reports policy
+        // load failures, unknown-key warnings, and OpenSnitch caveats directly.
+        netwatch::cli::Command::Egress(args) => {
+            return netwatch::collectors::egress::opensnitch::command(&args)
+        }
         netwatch::cli::Command::GeoipUpdate { city } => {
             return netwatch::geoip_update::command(city)
         }

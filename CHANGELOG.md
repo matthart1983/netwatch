@@ -5,6 +5,9 @@ All notable changes to NetWatch will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `netwatch egress export-opensnitch --unstable` writes a reviewed `egress-policy.toml` as OpenSnitch
+  rule files, which OpenSnitch can enforce. Policies with ASN entries are refused. By @itzsagar32
+  (#238).
 - The Diagnose replay corpus has an episode for `tcp.bufferbloat_local`: an upload that fills our own
   uplink, with the upload's own socket suppressed under it.
 

@@ -398,6 +398,29 @@ nameless raw-IP destination matches by IP (without `allow_ip` it would drift aga
 very rule it was promoted into, once a sibling destination made the rule name-restricted).
 Edit the file by hand freely; it reloads on startup.
 
+### OpenSnitch rule export (`--unstable`)
+
+`netwatch egress export-opensnitch --unstable --out <DIR>` translates a reviewed
+`egress-policy.toml` into OpenSnitch JSON rule files. `--dry-run` prints them instead,
+and `--out` is then optional.
+
+- **Default deny**: the exported `allow` rules only restrict anything if OpenSnitch
+  denies by default. That default also applies to programs the policy does not name and
+  to DNS lookups, so allow those separately. A process with no allow lists
+  (`[process.firefox.block]` on its own, for example) gets a rule that allows it
+  everywhere else, as in netwatch.
+- **Hostnames come from DNS**: `allow_sni` and `block.sni` become `dest.host` rules.
+  OpenSnitch fills `dest.host` from the DNS answers it saw, not from TLS SNI, so a
+  connection whose lookup it missed matches no hostname rule. `*.example.com` also
+  matches the apex, and case is ignored.
+- **One rule per entry**: an OpenSnitch `list` matches only if every part of it does, so
+  each allowed or blocked entry is its own rule. Several allowed ports become one
+  `^(80|443)$` match.
+- **What stops an export**: ASN entries, which OpenSnitch cannot express, and any policy
+  load warning.
+- **Stale files**: writing to `--out` removes `netwatch-*.json` files there that this
+  run did not write.
+
 ### Landlock sandbox (Linux)
 
 See the [threat model](THREAT-MODEL.md) for boundaries, outbound traffic and
