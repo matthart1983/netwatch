@@ -1955,6 +1955,9 @@ pub struct PacketCollector {
     /// [`flush_to_ring`].
     ring_bytes: Arc<AtomicUsize>,
     pub capturing: Arc<AtomicBool>,
+    /// Packets are read and thrown away. The capture stays open: once
+    /// privileges are dropped it could not be opened again.
+    paused: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     /// Live capture health — drops and throughput, straight from `pcap_stats`.
     pub stats: Arc<CaptureStats>,
@@ -1982,6 +1985,7 @@ impl PacketCollector {
             packets: Arc::new(RwLock::new(Vec::new())),
             ring_bytes: Arc::new(AtomicUsize::new(0)),
             capturing: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(CaptureStats::default()),
             error: Arc::new(Mutex::new(None)),
@@ -2037,6 +2041,7 @@ impl PacketCollector {
         let packets = Arc::clone(&self.packets);
         let ring_bytes = Arc::clone(&self.ring_bytes);
         let capturing = Arc::clone(&self.capturing);
+        let paused = Arc::clone(&self.paused);
         let error = Arc::clone(&self.error);
         let counter = Arc::clone(&self.counter);
         let tracker = Arc::clone(&self.stream_tracker);
@@ -2121,6 +2126,13 @@ impl PacketCollector {
                         // segfault. The release build asserts the 16-byte
                         // layout, so fix the build if this ever fires.
                         if packet.header.caplen > CAPTURE_SNAPLEN as u32 {
+                            continue;
+                        }
+                        if paused.load(Ordering::Relaxed) {
+                            // What came before the pause still goes in.
+                            if !batch.is_empty() {
+                                flush_to_ring(&packets, &ring_bytes, &mut batch);
+                            }
                             continue;
                         }
                         let survived = run_capture_step(&capturing, &error, || {
@@ -2236,6 +2248,16 @@ impl PacketCollector {
     /// Includes preparation, for toggle/cancellation ownership decisions.
     pub fn capture_requested(&self) -> bool {
         self.capturing.load(Ordering::SeqCst)
+    }
+
+    /// Stop or go on taking packets in, whatever is captured or started next.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -2596,7 +2618,13 @@ impl PacketCollector {
                 tcp_seq: seq,
                 expert: classify_expert(proto, info, flags),
                 timestamp_ns: ns,
-                app_protocol: None,
+                // The classifier would have read the question, and without
+                // it the reply cannot be timed against its query.
+                app_protocol: (proto == "DNS").then(|| crate::dpi::AppProtocol::Dns {
+                    qname: "example.com".into(),
+                    qtype: 1,
+                    rcode: (sport == 53).then_some(0),
+                }),
                 decrypted_plaintext: None,
             });
         }
@@ -2881,13 +2909,10 @@ fn apply_capture_metadata(parsed: &mut CapturedPacket, meta: export::CaptureMeta
         );
     }
     parsed.timestamp_ns = meta.timestamp_ns;
-    if let Some(at) = chrono::DateTime::from_timestamp(
-        (meta.timestamp_ns / 1_000_000_000) as i64,
-        (meta.timestamp_ns % 1_000_000_000) as u32,
-    ) {
+    if let Ok(at) = jiff::Timestamp::from_nanosecond(i128::from(meta.timestamp_ns)) {
         parsed.timestamp = at
-            .with_timezone(&chrono::Local)
-            .format("%H:%M:%S%.3f")
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%H:%M:%S%.3f")
             .to_string();
     }
     parsed.capture = Some(meta);
@@ -3718,9 +3743,9 @@ fn build_packet(
     let mut cnt = crate::app::safe_lock(counter, "packets::counter");
     *cnt += 1;
     let id = *cnt;
-    let now = chrono::Local::now();
-    let timestamp = now.format("%H:%M:%S%.3f").to_string();
-    let timestamp_ns = now.timestamp_nanos_opt().unwrap_or(0) as u64;
+    let now = jiff::ZonedDateTime::now();
+    let timestamp = now.strftime("%H:%M:%S%.3f").to_string();
+    let timestamp_ns = u64::try_from(now.timestamp().as_nanosecond()).unwrap_or(0);
 
     // Queue reverse DNS lookups (non-blocking — results appear on next render)
     let src_host = dns.lookup(src_ip);

@@ -181,7 +181,7 @@ pub fn render(
         };
         let filter_line = Paragraph::new(Line::from(vec![Span::styled(
             filter_text,
-            Style::default().fg(theme.key_hint),
+            Style::default().fg(theme.text_primary),
         )]));
         f.render_widget(filter_line, Rect::new(inner.x, inner.y, inner.width, 1));
         inner.y + 1

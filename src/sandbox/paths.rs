@@ -145,14 +145,52 @@ fn prepare_directory(path: &std::path::Path) -> std::io::Result<()> {
             .read(true)
             .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
             .open(path)?;
-        if directory.metadata()?.uid() != nix::unistd::geteuid().as_raw() {
-            return Err(std::io::Error::other(
-                "sandbox directory is owned by a different user",
-            ));
+        let owner = directory.metadata()?.uid();
+        let euid = nix::unistd::geteuid().as_raw();
+        if owner != euid {
+            return Err(std::io::Error::other(not_owned(
+                path,
+                owner,
+                euid,
+                std::env::var_os("SUDO_UID").is_some(),
+            )));
         }
         directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// The error for a folder netwatch would write to that another user owns,
+/// saying what to do about it rather than only that it is refused.
+#[cfg(unix)]
+fn not_owned(path: &std::path::Path, owner: u32, euid: u32, under_sudo: bool) -> String {
+    let name = |uid: u32| {
+        nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .ok()
+            .flatten()
+            .map_or_else(|| format!("uid {uid}"), |u| u.name)
+    };
+    let mut message = format!(
+        "{} belongs to {}, not {}, and netwatch writes only to folders the user running it owns.",
+        path.display(),
+        name(owner),
+        name(euid),
+    );
+    if under_sudo {
+        message.push_str(
+            " Under sudo, HOME or an XDG variable still points at that user's folders: \
+             run `sudo -H netwatch`, or unset the variable.",
+        );
+        if cfg!(target_os = "macos") {
+            message.push_str(
+                " To capture without sudo, give your user read access to /dev/bpf* \
+                 (Wireshark's ChmodBPF does this).",
+            );
+        }
+    } else {
+        message.push_str(" Run netwatch as that user, or move the folder aside.");
+    }
+    message
 }
 
 #[cfg(test)]
@@ -165,6 +203,24 @@ mod tests {
         let before = std::fs::metadata("/tmp").unwrap().permissions();
         assert!(prepare_directory(std::path::Path::new("/tmp")).is_err());
         assert_eq!(std::fs::metadata("/tmp").unwrap().permissions(), before);
+    }
+
+    /// #223: the refusal names the folder and both users, and under sudo says
+    /// how to give root a home of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_owned_by_another_user_is_refused_with_what_to_do() {
+        let path = std::path::Path::new("/Users/ann/Library/Caches/netwatch");
+        let (owner, euid) = (4_000_000_001, 4_000_000_002);
+        let plain = not_owned(path, owner, euid, false);
+        assert!(plain.starts_with(
+            "/Users/ann/Library/Caches/netwatch belongs to uid 4000000001, not uid 4000000002"
+        ));
+        assert!(plain.contains("move the folder aside"));
+        assert!(!plain.contains("sudo"));
+        let sudo = not_owned(path, owner, euid, true);
+        assert!(sudo.contains("`sudo -H netwatch`"));
+        assert_eq!(sudo.contains("ChmodBPF"), cfg!(target_os = "macos"));
     }
 
     /// Where netwatch keeps its config, cache and state is part of its

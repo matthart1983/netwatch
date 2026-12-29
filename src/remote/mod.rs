@@ -336,7 +336,7 @@ impl RemotePublisher {
         let disk_usage = collect_disk_usage();
 
         let snapshot = json!({
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": crate::timefmt::utc(jiff::Timestamp::now()),
             "interfaces": ifaces,
             "health": health_json,
             "connection_count": conn_count,

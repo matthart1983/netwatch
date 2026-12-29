@@ -108,6 +108,7 @@ pub fn log_protections(app: &App) {
 /// Both live loops begin with the same initial observations.
 pub fn prime_collectors(app: &mut App) {
     app.traffic.update();
+    app.pulse.start();
     app.connection_collector.update();
     let conns = app.connection_collector.connections();
     app.connection_timeline.update(&conns);

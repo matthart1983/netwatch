@@ -25,6 +25,10 @@ pub mod procname;
 /// Decoding of the Windows TCP and UDP socket tables. Platform-neutral so it
 /// is tested everywhere; only the calls that read the tables are gated.
 pub mod socket_table;
+/// Root's own home under a `sudo` that kept the caller's `HOME`. Called first
+/// in `main`.
+#[cfg(unix)]
+pub mod sudo_home;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -156,6 +160,19 @@ pub struct InterfaceInfo {
 /// only whoever named the interface can cause that.
 pub fn collect_interface_stats() -> Result<HashMap<String, InterfaceStats>> {
     platform_interface_stats().map(displayable_stats)
+}
+
+/// Bytes received and sent by each interface, and nothing else, cheaply
+/// enough to ask for ten times a second. `None` when they could not be read.
+#[cfg(target_os = "linux")]
+pub fn interface_bytes() -> Option<HashMap<String, (u64, u64)>> {
+    let bytes = linux::interface_bytes()?;
+    Some(
+        bytes
+            .into_iter()
+            .map(|(name, bytes)| (display_owned(name), bytes))
+            .collect(),
+    )
 }
 
 fn displayable_stats(stats: HashMap<String, InterfaceStats>) -> HashMap<String, InterfaceStats> {

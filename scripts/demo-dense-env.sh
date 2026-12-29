@@ -5,7 +5,7 @@
 # `dirs::config_dir()`, which derives from $HOME, so recording against the
 # operator's real config makes the GIF depend on whatever theme they happen to
 # have set. `theme = "terminal"` takes the colours from the tape's `Set Theme`,
-# which is diskwatch's `dark` palette, so the two tools' demos match. This one
+# so the tape decides how the demo looks. This one
 # differs in one deliberate way:
 #
 #   - `refresh_rate_ms = 250`. History gains one sample per refresh tick and

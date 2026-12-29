@@ -1,30 +1,161 @@
 use std::time::{Duration, Instant};
 
-use crate::app::{App, IfaceChangeKind, TimelineFilter};
+use crate::app::{App, IfaceChangeKind, TimelineFilter, TimelineWindow};
 use crate::collectors::network_intel::{Alert, AlertSeverity};
 use crate::ui::text::truncate_end as truncate;
-use crate::ui::widgets;
+use crate::ui::{timeline_tracks, widgets};
 use ratatui::{prelude::*, widgets::Paragraph};
 
-pub fn render(f: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
+fn layout_chunks(area: Rect, events: usize) -> std::rc::Rc<[Rect]> {
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // header
             Constraint::Length(1), // filter chips
-            Constraint::Length(5), // activity strip
-            Constraint::Min(8),    // events log
+            Constraint::Length(timeline_tracks::panel_height(area.height, events)),
+            Constraint::Min(6),    // events log
             Constraint::Length(3), // footer
         ])
-        .split(area);
+        .split(area)
+}
 
+/// Columns the before-and-after pane takes, and the least the tab has to be
+/// wide for it. Below that the tracks still read at the cursor.
+const AT_WIDTH: u16 = 46;
+const AT_FROM: u16 = 116;
+
+pub fn render(f: &mut Frame, app: &App, area: Rect) {
+    let now = app.graph_now();
     let events = build_events(app);
+    let chunks = layout_chunks(area, filtered(app, &events).len());
+    let tracks = timeline_tracks::tracks(app, now);
+    let cursor = app.ui.scroll.timeline_cursor.map(|c| c.at);
 
     widgets::render_header(f, app, chunks[0]);
     render_chip_row(f, app, &events, chunks[1]);
-    render_activity_strip(f, app, &events, chunks[2]);
-    render_events(f, app, &events, chunks[3]);
+    let marks: Vec<timeline_tracks::Mark> = events
+        .iter()
+        .filter(|e| filter_matches(TimelineFilter::Notable, e))
+        .map(|e| timeline_tracks::Mark {
+            when: e.when,
+            label: e.summary.clone(),
+            color: e.kind.color(&app.theme),
+        })
+        .collect();
+    timeline_tracks::render(f, app, &tracks, &marks, cursor, now, chunks[2]);
+    match cursor {
+        Some(at) if area.width >= AT_FROM => {
+            let split = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(0), Constraint::Length(AT_WIDTH)])
+                .split(chunks[3]);
+            render_events(f, app, &events, split[0]);
+            timeline_tracks::render_at(f, app, &tracks, at, now, split[1]);
+        }
+        _ => render_events(f, app, &events, chunks[3]),
+    }
     render_footer(f, app, chunks[4]);
+}
+
+// ── Cursor ──────────────────────────────────────────────────
+
+/// A moment on the time axis, and which of the events at that moment the list
+/// is on: a browser opens six connections in one tick.
+///
+/// A time and not a row number, so events arriving at the top of the list do
+/// not move it onto another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineCursor {
+    pub at: Instant,
+    pub nth: usize,
+}
+
+fn filtered<'a>(app: &App, events: &'a [Event]) -> Vec<&'a Event> {
+    events
+        .iter()
+        .filter(|e| filter_matches(app.ui.timeline_filter, e))
+        .collect()
+}
+
+/// The row the cursor is on: the event at its time, or the nearest to it. The
+/// newest while there is no cursor.
+fn selected_index(cursor: Option<TimelineCursor>, events: &[&Event]) -> usize {
+    let Some(cursor) = cursor else { return 0 };
+    let first = events.partition_point(|e| e.when > cursor.at);
+    let same = events[first..]
+        .iter()
+        .take_while(|e| e.when == cursor.at)
+        .count();
+    if same > 0 {
+        return first + cursor.nth.min(same - 1);
+    }
+    let gap = |i: usize| {
+        let when = events[i].when;
+        when.max(cursor.at) - when.min(cursor.at)
+    };
+    match first {
+        0 => 0,
+        n if n == events.len() => n - 1,
+        n if gap(n - 1) < gap(n) => n - 1,
+        n => n,
+    }
+}
+
+fn cursor_on(events: &[&Event], index: usize) -> Option<TimelineCursor> {
+    let at = events.get(index)?.when;
+    let first = events.partition_point(|e| e.when > at);
+    Some(TimelineCursor {
+        at,
+        nth: index - first,
+    })
+}
+
+/// `↑↓`: move by events.
+pub fn move_selection(app: &mut App, delta: isize) {
+    let events = build_events(app);
+    let shown = filtered(app, &events);
+    let at = selected_index(app.ui.scroll.timeline_cursor, &shown);
+    let to = at
+        .saturating_add_signed(delta)
+        .min(shown.len().saturating_sub(1));
+    let cursor = cursor_on(&shown, to);
+    app.ui.scroll.timeline_cursor = cursor;
+}
+
+/// `←→`: move through time, a sixtieth of the window a press. Past the right
+/// edge is now, which is no cursor.
+pub fn move_cursor(app: &mut App, forward: bool) {
+    let now = app.graph_now();
+    let window = Duration::from_secs(app.ui.timeline_window.seconds());
+    let step = window / 60;
+    let at = app.ui.scroll.timeline_cursor.map_or(now, |c| c.at);
+    let to = if forward {
+        at.checked_add(step).filter(|t| *t < now)
+    } else {
+        let edge = now.checked_sub(window).unwrap_or(at);
+        Some(at.checked_sub(step).unwrap_or(at).max(edge))
+    };
+    app.ui.scroll.timeline_cursor = to.map(|at| TimelineCursor { at, nth: 0 });
+}
+
+/// Put the cursor on the event drawn at terminal row `row`, if there is one.
+pub fn click(app: &mut App, area: Rect, row: u16) {
+    let events = build_events(app);
+    let shown = filtered(app, &events);
+    let list = layout_chunks(area, shown.len())[3];
+    // The border and the column header.
+    let Some(line) = row.checked_sub(list.y + 2) else {
+        return;
+    };
+    let visible = list.height.saturating_sub(3);
+    if line >= visible {
+        return;
+    }
+    let selected = selected_index(app.ui.scroll.timeline_cursor, &shown);
+    let top = crate::ui::processes::window_top(selected, shown.len(), usize::from(visible));
+    if let Some(cursor) = cursor_on(&shown, top + usize::from(line)) {
+        app.ui.scroll.timeline_cursor = Some(cursor);
+    }
 }
 
 // ── Event model ─────────────────────────────────────────────
@@ -69,6 +200,7 @@ enum Category {
     Proc,
     Reset,
     Alert,
+    Issue,
 }
 
 impl Category {
@@ -81,6 +213,7 @@ impl Category {
             Category::Proc => "PROC",
             Category::Reset => "RESET",
             Category::Alert => "alert",
+            Category::Issue => "issue",
         }
     }
 }
@@ -103,6 +236,27 @@ fn build_events(app: &App) -> Vec<Event> {
     // Network-intel alerts
     for alert in app.network_intel.active_alerts() {
         events.push(alert_to_event(alert));
+    }
+
+    // What Diagnose found, at the moment it started.
+    let now = app.graph_now();
+    for issue in app.diagnose.engine.issues() {
+        let Some(when) = timeline_tracks::issue_opened(app, issue, now) else {
+            continue;
+        };
+        events.push(Event {
+            when,
+            kind: match issue.severity {
+                crate::diagnose::Severity::Critical | crate::diagnose::Severity::High => Kind::Crit,
+                crate::diagnose::Severity::Medium => Kind::Warn,
+                crate::diagnose::Severity::Info => Kind::Info,
+            },
+            category: Category::Issue,
+            summary: issue.title.clone(),
+            detail: issue.subject.label(),
+            remote: None,
+            count: 1,
+        });
     }
 
     // Connection lifecycle from ConnectionTimeline.tracked
@@ -282,11 +436,10 @@ fn fold_repeats(events: Vec<Event>) -> Vec<Event> {
 /// `↵`, from the same list the table draws, so the row that is highlighted is
 /// the row that is opened.
 pub fn selected_remote(app: &App) -> Option<String> {
-    build_events(app)
-        .iter()
-        .filter(|e| filter_matches(app.ui.timeline_filter, e))
-        .nth(app.ui.scroll.timeline_scroll)
-        .and_then(|e| e.remote.clone())
+    let events = build_events(app);
+    let shown = filtered(app, &events);
+    let at = selected_index(app.ui.scroll.timeline_cursor, &shown);
+    shown.get(at).and_then(|e| e.remote.clone())
 }
 
 fn alert_to_event(alert: &Alert) -> Event {
@@ -308,6 +461,11 @@ fn alert_to_event(alert: &Alert) -> Event {
 fn filter_matches(filter: TimelineFilter, ev: &Event) -> bool {
     match filter {
         TimelineFilter::All => true,
+        // Connections opening and closing is what a network does. Everything
+        // else is a thing that happened.
+        TimelineFilter::Notable => {
+            ev.category != Category::Conn || matches!(ev.kind, Kind::Crit | Kind::Warn)
+        }
         TimelineFilter::Crit => ev.kind == Kind::Crit,
         TimelineFilter::Warn => ev.kind == Kind::Warn,
         TimelineFilter::Conn => ev.category == Category::Conn,
@@ -326,7 +484,8 @@ fn render_chip_row(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
         events.iter().filter(|e| filter_matches(filter, e)).count()
     };
 
-    let chips: [TimelineFilter; 7] = [
+    let chips: [TimelineFilter; 8] = [
+        TimelineFilter::Notable,
         TimelineFilter::All,
         TimelineFilter::Crit,
         TimelineFilter::Warn,
@@ -336,7 +495,7 @@ fn render_chip_row(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
         TimelineFilter::Iface,
     ];
 
-    let mut spans: Vec<Span> = vec![Span::styled(" filter  ", Style::default().fg(t.text_muted))];
+    let mut spans: Vec<Span> = vec![Span::styled(" show ", Style::default().fg(t.text_muted))];
     for f in chips.iter() {
         let label = format!("{} {}", f.label(), count_for(*f));
         let active = *f == app.ui.timeline_filter;
@@ -354,19 +513,15 @@ fn render_chip_row(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
                 Style::default().fg(t.text_secondary),
             ));
         }
-        spans.push(Span::raw(" "));
     }
 
-    let session = format!(
-        "session  duration {}    f cycles",
-        format_session_duration(app.session_started_at.elapsed()),
-    );
+    let range = range_chips(t, app.ui.timeline_window);
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let total = area.width as usize;
-    let session_w = session.chars().count();
-    if total > used + session_w + 2 {
-        spans.push(Span::raw(" ".repeat(total - used - session_w - 1)));
-        spans.push(Span::styled(session, Style::default().fg(t.text_muted)));
+    let range_w: usize = range.iter().map(|s| s.content.chars().count()).sum();
+    if total > used + range_w + 1 {
+        spans.push(Span::raw(" ".repeat(total - used - range_w)));
+        spans.extend(range);
     }
 
     f.render_widget(
@@ -375,177 +530,20 @@ fn render_chip_row(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
     );
 }
 
-fn format_session_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{}s", s)
-    } else if s < 3600 {
-        format!("{}m", s / 60)
-    } else {
-        format!("{}h{}m", s / 3600, (s % 3600) / 60)
-    }
-}
-
-// ── Activity strip ──────────────────────────────────────────
-
-fn render_activity_strip(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
-    let t = &app.theme;
-    let block = widgets::panel_block(t)
-        .title(Line::from(Span::styled(
-            " activity  session ",
-            Style::default().fg(t.brand).bold(),
-        )))
-        .title(
-            Line::from(Span::styled(
-                " density per second  cyan = now ",
-                Style::default().fg(t.text_muted),
-            ))
-            .alignment(Alignment::Right),
-        );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    // A zero-width inner area can sit past the buffer's right edge (a
-    // one-column terminal gives x=1, width 0), where the cursor tint below
-    // would index outside it.
-    if inner.height < 2 || inner.width == 0 {
-        return;
-    }
-
-    // Aggregate interface RX history as activity proxy (last 60s)
-    let interfaces = app.traffic.interfaces();
-    let mut acc: Vec<u64> = Vec::new();
-    for iface in interfaces.iter() {
-        if iface.name == "lo0" || iface.name == "lo" {
-            continue;
-        }
-        if iface.rx_history.len() > acc.len() {
-            acc.resize(iface.rx_history.len(), 0);
-        }
-        for (i, &v) in iface.rx_history.iter().enumerate() {
-            acc[i] += v;
-        }
-    }
-
-    // Mark seconds where Crit/Warn events happened so we tint those bars
-    let now = Instant::now();
-    let mut event_severity: Vec<Option<Kind>> = vec![None; acc.len()];
-    for ev in events {
-        let secs_ago = now.duration_since(ev.when).as_secs() as usize;
-        if secs_ago >= acc.len() {
-            continue;
-        }
-        let idx = acc.len().saturating_sub(secs_ago + 1);
-        if let Some(slot) = event_severity.get_mut(idx) {
-            let cur = *slot;
-            let new = ev.kind;
-            *slot = match (cur, new) {
-                (Some(Kind::Crit), _) | (_, Kind::Crit) => Some(Kind::Crit),
-                (Some(Kind::Warn), _) | (_, Kind::Warn) => Some(Kind::Warn),
-                (cur, _) => cur.or(Some(new)),
-            };
-        }
-    }
-
-    let chart_w = inner.width as usize;
-    let pad = chart_w.saturating_sub(acc.len());
-    // One value per column: the severity split below is indexed by column, so
-    // this chart is bucketed rather than a raw history.
-    let padded = pad_history(&acc, chart_w);
-
-    // Three-color overlay: green / yellow / red layers, only the cells
-    // matching that severity tier carry data on each layer.
-    let mut green_data = vec![0u64; chart_w];
-    let mut yellow_data = vec![0u64; chart_w];
-    let mut red_data = vec![0u64; chart_w];
-
-    for i in 0..chart_w {
-        let v = padded[i];
-        if v == 0 {
-            continue;
-        }
-        let raw_idx = if i < pad { None } else { Some(i - pad) };
-        let sev = raw_idx.and_then(|idx| event_severity.get(idx).copied().flatten());
-        match sev {
-            Some(Kind::Crit) => red_data[i] = v,
-            Some(Kind::Warn) => yellow_data[i] = v,
-            _ => green_data[i] = v,
-        }
-    }
-
-    // Shared y-axis across all three layers — without this each Sparkline
-    // auto-scales to its own max, so a tiny crit-event cell would render at
-    // the same height as a high-throughput green moment.
-    let global_max = green_data
-        .iter()
-        .chain(yellow_data.iter())
-        .chain(red_data.iter())
-        .copied()
-        .max()
-        .unwrap_or(1)
-        .max(1);
-
-    // Three overlay layers sharing a y-axis (`global_max`). Each paints only
-    // its own columns — `without_baseline` is what keeps that true. With the
-    // floor on, a window containing no critical events still drew a solid red
-    // line the width of the strip, which is the loudest possible way to say
-    // nothing happened.
-    crate::graph::render_bucketed_with_max(
-        f,
-        inner,
-        &green_data,
-        global_max,
-        app.graph_style,
-        t.status_good,
-        app.graph_opts().without_baseline(),
-    );
-    crate::graph::render_bucketed_with_max(
-        f,
-        inner,
-        &yellow_data,
-        global_max,
-        app.graph_style,
-        t.status_warn,
-        app.graph_opts().without_baseline(),
-    );
-    crate::graph::render_bucketed_with_max(
-        f,
-        inner,
-        &red_data,
-        global_max,
-        app.graph_style,
-        t.status_error,
-        app.graph_opts().without_baseline(),
-    );
-
-    // "cyan = now": tint the newest column rather than drawing over it.
-    //
-    // This used to paint a `│` in that column. Two things were wrong with
-    // that: the column holds the most recent sample, so the cursor destroyed
-    // the one datum a viewer is most likely to be looking at; and a vertical
-    // bar one column in from the panel's own right border reads as a doubled
-    // border, not as a cursor. Restyling the cells that are already there
-    // keeps the data and makes the legend true.
-    let cursor_x = inner.x + inner.width.saturating_sub(1);
-    let buf = f.buffer_mut();
-    for y in inner.y..inner.y + inner.height {
-        let cell = &mut buf[(cursor_x, y)];
-        if cell.symbol() != " " {
-            cell.set_style(Style::default().fg(t.brand));
-        }
-    }
-}
-
-fn pad_history(data: &[u64], target_width: usize) -> Vec<u64> {
-    if target_width == 0 {
-        return Vec::new();
-    }
-    if data.len() >= target_width {
-        return data[data.len() - target_width..].to_vec();
-    }
-    let mut padded = vec![0u64; target_width - data.len()];
-    padded.extend_from_slice(data);
-    padded
+fn range_chips(t: &crate::theme::Theme, current: TimelineWindow) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled("range ", Style::default().fg(t.text_muted))];
+    spans.extend(TimelineWindow::ALL.map(|w| {
+        let style = if w == current {
+            Style::default()
+                .fg(t.text_primary)
+                .bg(t.selection_bg)
+                .bold()
+        } else {
+            Style::default().fg(t.text_secondary)
+        };
+        Span::styled(format!(" {} ", w.label()), style)
+    }));
+    spans
 }
 
 // ── Event log ───────────────────────────────────────────────
@@ -553,10 +551,17 @@ fn pad_history(data: &[u64], target_width: usize) -> Vec<u64> {
 fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
     let t = &app.theme;
 
-    let filtered: Vec<&Event> = events
-        .iter()
-        .filter(|e| filter_matches(app.ui.timeline_filter, e))
-        .collect();
+    let filtered = filtered(app, events);
+    // Events the default view leaves out, so its list is not read as all
+    // there was.
+    let folded = if app.ui.timeline_filter == TimelineFilter::Notable {
+        events
+            .iter()
+            .filter(|e| !filter_matches(TimelineFilter::Notable, e))
+            .count()
+    } else {
+        0
+    };
 
     // The list of closed connections stops at the bound, so a window longer
     // than that history does not hold everything that closed in it. What it
@@ -569,18 +574,23 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
     } else {
         String::new()
     };
-    let title_right = format!(" {} events  newest first{closed} ", filtered.len());
+    let title_right = if app.ui.timeline_filter == TimelineFilter::Notable {
+        format!(
+            " {} notable · {} folded{closed} ",
+            filtered.len(),
+            widgets::plural(folded, "connection event")
+        )
+    } else {
+        format!(" {} events  newest first{closed} ", filtered.len())
+    };
     let block = widgets::panel_block(t)
         .title(Line::from(Span::styled(
             " events ",
-            Style::default().fg(t.brand).bold(),
+            Style::default().fg(t.title()).bold(),
         )))
         .title(
-            Line::from(Span::styled(
-                title_right,
-                Style::default().fg(t.brand).bold(),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(title_right, Style::default().fg(t.text_muted)))
+                .alignment(Alignment::Right),
         );
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -600,22 +610,27 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
 
     if filtered.is_empty() {
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "No events yet — alerts and connection openings appear here as they happen.",
-                Style::default().fg(t.text_muted),
-            ))),
+            Paragraph::new(Line::from(if folded > 0 {
+                vec![
+                    Span::styled("nothing notable yet  ", Style::default().fg(t.text_muted)),
+                    Span::styled("f", Style::default().fg(t.key_hint).bold()),
+                    Span::styled(" connection events", Style::default().fg(t.text_muted)),
+                ]
+            } else {
+                vec![Span::styled(
+                    "no events yet",
+                    Style::default().fg(t.text_muted),
+                )]
+            })),
             Rect::new(inner.x + 2, inner.y + 1, inner.width.saturating_sub(2), 1),
         );
         return;
     }
 
     let max_rows = inner.height.saturating_sub(1) as usize;
-    let scroll = app
-        .ui
-        .scroll
-        .timeline_scroll
-        .min(filtered.len().saturating_sub(1));
-    let now = Instant::now();
+    let selected = selected_index(app.ui.scroll.timeline_cursor, &filtered);
+    let scroll = crate::ui::processes::window_top(selected, filtered.len(), max_rows);
+    let now = app.graph_now();
     // The row's fixed cells take 26 columns. The summary gets what the detail
     // and the repeat count leave, not a flat 50 with half the row empty.
     let text_w = (inner.width as usize).saturating_sub(2 + 26);
@@ -623,7 +638,7 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
         let detail_w = crate::ui::text::width(&ev.detail).min(50);
         let summary_w = text_w.saturating_sub(detail_w + 2 + 5).max(24);
         let row_y = inner.y + 1 + i as u16;
-        let is_selected = i + scroll == app.ui.scroll.timeline_scroll;
+        let is_selected = i + scroll == selected;
         let age = format_age(now.duration_since(ev.when));
         let line = Line::from(vec![
             Span::styled(
@@ -652,7 +667,7 @@ fn render_events(f: &mut Frame, app: &App, events: &[Event], area: Rect) {
                 } else {
                     String::new()
                 },
-                Style::default().fg(t.brand),
+                Style::default().fg(t.text_muted),
             ),
             Span::raw("  "),
             Span::styled(truncate(&ev.detail, 50), Style::default().fg(t.text_muted)),
@@ -700,7 +715,9 @@ fn duration_label(d: Duration) -> String {
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = vec![
+        widgets::hint("←→", "cursor"),
         widgets::hint("f", "filter"),
+        widgets::hint("t", "range"),
         widgets::hint("↵", "connections"),
     ];
     widgets::render_footer(f, app, area, hints);
@@ -720,7 +737,7 @@ fn remote_host(addr: &str) -> String {
 }
 
 #[cfg(test)]
-mod closed_note_tests {
+mod tests {
     use super::*;
     use crate::collectors::connections::MAX_CLOSED_HISTORY;
     use crate::testutil::connections::synthetic_connections;
@@ -757,5 +774,94 @@ mod closed_note_tests {
         assert!(app.connection_timeline.closed_trimmed());
         assert_eq!(app.connection_timeline.closed_len(), 1_745);
         assert!(screen(&app).contains("closed: last 1,745"));
+    }
+
+    fn event(when: Instant, category: Category, summary: &str) -> Event {
+        Event {
+            when,
+            kind: Kind::Info,
+            category,
+            summary: summary.into(),
+            detail: String::new(),
+            remote: None,
+            count: 1,
+        }
+    }
+
+    /// The cursor is a time, so events arriving above it leave it where it
+    /// was. As a row number it moved to another event every tick.
+    #[test]
+    fn new_events_do_not_move_the_selection() {
+        let t0 = Instant::now();
+        let at = |n| t0 + Duration::from_secs(n);
+        // Two events in one tick, as when a page opens several connections.
+        let old = [
+            event(at(5), Category::Iface, "c"),
+            event(at(5), Category::Iface, "b"),
+            event(at(1), Category::Iface, "a"),
+        ];
+        let list: Vec<&Event> = old.iter().collect();
+        for i in 0..3 {
+            let cursor = cursor_on(&list, i);
+            assert_eq!(selected_index(cursor, &list), i);
+            let newer = event(at(9), Category::Iface, "d");
+            let mut grown = vec![&newer];
+            grown.extend(&list);
+            assert_eq!(selected_index(cursor, &grown), i + 1);
+        }
+        assert_eq!(selected_index(None, &list), 0, "no cursor is the newest");
+        let between = |n| Some(TimelineCursor { at: at(n), nth: 0 });
+        assert_eq!(selected_index(between(2), &list), 2, "the nearest event");
+        assert_eq!(selected_index(between(20), &list), 0);
+        assert_eq!(selected_index(None, &[]), 0);
+    }
+
+    /// The tab opens on what happened, and says how much it left out.
+    #[test]
+    fn routine_connections_are_folded_until_asked_for() {
+        let mut app =
+            crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.connection_timeline.update(&synthetic_connections(4, 1));
+        let quiet = screen(&app);
+        assert!(quiet.contains("0 notable"), "{quiet}");
+        assert!(quiet.contains("nothing notable yet"), "{quiet}");
+        app.ui.timeline_filter = TimelineFilter::All;
+        assert!(screen(&app).contains("opened"));
+
+        let now = Instant::now();
+        assert!(!filter_matches(
+            TimelineFilter::Notable,
+            &event(now, Category::Conn, "x")
+        ));
+        assert!(filter_matches(
+            TimelineFilter::Notable,
+            &event(now, Category::Iface, "x")
+        ));
+    }
+
+    /// `t` changed a setting nothing on the tab read.
+    #[test]
+    fn the_range_key_changes_the_axis() {
+        let mut app =
+            crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        app.session_started_at -= Duration::from_secs(4000);
+        app.ui.timeline_window = TimelineWindow::Min5;
+        assert!(screen(&app).contains("last 5 min"));
+        app.ui.timeline_window = TimelineWindow::Hour1;
+        assert!(screen(&app).contains("last 60 min"));
+    }
+
+    /// `←` opens the comparison, `→` past now and `esc` close it.
+    #[test]
+    fn the_cursor_opens_and_closes_the_comparison() {
+        let mut app =
+            crate::app::App::prepare_with_config(crate::config::NetwatchConfig::default());
+        assert!(!screen(&app).contains("1m before"));
+        move_cursor(&mut app, false);
+        assert!(screen(&app).contains("1m before"));
+        move_cursor(&mut app, true);
+        move_cursor(&mut app, true);
+        assert_eq!(app.ui.scroll.timeline_cursor, None);
+        assert!(!screen(&app).contains("1m before"));
     }
 }

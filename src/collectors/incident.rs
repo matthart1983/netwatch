@@ -5,7 +5,7 @@ use super::packets::export::{self, ExportSummary, Format};
 use super::packets::{CapturedPacket, ExpertSeverity};
 use super::process_bandwidth::ProcessBandwidth;
 use super::traffic::InterfaceTraffic;
-use chrono::{DateTime, Duration, Local, Utc};
+use jiff::{SignedDuration as Duration, Timestamp};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -126,7 +126,7 @@ pub struct CaptureStatus {
 
 #[derive(Debug, Clone)]
 struct TimedPacket {
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
     packet: CapturedPacket,
 }
 
@@ -192,7 +192,7 @@ fn connection_held_bytes(conn: &Connection) -> usize {
 
 #[derive(Debug, Clone)]
 struct TimedSnapshot<T> {
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
     value: T,
 }
 
@@ -201,8 +201,8 @@ pub struct IncidentRecorder {
     last_capture_status: Option<CaptureStatus>,
     state: RecorderState,
     window: Duration,
-    armed_at: Option<DateTime<Utc>>,
-    frozen_at: Option<DateTime<Utc>>,
+    armed_at: Option<Timestamp>,
+    frozen_at: Option<Timestamp>,
     freeze_reason: Option<String>,
     last_packet_id: u64,
     /// Monotonic timestamp of the most recently recorded alert. Cursoring
@@ -215,7 +215,7 @@ pub struct IncidentRecorder {
     connection_snapshots: VecDeque<TimedSnapshot<ConnectionSnapshot>>,
     /// When each snapshot the row budget dropped was taken, and its rows.
     /// They leave with the window, like the snapshots they stood for.
-    dropped_connection_rows: Vec<(DateTime<Utc>, usize)>,
+    dropped_connection_rows: Vec<(Timestamp, usize)>,
     health_snapshots: VecDeque<TimedSnapshot<HealthSnapshot>>,
     bandwidth_snapshots: VecDeque<TimedSnapshot<BandwidthSnapshot>>,
     dns_snapshots: VecDeque<TimedSnapshot<DnsSnapshot>>,
@@ -233,7 +233,7 @@ impl IncidentRecorder {
         Self {
             last_capture_status: None,
             state: RecorderState::Off,
-            window: Duration::seconds(DEFAULT_WINDOW_SECS),
+            window: Duration::from_secs(DEFAULT_WINDOW_SECS),
             armed_at: None,
             frozen_at: None,
             freeze_reason: None,
@@ -266,7 +266,7 @@ impl IncidentRecorder {
     }
 
     pub fn window_label(&self) -> String {
-        let secs = self.window.num_seconds();
+        let secs = self.window.as_secs();
         if secs % 60 == 0 {
             format!("{}m", secs / 60)
         } else {
@@ -293,7 +293,7 @@ impl IncidentRecorder {
     pub fn arm(&mut self) {
         self.clear();
         self.state = RecorderState::Armed;
-        self.armed_at = Some(Utc::now());
+        self.armed_at = Some(Timestamp::now());
     }
 
     pub fn disarm(&mut self) {
@@ -307,7 +307,7 @@ impl IncidentRecorder {
             return Err("Flight recorder is not armed".to_string());
         }
         self.state = RecorderState::Frozen;
-        self.frozen_at = Some(Utc::now());
+        self.frozen_at = Some(Timestamp::now());
         self.freeze_reason = Some(reason.into());
         Ok(())
     }
@@ -336,7 +336,7 @@ impl IncidentRecorder {
             return;
         }
         self.record_at(
-            Utc::now(),
+            Timestamp::now(),
             packets,
             connections,
             health,
@@ -369,9 +369,13 @@ impl IncidentRecorder {
             return Err("Flight recorder is off".to_string());
         }
 
-        let export_time = self.frozen_at.or(self.armed_at).unwrap_or_else(Utc::now);
-        let stamp = DateTime::<Local>::from(export_time)
-            .format("%Y%m%d_%H%M%S")
+        let export_time = self
+            .frozen_at
+            .or(self.armed_at)
+            .unwrap_or_else(Timestamp::now);
+        let stamp = export_time
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y%m%d_%H%M%S")
             .to_string();
         // Build the bundle in a private directory of its own and rename it
         // into place only once every file is written, so a failure or a
@@ -438,7 +442,7 @@ impl IncidentRecorder {
                 RecorderState::Frozen => "frozen",
             }
             .to_string(),
-            window_seconds: self.window.num_seconds(),
+            window_seconds: self.window.as_secs(),
             armed_at: self.armed_at.map(format_timestamp),
             frozen_at: self.frozen_at.map(format_timestamp),
             freeze_reason: self.freeze_reason.clone(),
@@ -487,7 +491,7 @@ impl IncidentRecorder {
 
     fn record_at(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         packets: &[CapturedPacket],
         connections: &[Connection],
         health: &HealthStatus,
@@ -542,7 +546,7 @@ impl IncidentRecorder {
         self.thin_connection_snapshots(now);
     }
 
-    fn record_new_packets(&mut self, now: DateTime<Utc>, packets: &[CapturedPacket]) {
+    fn record_new_packets(&mut self, now: Timestamp, packets: &[CapturedPacket]) {
         // A live packet gains its socket owner a poll after it was captured,
         // by when the recorder already holds a copy, so the copy catches up
         // here. Only while armed: a frozen incident never consults live owners.
@@ -598,7 +602,7 @@ impl IncidentRecorder {
     /// 25,000 rows only the newest is left. The choice goes by time, not
     /// size, so a snapshot from a short burst of connections is usually
     /// dropped as soon as a newer one is taken.
-    fn thin_connection_snapshots(&mut self, now: DateTime<Utc>) {
+    fn thin_connection_snapshots(&mut self, now: Timestamp) {
         let start = now - self.window;
         let held = |rows: &[Connection]| rows.iter().map(connection_held_bytes).sum::<usize>();
         let mut rows: usize = self
@@ -644,7 +648,7 @@ impl IncidentRecorder {
             .sum()
     }
 
-    fn record_alerts(&mut self, now: DateTime<Utc>, alert_history: &[Alert]) {
+    fn record_alerts(&mut self, now: Timestamp, alert_history: &[Alert]) {
         // Record every alert newer than the cursor. Comparing the alert's
         // own monotonic timestamp survives `alert_history` sliding once it
         // reaches its ring-buffer cap, where a length-based cursor breaks.
@@ -676,7 +680,7 @@ impl IncidentRecorder {
         }
     }
 
-    fn prune(&mut self, now: DateTime<Utc>) {
+    fn prune(&mut self, now: Timestamp) {
         let cutoff = now - self.window;
         prune_queue(&mut self.packets, cutoff, |item| item.observed_at);
         prune_queue(&mut self.connection_snapshots, cutoff, |item| {
@@ -899,9 +903,9 @@ impl From<&InterfaceTraffic> for InterfaceSnapshot {
     }
 }
 
-fn prune_queue<T, F>(queue: &mut VecDeque<T>, cutoff: DateTime<Utc>, observed_at: F)
+fn prune_queue<T, F>(queue: &mut VecDeque<T>, cutoff: Timestamp, observed_at: F)
 where
-    F: Fn(&T) -> DateTime<Utc>,
+    F: Fn(&T) -> Timestamp,
 {
     while queue
         .front()
@@ -912,7 +916,7 @@ where
     }
 }
 
-fn push_snapshot<T>(queue: &mut VecDeque<TimedSnapshot<T>>, now: DateTime<Utc>, value: T) {
+fn push_snapshot<T>(queue: &mut VecDeque<TimedSnapshot<T>>, now: Timestamp, value: T) {
     queue.push_back(TimedSnapshot {
         observed_at: now,
         value,
@@ -926,9 +930,11 @@ fn snapshot_values<T: Clone>(queue: &VecDeque<TimedSnapshot<T>>) -> Vec<T> {
     queue.iter().map(|item| item.value.clone()).collect()
 }
 
-fn format_timestamp(timestamp: DateTime<Utc>) -> String {
-    DateTime::<Local>::from(timestamp)
-        .format("%Y-%m-%d %H:%M:%S %Z")
+fn format_timestamp(timestamp: Timestamp) -> String {
+    // The offset, as these lines have always carried, not a zone abbreviation.
+    timestamp
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S %:z")
         .to_string()
 }
 
@@ -1104,7 +1110,7 @@ mod tests {
         let mut recorder = IncidentRecorder::new();
         recorder.arm();
         let base = std::time::Instant::now();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let window1 = [
             make_alert(base, 1, "a1"),
@@ -1133,7 +1139,7 @@ mod tests {
         let mut recorder = IncidentRecorder::new();
         recorder.arm();
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         recorder.record_at(
             now,
             &[make_packet(1, "TCP", ExpertSeverity::Chat)],
@@ -1145,7 +1151,7 @@ mod tests {
             &[],
         );
         recorder.record_at(
-            now + Duration::seconds(DEFAULT_WINDOW_SECS + 1),
+            now + Duration::from_secs(DEFAULT_WINDOW_SECS + 1),
             &[make_packet(2, "DNS", ExpertSeverity::Warn)],
             &[make_connection()],
             &make_health(),
@@ -1161,7 +1167,7 @@ mod tests {
 
     fn record_packets(recorder: &mut IncidentRecorder, packets: &[CapturedPacket]) {
         recorder.record_at(
-            Utc::now(),
+            Timestamp::now(),
             packets,
             &[],
             &make_health(),
@@ -1282,7 +1288,7 @@ mod tests {
         let mut recorder = IncidentRecorder::new();
         recorder.arm();
         recorder.record_at(
-            Utc::now(),
+            Timestamp::now(),
             &[make_packet(1, "DNS", ExpertSeverity::Error)],
             &[make_connection()],
             &make_health(),
@@ -1441,11 +1447,11 @@ mod tests {
                 ..make_connection()
             })
             .collect();
-        let start = Utc::now();
+        let start = Timestamp::now();
         let ticks = 600;
         let mut dropped = 0;
         for tick in 0..ticks {
-            let now = start + Duration::seconds(tick);
+            let now = start + Duration::from_secs(tick);
             recorder.record_at(
                 now,
                 &[],
@@ -1467,7 +1473,7 @@ mod tests {
             assert_eq!(newest.value.connections.len(), table.len());
             // One snapshot a second, so the window holds those from the
             // last 300 seconds and the one on its edge.
-            let taken = (tick.min(recorder.window.num_seconds()) + 1) as usize;
+            let taken = (tick.min(recorder.window.as_secs()) + 1) as usize;
             dropped = (taken - recorder.connection_snapshots.len()) * table.len();
             assert_eq!(recorder.connection_rows_dropped(), dropped, "tick {tick}");
         }
@@ -1483,10 +1489,10 @@ mod tests {
         // No stretch of the window, its start included, goes without a
         // snapshot for more than twice the even spacing.
         let even = recorder.window / kept.len() as i32;
-        let mut before = start + Duration::seconds(ticks - 1) - recorder.window;
+        let mut before = start + Duration::from_secs(ticks - 1) - recorder.window;
         for snapshot in kept {
             let gap = snapshot.observed_at - before;
-            assert!(gap <= even * 2, "{}s gap", gap.num_seconds());
+            assert!(gap <= even * 2, "{}s gap", gap.as_secs());
             before = snapshot.observed_at;
         }
         assert_eq!(dropped, 296 * table.len());
@@ -1554,10 +1560,10 @@ mod tests {
                 .map(connection_held_bytes)
                 .sum()
         };
-        let start = Utc::now();
+        let start = Timestamp::now();
         let ticks = 600;
         for tick in 0..ticks {
-            let now = start + Duration::seconds(tick);
+            let now = start + Duration::from_secs(tick);
             recorder.record_at(
                 now,
                 &[],
@@ -1576,7 +1582,7 @@ mod tests {
             let newest = recorder.connection_snapshots.back().unwrap();
             assert_eq!(newest.observed_at, now);
             assert_eq!(newest.value.connections.len(), table.len());
-            let taken = (tick.min(recorder.window.num_seconds()) + 1) as usize;
+            let taken = (tick.min(recorder.window.as_secs()) + 1) as usize;
             assert_eq!(
                 recorder.connection_rows_dropped(),
                 (taken - recorder.connection_snapshots.len()) * table.len(),
@@ -1592,10 +1598,10 @@ mod tests {
             .iter()
             .all(|s| s.value.connections.len() == table.len()));
         let even = recorder.window / kept.len() as i32;
-        let mut before = start + Duration::seconds(ticks - 1) - recorder.window;
+        let mut before = start + Duration::from_secs(ticks - 1) - recorder.window;
         for snapshot in kept {
             let gap = snapshot.observed_at - before;
-            assert!(gap <= even * 2, "{}s gap", gap.num_seconds());
+            assert!(gap <= even * 2, "{}s gap", gap.as_secs());
             before = snapshot.observed_at;
         }
     }
@@ -1608,10 +1614,10 @@ mod tests {
         let mut recorder = IncidentRecorder::new();
         recorder.arm();
         let table = vec![make_connection(); 60_000];
-        let start = Utc::now();
+        let start = Timestamp::now();
         for tick in 0..2 {
             recorder.record_at(
-                start + Duration::seconds(tick),
+                start + Duration::from_secs(tick),
                 &[],
                 &table,
                 &make_health(),
@@ -1624,7 +1630,7 @@ mod tests {
         assert_eq!(recorder.connection_snapshots.len(), 1);
         assert_eq!(
             recorder.connection_snapshots[0].observed_at,
-            start + Duration::seconds(1)
+            start + Duration::from_secs(1)
         );
         assert_eq!(
             recorder.connection_snapshots[0].value.connections.len(),

@@ -20,8 +20,10 @@ use crate::diagnose::issue::{
     Applied, Capability, CheckResult, Issue, IssueState, Severity, Step, StepKind,
 };
 use crate::diagnose::rules;
+use crate::graph::{Signal, Stretch, Trace};
 use crate::theme::Theme;
 use crate::ui::widgets;
+use std::time::Duration;
 
 /// Everything the tab needs to draw itself.
 pub struct View<'a> {
@@ -60,14 +62,21 @@ pub struct View<'a> {
     /// that is still climbing read identically as "40 ms". The caller owns
     /// the mapping from metric to series, so this module stays presentation.
     pub history: Option<MetricHistory>,
+    pub graph: (crate::graph::GraphStyle, crate::graph::GraphOpts),
 }
 
 /// Recent samples behind an issue's headline metric.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricHistory {
     pub metric: String,
-    /// Oldest first, in the metric's own unit.
-    pub samples: Vec<f64>,
+    /// When the ages below were measured.
+    pub at: std::time::Instant,
+    /// Milliseconds before `at`, and the reading, oldest first.
+    pub samples: Vec<(u64, f64)>,
+    /// Seconds a reading stands for, when no later one replaces it.
+    pub every: u64,
+    /// Seconds since the issue opened.
+    pub opened: u64,
     /// The value the rule compares against, when it has one.
     pub threshold: Option<f64>,
     pub unit: String,
@@ -153,24 +162,47 @@ fn selected_history(app: &crate::app::App) -> Option<MetricHistory> {
     let issues = app.diagnose.engine.primary();
     let issue = issues.get(app.diagnose.selected)?;
     let headline = issue.headline()?;
+    // The rule's own verify threshold, which is the line the issue closes on —
+    // not a second number invented for the chart.
+    let threshold = (issue.verify.metric == headline.metric).then_some(issue.verify.threshold);
+    let history = |samples: Vec<(u64, f64)>, every, opened| {
+        (samples.len() >= 4).then(|| MetricHistory {
+            metric: headline.metric.clone(),
+            unit: headline.unit.clone(),
+            at: app.graph_now(),
+            samples,
+            every,
+            opened,
+            threshold,
+        })
+    };
+    // The replay's own readings. This machine's would be a different resolver.
+    if let Some(demo) = &app.diagnose.demo {
+        let (samples, opened) = demo.history(&headline.metric, &issue.since)?;
+        let samples = samples.into_iter().map(|(s, v)| (s * 1000, v)).collect();
+        return history(samples, 1, opened);
+    }
+
     let hs = app.health_prober.status();
-    let samples: Vec<f64> = match headline.metric.as_str() {
-        "gateway.rtt" => hs.gateway_rtt_history.iter().flatten().copied().collect(),
-        "dns.rtt_p50" => hs.dns_rtt_history.iter().flatten().copied().collect(),
-        "path.rtt" => hs.internet_rtt_history.iter().flatten().copied().collect(),
+    let (values, times) = match headline.metric.as_str() {
+        "gateway.rtt" => (&hs.gateway_rtt_history, &hs.completed.gateway_history),
+        "dns.rtt_p50" => (&hs.dns_rtt_history, &hs.completed.dns_history),
+        "path.rtt" => (&hs.internet_rtt_history, &hs.completed.internet_history),
         _ => return None,
     };
-    if samples.len() < 4 {
+    if values.len() != times.len() {
         return None;
     }
-    Some(MetricHistory {
-        metric: headline.metric.clone(),
-        // The rule's own verify threshold, which is the line the issue
-        // closes on — not a second number invented for the chart.
-        threshold: (issue.verify.metric == headline.metric).then_some(issue.verify.threshold),
-        unit: headline.unit.clone(),
-        samples,
-    })
+    let now = app.graph_now();
+    let samples = times
+        .iter()
+        .zip(values)
+        .filter_map(|(at, v)| Some((now.saturating_duration_since(*at).as_millis() as u64, (*v)?)))
+        .collect();
+    let since = crate::diagnose::engine::parse_ts(&issue.since)?;
+    let opened = jiff::ZonedDateTime::now().duration_since(&since).as_secs();
+    let probe = app.user_config.refresh_rate_ms * u64::from(crate::app::HEALTH_PROBE_TICKS);
+    history(samples, probe / 1000 + 1, u64::try_from(opened).ok()?)
 }
 
 pub fn render(f: &mut Frame, app: &crate::app::App, area: Rect) {
@@ -201,6 +233,7 @@ pub fn render(f: &mut Frame, app: &crate::app::App, area: Rect) {
             .map(|id| app.diagnose.tests.running_for(&id))
             .unwrap_or_default(),
         history: selected_history(app),
+        graph: (app.graph_style, app.graph_opts()),
     };
     // The header's verdict row is suppressed here: this tab *is* the verdict,
     // and the body renders it in full a line below. Two copies of the same
@@ -585,7 +618,8 @@ pub fn footer_hints(view: &View) -> Vec<crate::ui::widgets::Hint> {
         .map(|i| has_applicable_step(i, view.capability, view.is_demo()))
         .unwrap_or(false)
     {
-        hints.push(hint("↵", "apply fix"));
+        // Only the demo reaches this, and it simulates the step.
+        hints.push(hint("↵", "simulate fix"));
     }
     if let Some(issue) = view.current() {
         if view.running_tests.is_empty()
@@ -602,6 +636,12 @@ pub fn footer_hints(view: &View) -> Vec<crate::ui::widgets::Hint> {
         if first_manual_step(issue).is_some() && issue.verification.is_none() {
             hints.push(hint("d", "done it"));
         }
+    }
+    if view
+        .current()
+        .is_some_and(|i| copyable(i, view.capability).is_some())
+    {
+        hints.push(hint("Y", "copy command"));
     }
     hints.push(hint("c", "coverage"));
     if open {
@@ -650,45 +690,64 @@ fn has_applicable_step(issue: &Issue, cap: Capability, demo: bool) -> bool {
 /// Draw everything between the header and the footer.
 pub fn render_body(f: &mut Frame, view: &View, area: Rect) {
     let status_rows = if view.status.is_some() { 1 } else { 0 };
-    // The engine strip only earns its rows in demo mode, where it carries the
-    // banner. Otherwise baselines and coverage are one clause of the verdict
-    // line, not a second copy of it in a box.
-    let strip_rows = if view.demo_banner.is_some() { 3 } else { 0 };
+    // The demo's label goes at the right-hand end of the verdict row, or on a
+    // row of its own where the two do not both fit. It is never dropped.
+    let demo = view
+        .demo_banner
+        .as_deref()
+        .map(|b| demo_chip(b, view.theme));
+    let demo_w = demo.as_ref().map_or(0, |l| l.width() as u16);
+    let verdict_w: usize = verdict_spans(view.engine, view.baselines, view.theme)
+        .iter()
+        .map(|s| crate::ui::text::width(&s.content))
+        .sum();
+    let beside = verdict_w as u16 + demo_w + 4 <= area.width;
+    let own_row = u16::from(demo.is_some() && !beside);
 
     // The verdict comes off the top first: `Min(6)` below would otherwise take
     // its rows on a short terminal, and the second of them can hold a warning.
+    let (demo_row, area) = crate::ui::widgets::take_top(area, own_row);
     let (verdict, area) = crate::ui::widgets::take_top(area, 2);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(strip_rows),  // demo banner
             Constraint::Min(6),              // issues + detail, or the report
             Constraint::Length(status_rows), // transient status
         ])
         .split(area);
 
-    render_verdict(f, view, verdict);
-    if strip_rows > 0 {
-        render_engine_strip(f, view, chunks[0]);
+    if let Some(demo) = demo {
+        let row = if beside {
+            Rect {
+                x: verdict.right().saturating_sub(demo_w + 1),
+                width: demo_w,
+                height: verdict.height.min(1),
+                ..verdict
+            }
+        } else {
+            inset(demo_row)
+        };
+        f.render_widget(Paragraph::new(demo), row);
     }
+    render_verdict(f, view, verdict);
     // `o` swaps the working view for the whole report. With nothing open the
     // page says so once and gets out of the way — no catalogue, no preview,
     // no empty issue and detail boxes.
     if view.show_report {
-        render_report_preview(f, view, chunks[1]);
+        render_report_preview(f, view, chunks[0]);
     } else if view.engine.primary().is_empty() {
-        render_nothing_open(f, view, chunks[1]);
+        render_nothing_open(f, view, chunks[0]);
     } else {
-        render_main(f, view, chunks[1]);
+        render_main(f, view, chunks[0]);
     }
     if let Some(s) = view.status {
-        render_status(f, view, s, chunks[2]);
+        render_status(f, view, s, chunks[1]);
     }
 }
 
 // ─────────────────────────────────────────────────── verdict
 
-fn severity_color(sev: Severity, t: &Theme) -> Color {
+pub(crate) fn severity_color(sev: Severity, t: &Theme) -> Color {
     match sev {
         Severity::Critical | Severity::High => t.status_error,
         Severity::Medium => t.status_warn,
@@ -697,10 +756,41 @@ fn severity_color(sev: Severity, t: &Theme) -> Color {
 }
 
 fn render_verdict(f: &mut Frame, view: &View, area: Rect) {
-    let spans = verdict_spans(view.engine, view.baselines, view.theme);
-    let mut lines = vec![Line::from(spans)];
-    lines.extend(cleartext_insights_line(view));
-    f.render_widget(Paragraph::new(lines), inset(area));
+    let area = inset(area);
+    let mut spans = verdict_spans(view.engine, view.baselines, view.theme);
+    let cleartext = cleartext_insights_line(view);
+    let note = view.engine.verdict(view.baselines).clear_note();
+    let second = match (note, &cleartext) {
+        (Some(note), None) => note_on_its_own_row(&mut spans, note, area.width),
+        _ => None,
+    };
+    let lines: Vec<Line> = std::iter::once(Line::from(spans))
+        .chain(second)
+        .chain(cleartext)
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Move `note` off a verdict row too short for it and onto the row below.
+///
+/// It says what was not judged, and it comes last, so it was the clause a
+/// 150-column terminal cut mid-word.
+fn note_on_its_own_row(
+    spans: &mut Vec<Span<'static>>,
+    note: &str,
+    width: u16,
+) -> Option<Line<'static>> {
+    let taken: usize = spans
+        .iter()
+        .map(|s| crate::ui::text::width(&s.content))
+        .sum();
+    if taken <= usize::from(width) {
+        return None;
+    }
+    let clause = format!(" · {note}");
+    let at = spans.iter().position(|s| s.content == clause)?;
+    let style = spans.remove(at).style;
+    Some(Line::from(Span::styled(format!("  {note}"), style)))
 }
 
 /// The verdict row: a glyph, then the words, then how many issues it leaves
@@ -841,76 +931,24 @@ fn inset(area: Rect) -> Rect {
     }
 }
 
-// ────────────────────────────────────────────── engine strip
-
-/// What the engine is running on. This replaces the mockup's pipeline strip
-/// with something netwatch can actually stand behind: which detectors have
-/// inputs, how far along the baselines are, and how much of the ruleset is
-/// live. A user who sees no issues deserves to know whether that means
-/// "healthy" or "not looking yet".
-fn render_engine_strip(f: &mut Frame, view: &View, area: Rect) {
-    let t = view.theme;
-    let readiness = view.baselines.overall_readiness();
-
-    // In demo mode the strip leads with what the data is, before anything
-    // about what it says. Inverted, not merely coloured, so it survives a
-    // palette-deferring theme and a screenshot at any size.
-    if let Some(banner) = &view.demo_banner {
-        let block = widgets::panel_block(t).border_style(Style::default().fg(t.status_warn));
-        let line = Line::from(Span::styled(
-            format!(" {banner} "),
+/// The demo's label. Inverted, not merely coloured, so it survives a
+/// palette-deferring theme and a screenshot at any size.
+fn demo_chip(banner: &str, t: &Theme) -> Line<'static> {
+    let rest = banner.trim_start_matches("DEMO").trim_start_matches(" — ");
+    Line::from(vec![
+        Span::styled(
+            " DEMO ",
             Style::default().fg(t.text_inverse).bg(t.status_warn).bold(),
-        ));
-        f.render_widget(Paragraph::new(line).block(block), area);
-        return;
-    }
-
-    let mut spans = vec![
-        Span::styled("baselines ", Style::default().fg(t.text_muted)),
-        Span::styled(
-            readiness.label(),
-            Style::default().fg(if readiness.is_ready() {
-                t.status_good
-            } else {
-                t.text_secondary
-            }),
         ),
-        Span::styled("  network ", Style::default().fg(t.text_muted)),
-        Span::styled(
-            view.baselines.fingerprint().label(),
-            Style::default().fg(t.text_secondary),
-        ),
-    ];
-    if view.baselines.switched_network() {
-        spans.push(Span::styled(
-            "  (changed — relearning)",
-            Style::default().fg(t.status_warn),
-        ));
-    }
-    spans.push(Span::styled(
-        "  ruleset ",
-        Style::default().fg(t.text_muted),
-    ));
-    spans.push(Span::styled(
-        view.engine.coverage().label(),
-        Style::default().fg(t.text_secondary),
-    ));
-
-    let block = widgets::panel_block(t).title(Span::styled(
-        " engine ",
-        Style::default().fg(t.text_secondary),
-    ));
-    f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+        Span::styled(format!(" {rest}"), Style::default().fg(t.text_muted)),
+    ])
 }
 
 // ──────────────────────────────────────────── issues + detail
 
 fn render_main(f: &mut Frame, view: &View, area: Rect) {
-    // Panels size to content in both directions. The list takes the width its
-    // widest row actually needs (capped at 40% so the detail pane always has
-    // room) and the height its rows need; whatever is left goes to something
-    // useful rather than to an empty box. A list panel that is 90% blank is
-    // the most common way a TUI wastes a screen.
+    // The list takes the width its widest row needs, capped at 40% so the
+    // detail always has room.
     let issues = view.engine.primary();
     // The 40% cap can fall below the 28-column floor on a narrow terminal, so
     // the cap wins and `clamp` is not used — `clamp(28, 24)` panics.
@@ -928,32 +966,29 @@ fn render_main(f: &mut Frame, view: &View, area: Rect) {
         .constraints([Constraint::Length(widest + 4), Constraint::Min(30)])
         .split(area);
 
-    // Both panels are sized to their own content, and whatever is left over
-    // stays empty rather than being padded into one of them. A list panel
-    // stretched to fill a column is the layout bug the v0.29 review found on
-    // four tabs at once.
     // The chronology only adds something when there is an order to show:
     // more than one tracked issue, or a consequence or closure the list omits.
-    let chrono_rows = if view.engine.issues().len() > 1 {
-        chronology_height(view)
+    // It takes the rows the list leaves, so the column reaches the footer.
+    let tracked = view.engine.issues().len() as u16;
+    let chronology = if tracked > 1 { tracked + 2 } else { 0 };
+    let list_needed = issue_lines(
+        view,
+        &issues,
+        usize::from(columns[0].width.saturating_sub(3)),
+    )
+    .0
+    .len() as u16
+        + 2;
+    let list_height = if tracked > 1 && area.height >= MIN_CHRONOLOGY_ROWS + 4 {
+        list_needed.min(area.height - chronology.clamp(MIN_CHRONOLOGY_ROWS, area.height / 2))
     } else {
-        0
+        area.height
     };
-    let list_needed = (issues.len().max(1) * ROWS_PER_ISSUE) as u16 + 2;
-    let list_height = list_needed.min(area.height.saturating_sub(chrono_rows.min(area.height)));
+    let (list, rest) = crate::ui::widgets::take_top(columns[0], list_height);
 
-    let left = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(list_height),
-            Constraint::Length(chrono_rows),
-            Constraint::Min(0),
-        ])
-        .split(columns[0]);
-
-    render_issue_list(f, view, &issues, left[0]);
-    if left[1].height >= MIN_CHRONOLOGY_ROWS {
-        render_chronology(f, view, left[1]);
+    render_issue_list(f, view, &issues, list);
+    if rest.height >= MIN_CHRONOLOGY_ROWS {
+        render_chronology(f, view, rest);
     }
     // The detail takes the column's full height: it is what this tab is for.
     render_detail(f, view, columns[1]);
@@ -1069,7 +1104,6 @@ fn render_nothing_open(f: &mut Frame, view: &View, area: Rect) {
     }
 }
 
-const ROWS_PER_ISSUE: usize = 3;
 /// Two borders and a row: below this the chronology has nowhere to draw.
 const MIN_CHRONOLOGY_ROWS: u16 = 3;
 
@@ -1079,21 +1113,12 @@ const MIN_CHRONOLOGY_ROWS: u16 = 3;
 const BETA_TAG: &str = " beta";
 
 fn issue_row_width(i: &&Issue) -> usize {
-    // +1 throughout for the selection rail in column zero.
-    let title = i.title.len() + 7 + if i.beta { BETA_TAG.len() } else { 0 };
-    let mut value = i.subject.label().len() + 6;
-    if let Some(e) = i.headline() {
-        value += e.value_label().len() + 3;
-        if let Some(m) = e.multiple_label() {
-            value += m.len() + 3;
-        }
-    }
-    let short = crate::diagnose::issue::short_time;
-    let mut when = short(&i.since).len() + 12;
-    if let Some(stale) = &i.stale_since {
-        when += short(stale).len() + 15;
-    }
-    title.max(value).max(when)
+    // The rail, the severity, and the time at the right-hand end.
+    let title = i.title.len() + 6 + 10 + if i.beta { BETA_TAG.len() } else { 0 };
+    let change = i.headline().map_or(0, |e| {
+        crate::ui::text::width(&crate::ui::diagnose_words::change(e)) + 2
+    });
+    title.max(i.subject.label().len() + 6 + change)
 }
 
 /// Every tracked issue in the window, oldest first.
@@ -1197,19 +1222,43 @@ fn chronology_height(view: &View) -> u16 {
     view.engine.issues().len().max(1) as u16 + 2
 }
 
-fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) {
-    let t = view.theme;
-    let mut lines: Vec<Line> = Vec::new();
+/// `left`, with `right` against the pane's edge, or straight after it where
+/// the two do not fit in `width`.
+fn split_row(
+    mut left: Vec<Span<'static>>,
+    right: impl Into<String>,
+    style: Style,
+    width: usize,
+) -> Line<'static> {
+    let right = right.into();
+    let used: usize = left
+        .iter()
+        .map(|s| crate::ui::text::width(&s.content))
+        .sum();
+    let gap = width
+        .checked_sub(used + crate::ui::text::width(&right))
+        .filter(|g| *g >= 2)
+        .unwrap_or(2);
+    left.push(Span::raw(" ".repeat(gap)));
+    left.push(Span::styled(right, style));
+    Line::from(left)
+}
 
-    if issues.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "nothing open",
-            Style::default().fg(t.text_muted),
-        )));
-    }
+/// The list's rows, and the first and last row of the selected issue.
+fn issue_lines(
+    view: &View,
+    issues: &[&Issue],
+    width: usize,
+) -> (Vec<Line<'static>>, std::ops::Range<usize>) {
+    let t = view.theme;
+    let muted = Style::default().fg(t.text_muted);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut at = 0..0;
+    let on = view.selected.min(issues.len().saturating_sub(1));
 
     for (n, issue) in issues.iter().enumerate() {
-        let selected = n == view.selected.min(issues.len().saturating_sub(1));
+        let selected = n == on;
+        let start = lines.len();
         let sev_color = severity_color(issue.severity, t);
         // Selection is a rail down the left edge and bolder text, not a
         // background fill. `selection_bg` is ANSI 8 in the palette-deferring
@@ -1217,20 +1266,19 @@ fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) 
         // several map it to a mid blue that swallows the severity colours
         // sitting on top of it, leaving the selected row the one row nobody
         // can read. A rail costs one column and works in every palette.
-        let rail = |c: Color| {
+        let rail = || {
             Span::styled(
                 if selected { "▌" } else { " " }.to_string(),
-                Style::default().fg(c),
+                Style::default().fg(sev_color),
             )
         };
-        let title_style = if selected {
-            Style::default().fg(t.text_primary).bold()
-        } else {
-            Style::default().fg(t.text_primary)
-        };
+        let mut title_style = Style::default().fg(t.text_primary);
+        if selected {
+            title_style = title_style.bold();
+        }
 
         let mut head = vec![
-            rail(sev_color),
+            rail(),
             Span::styled(
                 format!("{:<4} ", issue.severity.label()),
                 Style::default().fg(sev_color).bold(),
@@ -1238,7 +1286,7 @@ fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) 
             Span::styled(issue.title.clone(), title_style),
         ];
         if issue.beta {
-            head.push(Span::styled(BETA_TAG, Style::default().fg(t.text_muted)));
+            head.push(Span::styled(BETA_TAG, muted));
         }
         if issue.recurrence > 0 {
             head.push(Span::styled(
@@ -1247,124 +1295,159 @@ fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) 
             ));
         }
         if !matches!(issue.state, IssueState::Open) {
-            head.push(Span::styled(
-                format!(" [{}]", issue.state.label()),
-                Style::default().fg(t.text_muted),
-            ));
+            head.push(Span::styled(format!(" [{}]", issue.state.label()), muted));
         }
-        lines.push(Line::from(head));
+        let since = crate::diagnose::issue::short_time(&issue.since);
+        lines.push(split_row(head, since, muted, width));
 
         // Second row: the subject and the headline number, both from evidence.
-        let mut detail = vec![
-            rail(sev_color),
+        let subject = vec![
+            rail(),
             Span::styled(
                 format!("     {}", issue.subject.label()),
                 Style::default().fg(t.text_secondary),
             ),
         ];
-        if let Some(e) = issue.headline() {
-            detail.push(Span::styled(
-                format!(" · {}", e.value_label()),
-                Style::default().fg(t.text_primary),
-            ));
-            if let Some(m) = e.multiple_label() {
-                detail.push(Span::styled(
-                    format!(" · {m}"),
-                    Style::default().fg(sev_color),
-                ));
-            }
-        }
-        lines.push(Line::from(detail));
+        let change = issue.headline().map(crate::ui::diagnose_words::change);
+        lines.push(split_row(
+            subject,
+            change.unwrap_or_default(),
+            title_style,
+            width,
+        ));
 
-        let mut when = vec![
-            rail(sev_color),
-            Span::styled(
-                format!(
-                    "     since {}",
-                    crate::diagnose::issue::short_time(&issue.since)
+        if !issue.consequences.is_empty() {
+            lines.push(Line::from(vec![
+                rail(),
+                Span::styled(
+                    format!("     explains {} more", issue.consequences.len()),
+                    muted,
                 ),
-                Style::default().fg(t.text_muted),
-            ),
-        ];
+            ]));
+        }
         // Why an issue whose evidence stopped arriving is still listed: it
         // can neither close nor expire until something measures it again.
         if let Some(stale) = &issue.stale_since {
-            when.push(Span::styled(
-                format!(
-                    " · stale since {}",
-                    crate::diagnose::issue::short_time(stale)
+            lines.push(Line::from(vec![
+                rail(),
+                Span::styled(
+                    format!(
+                        "     stale since {}",
+                        crate::diagnose::issue::short_time(stale)
+                    ),
+                    Style::default().fg(t.status_warn),
                 ),
-                Style::default().fg(t.status_warn),
-            ));
+            ]));
         }
-        lines.push(Line::from(when));
+        if selected {
+            at = start..lines.len();
+        }
     }
+    (lines, at)
+}
 
+fn render_issue_list(f: &mut Frame, view: &View, issues: &[&Issue], area: Rect) {
+    let t = view.theme;
+    let (mut lines, at) = issue_lines(view, issues, usize::from(area.width.saturating_sub(3)));
+    // More issues than rows: keep the selected one on screen.
+    let rows = usize::from(area.height.saturating_sub(2));
+    lines.drain(..at.end.saturating_sub(rows).min(at.start));
     let block = widgets::Panel::new("issues")
-        .meta_styled(vec![Span::raw(match issues.len() {
-            0 => "nothing open".to_string(),
-            1 => "1 open".to_string(),
-            n => format!("{n} open"),
-        })])
+        .meta(format!("{} open", issues.len()))
         .fit(area.width)
         .block(t);
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Draw the detail pane and return the rows it used.
-///
-/// The caller needs the height back: the pane is content-sized, and the space
-/// it does not need goes to the report preview rather than staying blank.
-/// The sparkline row and its caption.
-///
-/// Scaled to the series' own peak, so the shape is visible whatever the
-/// units; the caption carries the numbers, because a sparkline without one
-/// is a decoration.
-fn history_rows<'a>(
-    h: &MetricHistory,
-    issue: &crate::diagnose::issue::Issue,
-    t: &Theme,
-    width: u16,
-) -> Vec<Line<'a>> {
-    let cells = (width as usize).saturating_sub(4).clamp(8, 120);
-    let scale = 1000.0_f64;
-    let ints: Vec<u64> = h
+/// Rows of the graph and its time axis, and the least it is worth drawing in.
+const GRAPH_ROWS: std::ops::RangeInclusive<u16> = 4..=16;
+
+/// The readings behind the headline number, with the line the issue closes on
+/// and where it opened. Blank before the first reading: nothing was measured.
+fn render_history(f: &mut Frame, view: &View, h: &MetricHistory, color: Color, area: Rect) {
+    const GUTTER: u16 = 9;
+    let t = view.theme;
+    let muted = Style::default().fg(t.text_muted);
+    if area.height < *GRAPH_ROWS.start() || area.width < GUTTER + 20 {
+        return;
+    }
+    let plot = Rect {
+        x: area.x + GUTTER,
+        width: area.width - GUTTER,
+        height: area.height - 1,
+        ..area
+    };
+    // Some of the time before the issue opened, so the change shows.
+    let window = [120, 300, 600]
+        .into_iter()
+        .find(|w| h.opened * 5 / 4 < *w)
+        .unwrap_or(600);
+    let (style, opts) = view.graph;
+    let slots = usize::from(plot.width) * crate::graph::samples_per_column(style);
+    let ago = |ms: u64| h.at.checked_sub(Duration::from_millis(ms)).unwrap_or(h.at);
+    // From the first reading, or the start of the window when that is later.
+    let oldest = h.samples.first().map_or(0, |s| s.0).max(h.opened * 1000);
+    let span = Stretch::new(ago(oldest), Duration::from_secs(window));
+    let every = Duration::from_secs(h.every);
+    let points = h
         .samples
         .iter()
-        .map(|v| (v.max(0.0) * scale) as u64)
-        .collect();
-    let peak = ints.iter().copied().max().unwrap_or(0);
-    let glyphs = crate::graph::bar_row(&ints, cells, peak);
-    if glyphs.is_empty() {
-        return vec![];
+        .map(|&(ms, v)| (ago(ms), Some((v.max(0.0) * 1000.0) as u64)));
+    let limit = h.threshold.map(|l| (l * 1000.0) as u64);
+    let signal = Signal::timed(points, every, every);
+    let trace = Trace::single(h.at, span, slots, signal, move |v| {
+        v.iter().copied().chain(limit).max().unwrap_or(0).max(1)
+    });
+    let max = trace.ceilings()[0];
+    let window = trace.window().as_secs_f64().round() as u64;
+    let opened = ago(h.opened * 1000);
+    let opts = opts.turning(Some((opened, color)));
+    crate::graph::show_trace(f.buffer_mut(), plot, &trace, 0, style, t.neutral(), opts);
+
+    let label = |f: &mut Frame, y: u16, v: u64| {
+        let text = format!("{} {}", round_for_caption(v as f64 / 1000.0), h.unit);
+        f.render_widget(
+            Paragraph::new(text).style(muted),
+            Rect::new(area.x, y, GUTTER - 1, 1),
+        );
+    };
+    if let Some(limit) = limit {
+        let up = (limit as u128 * u128::from(plot.height) / u128::from(max)) as u16;
+        let y = plot.bottom() - 1 - up.min(plot.height - 1);
+        crate::graph::motion::over(f.buffer_mut(), h.at, move |buf, _| {
+            for x in plot.x..plot.right() {
+                if buf[(x, y)].symbol() == " " {
+                    buf[(x, y)].set_symbol("╌").set_style(muted);
+                }
+            }
+        });
+        label(f, y, limit);
+        if y > plot.y {
+            label(f, plot.y, max);
+        }
+    } else {
+        label(f, plot.y, max);
     }
-    // Colour per sample rather than per line: the point is which samples
-    // crossed, not that any did.
-    let shown = h.samples.len().saturating_sub(glyphs.len());
-    let severity = severity_color(issue.severity, t);
-    let mut spans = vec![Span::raw("  ")];
-    for (i, g) in glyphs.iter().enumerate() {
-        let above = h
-            .threshold
-            .is_some_and(|limit| h.samples[shown + i] > limit);
-        spans.push(Span::styled(
-            g.to_string(),
-            Style::default().fg(if above { severity } else { t.text_muted }),
-        ));
-    }
-    let mut caption = format!("  {}", h.metric);
-    if let Some(limit) = h.threshold {
-        caption.push_str(&format!(
-            " · threshold {}{}",
-            round_for_caption(limit),
-            h.unit
-        ));
-    }
-    caption.push_str(&format!(" · {} · now", plural(h.samples.len(), "sample")));
-    vec![
-        Line::from(spans),
-        Line::from(Span::styled(caption, Style::default().fg(t.text_muted))),
-    ]
+
+    let axis = plot.bottom();
+    let put = |f: &mut Frame, x: u16, text: String, style: Style| {
+        let w = crate::ui::text::width(&text) as u16;
+        let x = x.min(area.right().saturating_sub(w));
+        f.render_widget(Paragraph::new(text).style(style), Rect::new(x, axis, w, 1));
+    };
+    let start = match window % 60 {
+        0 => format!("-{}m", window / 60),
+        _ => format!("-{window}s"),
+    };
+    put(f, plot.x, start, muted);
+    put(f, plot.right() - 3, "now".into(), muted);
+    crate::graph::motion::over(f.buffer_mut(), h.at, move |buf, now| {
+        // Clear of both ends of the axis.
+        let x = trace.column_at(opened, plot.width, now);
+        if let Some(x) = x.filter(|x| *x > 5 && *x + 12 < plot.width) {
+            buf.set_string(plot.x + x, axis, "▲ opened", Style::default().fg(color));
+        }
+    });
 }
 
 /// Captions carry one decimal at most: the axis is a reminder of scale, not a
@@ -1373,7 +1456,7 @@ fn round_for_caption(v: f64) -> String {
     if v >= 10.0 {
         format!("{v:.0}")
     } else {
-        format!("{v:.1}")
+        format!("{v:.1}").trim_end_matches(".0").to_string()
     }
 }
 
@@ -1395,125 +1478,75 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
         return;
     };
 
-    let mut lines: Vec<Line> = Vec::new();
+    let muted = Style::default().fg(t.text_muted);
+    let sev = severity_color(issue.severity, t);
+    let width = usize::from(area.width.saturating_sub(4));
 
-    // ── issue ────────────────────────────────────────────────
-    lines.push(section(t, "issue"));
-    lines.push(Line::from(Span::styled(
-        issue.subject.label(),
+    // ── what it means ────────────────────────────────────────
+    let mut head: Vec<Line> = Vec::new();
+    head.push(Line::from(Span::styled(
+        crate::ui::diagnose_words::impact(issue).unwrap_or_else(|| issue.title.clone()),
         Style::default().fg(t.text_primary).bold(),
     )));
-    if issue.beta {
-        lines.push(Line::from(Span::styled(
-            "beta rule: not yet validated; not counted in `diagnose run`'s exit status",
-            Style::default().fg(t.text_muted),
-        )));
-    }
-    // One row per metric, aligned, instead of every figure on one line.
-    let metric_w = issue
-        .evidence
-        .iter()
-        .map(|e| e.metric.chars().count())
-        .max()
-        .unwrap_or(0);
-    let value_w = issue
-        .evidence
-        .iter()
-        .map(|e| e.value_label().chars().count())
-        .max()
-        .unwrap_or(0);
-    for e in &issue.evidence {
-        let mut row = vec![
-            Span::styled(
-                format!("  {:<metric_w$}  ", e.metric),
-                Style::default().fg(t.text_secondary),
-            ),
-            Span::styled(
-                format!("{:<value_w$}", e.value_label()),
-                Style::default().fg(t.text_primary),
-            ),
-        ];
-        if let Some(b) = e.baseline_label() {
-            row.push(Span::styled(
-                format!("  {b}"),
-                Style::default().fg(t.text_muted),
-            ));
-            if let Some(m) = e.multiple_label() {
-                row.push(Span::styled(
-                    format!(" · {m}"),
-                    Style::default().fg(severity_color(issue.severity, t)),
+    let scope = issue.scope.label();
+    head.push(Line::from(vec![
+        Span::styled(issue.subject.label(), Style::default().fg(t.text_secondary)),
+        Span::styled(
+            if scope.is_empty() {
+                String::new()
+            } else {
+                format!(" · {scope}")
+            },
+            muted,
+        ),
+    ]));
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // ── likely cause ─────────────────────────────────────────
+    let confidence = |cause: &crate::diagnose::issue::Cause| {
+        // A word, never a percentage — the underlying score is a
+        // check-pass fraction, not a calibrated probability.
+        format!(
+            "{} · {}{}",
+            cause.confidence().label(),
+            cause.checks_label(),
+            match cause.missing_discriminator() {
+                // Name the measurement that would settle it, so "likely"
+                // reads as a gap rather than a mood.
+                Some(k) => format!(" · needs {}", k.name),
+                None => String::new(),
+            }
+        )
+    };
+    if let Some((top, others)) = issue.causes.split_first() {
+        lines.push(section(t, "likely cause"));
+        lines.push(split_row(
+            vec![Span::styled(
+                top.label.clone(),
+                Style::default().fg(t.text_primary).bold(),
+            )],
+            confidence(top),
+            muted,
+            width,
+        ));
+        lines.extend(top.checks.iter().map(|c| check_line(t, c)));
+        lines.push(Line::from(""));
+        if !others.is_empty() {
+            lines.push(section(t, "less likely"));
+            for cause in others {
+                lines.push(split_row(
+                    vec![Span::styled(
+                        cause.label.clone(),
+                        Style::default().fg(t.text_secondary),
+                    )],
+                    format!("{} · {}", cause.confidence().label(), cause.checks_label()),
+                    muted,
+                    width,
                 ));
             }
+            lines.push(Line::from(""));
         }
-        lines.push(Line::from(row));
-    }
-
-    if let Some(e) = issue.headline() {
-        if e.samples > 0 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {} over {} · since {} · {}",
-                    plural(e.samples as usize, "sample"),
-                    crate::diagnose::issue::format_duration(e.window_secs),
-                    crate::diagnose::issue::short_time(&issue.since),
-                    issue.state.label()
-                ),
-                Style::default().fg(t.text_muted),
-            )));
-        }
-    }
-    // The shape behind the number: one row of the recent samples, coloured
-    // where they sit above the rule's threshold.
-    if let Some(h) = view.history.as_ref().filter(|h| h.samples.len() >= 4) {
-        lines.extend(history_rows(h, issue, t, area.width));
-    }
-
-    let scope = issue.scope.label();
-    if !scope.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("  scope  {scope}"),
-            Style::default().fg(t.text_secondary),
-        )));
-    }
-    lines.push(Line::from(""));
-
-    // ── probable cause ───────────────────────────────────────
-    if !issue.causes.is_empty() {
-        lines.push(section(t, "probable cause"));
-        for (n, cause) in issue.causes.iter().enumerate() {
-            let strong = n == 0;
-            lines.push(Line::from(vec![
-                Span::styled(format!("{}. ", n + 1), Style::default().fg(t.text_muted)),
-                Span::styled(
-                    cause.label.clone(),
-                    if strong {
-                        Style::default().fg(t.text_primary).bold()
-                    } else {
-                        Style::default().fg(t.text_secondary)
-                    },
-                ),
-                // A word, never a percentage — the underlying score is a
-                // check-pass fraction, not a calibrated probability.
-                Span::styled(
-                    format!(
-                        "  {} · {}{}",
-                        cause.confidence().label(),
-                        cause.checks_label(),
-                        match cause.missing_discriminator() {
-                            // Name the measurement that would settle it, so
-                            // "likely" reads as a gap rather than a mood.
-                            Some(k) => format!(" · needs {}", k.name),
-                            None => String::new(),
-                        }
-                    ),
-                    Style::default().fg(t.text_muted),
-                ),
-            ]));
-            if strong {
-                lines.extend(cause.checks.iter().map(|c| check_line(t, c)));
-            }
-        }
-        lines.push(Line::from(""));
     }
 
     // ── next test ────────────────────────────────────────────
@@ -1574,8 +1607,12 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
     // ── remediation ──────────────────────────────────────────
     let steps: Vec<&Step> = issue.offered_steps(view.capability);
     if !steps.is_empty() {
-        lines.push(section(t, "recommended remediation"));
-        for step in &steps {
+        lines.push(section(t, "fix"));
+        let first = copyable(issue, view.capability);
+        for step in steps
+            .iter()
+            .filter(|s| s.text != crate::diagnose::issue::KEEP_WATCHING)
+        {
             let mut row = Vec::new();
             match (step.kind, step.key) {
                 // A key hint only where the step can run: live, the step
@@ -1584,20 +1621,45 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
                     format!("{k} "),
                     Style::default().fg(t.key_hint).bold(),
                 )),
-                (StepKind::Escalate, _) => {
-                    row.push(Span::styled("→ ", Style::default().fg(t.text_muted)))
-                }
-                _ => row.push(Span::styled("· ", Style::default().fg(t.text_muted))),
+                (StepKind::Escalate, _) => row.push(Span::styled("→ ", muted)),
+                _ => row.push(Span::styled("· ", muted)),
             }
             row.push(Span::styled(
                 step.text.clone(),
                 Style::default().fg(t.text_primary),
             ));
+            // One line where it fits, so the fix and what closes the issue
+            // share a screen.
+            let inline = step.command.is_none()
+                && crate::ui::text::width(&step.text) + crate::ui::text::width(&step.detail) + 5
+                    <= width;
+            if inline {
+                row.push(Span::styled(format!(" — {}", step.detail), muted));
+            }
             lines.push(Line::from(row));
-            lines.push(Line::from(Span::styled(
-                format!("  {}", step.detail),
-                Style::default().fg(t.text_muted),
-            )));
+            if let Some(command) = &step.command {
+                let command_row = vec![Span::styled(
+                    format!("    {command}"),
+                    Style::default().fg(t.text_primary).bold(),
+                )];
+                lines.push(if first == Some(command.as_str()) {
+                    let mut line =
+                        split_row(command_row, "Y", Style::default(), width.saturating_sub(13));
+                    if let Some(key) = line.spans.last_mut() {
+                        key.style = Style::default().fg(t.key_hint).bold();
+                    }
+                    line.push_span(Span::styled(" copy command", muted));
+                    line
+                } else {
+                    Line::from(command_row)
+                });
+            }
+            if !inline && step.command.as_ref() != Some(&step.detail) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", step.detail),
+                    muted,
+                )));
+            }
             match &step.applied {
                 Some(Applied::Yes { at, before, after }) => lines.push(Line::from(Span::styled(
                     format!(
@@ -1642,15 +1704,39 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
         lines.push(Line::from(""));
     }
 
-    // ── verify ───────────────────────────────────────────────
-    lines.push(Line::from(vec![
-        Span::styled("verify  ", Style::default().fg(t.text_secondary).bold()),
-        Span::styled(issue.verify.label(), Style::default().fg(t.text_primary)),
-        Span::styled(
-            "  · the issue closes itself when this holds",
-            Style::default().fg(t.text_muted),
-        ),
-    ]));
+    // ── what closes it ───────────────────────────────────────
+    lines.push(section(t, "closes itself when"));
+    let hold = issue.verify.hold_secs.max(1);
+    let held = view.engine.held_secs(&issue.id).unwrap_or(0).min(hold);
+    let latest = view
+        .history
+        .as_ref()
+        .filter(|h| h.metric == issue.verify.metric)
+        .and_then(|h| {
+            Some(format!(
+                "now {} {} · ",
+                round_for_caption(h.samples.last()?.1),
+                h.unit
+            ))
+        })
+        .unwrap_or_default();
+    lines.push(split_row(
+        vec![Span::styled(
+            crate::ui::diagnose_words::closes_when(&issue.verify),
+            Style::default().fg(t.text_primary),
+        )],
+        format!("{latest}held {held} s of {hold}"),
+        muted,
+        width,
+    ));
+    // The bar only once there is something to fill it with.
+    if held > 0 {
+        let full = (width * held as usize / hold as usize).max(1).min(width);
+        lines.push(Line::from(vec![
+            Span::styled("■".repeat(full), Style::default().fg(t.status_good)),
+            Span::styled("·".repeat(width - full), Style::default().fg(t.border)),
+        ]));
+    }
     if let Some(v) = &issue.verification {
         let step = issue
             .remediation
@@ -1670,10 +1756,7 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
                 },
             ),
         };
-        lines.push(Line::from(Span::styled(
-            format!("        {text}"),
-            Style::default().fg(color),
-        )));
+        lines.push(Line::from(Span::styled(text, Style::default().fg(color))));
     }
 
     // ── consequences ─────────────────────────────────────────
@@ -1720,7 +1803,57 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
         }
     }
 
-    let sev = severity_color(issue.severity, t);
+    // ── what was measured ────────────────────────────────────
+    //
+    // The metric names, for a bug report or a query. Last, because by now the
+    // pane has said the same thing in words.
+    let words = std::mem::take(&mut lines);
+    lines.push(Line::from(""));
+    lines.push(section(t, "measured"));
+    let widest = |label: fn(&crate::diagnose::issue::Evidence) -> usize| {
+        issue.evidence.iter().map(label).max().unwrap_or(0)
+    };
+    let metric_w = widest(|e| e.metric.chars().count());
+    let value_w = widest(|e| e.value_label().chars().count());
+    for (i, e) in issue.evidence.iter().enumerate() {
+        let mut row = vec![
+            Span::styled(
+                format!("{:<metric_w$}  ", e.metric),
+                Style::default().fg(t.text_secondary),
+            ),
+            Span::styled(
+                format!("{:<value_w$}", e.value_label()),
+                Style::default().fg(t.text_primary),
+            ),
+        ];
+        let mut notes: Vec<String> = e.baseline_label().into_iter().collect();
+        notes.extend(e.multiple_label());
+        if i == 0 && e.samples > 0 {
+            notes.push(format!(
+                "{} over {}",
+                plural(e.samples as usize, "sample"),
+                crate::diagnose::issue::format_duration(e.window_secs)
+            ));
+        }
+        if !notes.is_empty() {
+            row.push(Span::styled(format!("  {}", notes.join(" · ")), muted));
+        }
+        lines.push(Line::from(row));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "rule {}{} · closes on {}",
+            issue.rule,
+            if issue.beta {
+                ", beta: not yet validated, and not counted in `diagnose run`'s exit status"
+            } else {
+                ""
+            },
+            issue.verify.label()
+        ),
+        muted,
+    )));
+
     let block = widgets::Panel::styled(vec![
         Span::styled(issue.title.clone(), Style::default().fg(sev).bold()),
         Span::styled(
@@ -1734,19 +1867,45 @@ fn render_detail(f: &mut Frame, view: &View, area: Rect) {
     .block(t);
     // Full height, unlike the panels beside it. This one is the page: an
     // incident is what the tab is for, and a box that stops halfway down
-    // leaves the rest of the screen to a background nobody is reading. The
-    // earlier content-sized version was right for a panel among panels and
-    // wrong for the subject of the view.
+    // leaves the rest of the screen to a background nobody is reading.
+    let inner = inset(block.inner(area));
+    f.render_widget(block, area);
     // Wrapped here rather than by the paragraph, which restarts every
     // continuation at column 0: an indented remediation step came back flush
     // left, level with the headings.
-    let lines = crate::ui::text::wrap_hanging(lines, usize::from(area.width.saturating_sub(2)));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
+    let wrap = |lines| crate::ui::text::wrap_hanging(lines, usize::from(inner.width));
+    let (head, mut words, measured) = (wrap(head), wrap(words), wrap(lines));
+    let draw = |f: &mut Frame, lines: Vec<Line<'static>>, area| {
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area)
+    };
+    let (top, rest) = crate::ui::widgets::take_top(inner, head.len() as u16 + 1);
+    draw(f, head, top);
+    // The graph takes rows the words leave, never theirs. What was measured
+    // comes after both.
+    let spare = rest.height.saturating_sub(words.len() as u16 + 1);
+    let graph_h = spare.min(*GRAPH_ROWS.end());
+    let rest = match &view.history {
+        Some(h) if graph_h >= *GRAPH_ROWS.start() => {
+            let (graph, rest) = crate::ui::widgets::take_top(rest, graph_h + 1);
+            let graph = Rect {
+                height: graph_h,
+                ..graph
+            };
+            render_history(f, view, h, sev, graph);
+            rest
+        }
+        _ => rest,
+    };
+    words.extend(measured);
+    draw(f, words, rest);
+}
+
+/// The command `Y` copies: the first one the issue offers.
+pub fn copyable(issue: &Issue, capability: Capability) -> Option<&str> {
+    issue
+        .offered_steps(capability)
+        .iter()
+        .find_map(|s| s.command.as_deref())
 }
 
 /// `1 sample` / `2 samples`. English pluralisation, in one place, because
@@ -1783,7 +1942,7 @@ fn check_line(t: &Theme, c: &CheckResult) -> Line<'static> {
         None => format!(" — {}", c.detail),
     };
     Line::from(vec![
-        Span::styled(format!("   {} ", c.glyph()), Style::default().fg(color)),
+        Span::styled(format!("{} ", c.glyph()), Style::default().fg(color)),
         Span::styled(c.name.clone(), Style::default().fg(t.text_secondary)),
         Span::styled(detail, Style::default().fg(t.text_muted)),
     ])
@@ -1909,6 +2068,7 @@ mod tests {
             demo_banner: None,
             running_tests: vec![],
             history: None,
+            graph: Default::default(),
         };
         mutate(&mut view);
 
@@ -1939,7 +2099,7 @@ mod tests {
             screen.contains(&format!("{} beta", first.title)),
             "{screen}"
         );
-        assert!(screen.contains("beta rule: not yet validated"), "{screen}");
+        assert!(screen.contains("beta: not yet validated"), "{screen}");
     }
 
     fn draw_coverage_text(width: u16, selected: usize) -> String {
@@ -2014,7 +2174,7 @@ mod tests {
     #[test]
     fn the_detail_pane_shows_cause_checks_for_the_top_cause() {
         let s = draw(150, 44, |_| {});
-        assert!(s.contains("probable cause"), "{s}");
+        assert!(s.contains("likely cause"), "{s}");
         assert!(s.contains("upstream forwarder"), "{s}");
         assert!(s.contains("✓") || s.contains("✗"), "{s}");
     }
@@ -2038,10 +2198,10 @@ mod tests {
         );
         assert_eq!(
             text(&not_run),
-            "   · alt resolver is fast · not measured · no alternate resolver probe"
+            "· alt resolver is fast · not measured · no alternate resolver probe"
         );
         let ran = CheckResult::fail("icmp_rtt_raised", "icmp rtt raised", "normal at 0.1ms");
-        assert_eq!(text(&ran), "   ✗ icmp rtt raised — normal at 0.1ms");
+        assert_eq!(text(&ran), "✗ icmp rtt raised — normal at 0.1ms");
     }
 
     #[test]
@@ -2049,7 +2209,7 @@ mod tests {
         let (engine, _) = fixture::run();
         for n in 0..engine.primary().len() {
             let s = draw(150, 44, |v| v.selected = n);
-            assert!(s.contains("verify"), "issue {n} has no verify line:\n{s}");
+            assert!(s.contains("closes itself when"), "issue {n}:\n{s}");
         }
     }
 
@@ -2080,6 +2240,21 @@ mod tests {
         assert!(!s.contains("hidden:"), "{s}");
     }
 
+    /// The clause that says what was not judged is whole at every width: on
+    /// the verdict row when it fits, on the row below when it does not.
+    #[test]
+    fn a_note_that_does_not_fit_takes_the_next_row() {
+        let row = || vec![Span::raw("● no issues found"), Span::raw(" · not judged")];
+        let mut wide = row();
+        assert!(note_on_its_own_row(&mut wide, "not judged", 30).is_none());
+        assert_eq!(wide.len(), 2);
+
+        let mut narrow = row();
+        let below = note_on_its_own_row(&mut narrow, "not judged", 29).expect("moved");
+        assert_eq!(below.to_string(), "  not judged");
+        assert_eq!(narrow.len(), 1);
+    }
+
     /// Live, `↵` writes nothing, so neither the footer nor the step offers a
     /// key: the step says what to run instead. Running as root with the
     /// resolver issue open is the case the hint used to lie about.
@@ -2107,6 +2282,7 @@ mod tests {
             demo_banner: None,
             running_tests: vec![],
             history: None,
+            graph: Default::default(),
         };
         let keys = |view: &View| -> Vec<String> {
             footer_hints(view).into_iter().map(|(key, _)| key).collect()
@@ -2115,7 +2291,7 @@ mod tests {
         let s = draw(150, 44, |v| v.selected = dns);
         assert!(s.contains("· switch this session's resolver"), "{s}");
         assert!(!s.contains("1 switch this session's resolver"), "{s}");
-        assert!(s.contains("netwatch does not change resolvers"), "{s}");
+        assert!(s.contains("netwatch does not run it"), "{s}");
 
         view.demo_banner = Some("DEMO".into());
         assert!(keys(&view).contains(&"↵".to_string()), "{:?}", keys(&view));
@@ -2138,38 +2314,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_detail_pane_shows_the_shape_behind_the_headline_number() {
-        // Printing "40 ms" and stopping leaves the reader to imagine the
-        // shape: a spike that has already passed and one still climbing read
-        // identically. The row is only drawn when there are samples to draw.
-        let quiet = draw(120, 40, |_| {});
-        let charted = draw(120, 40, |v| {
-            v.history = Some(MetricHistory {
-                metric: "dns.rtt_p50".into(),
-                samples: vec![1.0, 1.2, 1.1, 40.0, 41.0, 39.0],
-                threshold: Some(5.0),
-                unit: "ms".into(),
-            });
-        });
-        assert!(
-            !quiet.contains("threshold"),
-            "no series, no caption: {quiet}"
-        );
-        assert!(
-            charted.contains("dns.rtt_p50 · threshold 5.0ms · 6 samples · now"),
-            "{charted}"
-        );
-        assert!(
-            charted.chars().any(|c| "▁▂▃▄▅▆▇█".contains(c)),
-            "the row itself is missing: {charted}"
-        );
+    fn history(samples: Vec<(u64, f64)>, opened: u64) -> MetricHistory {
+        MetricHistory {
+            metric: "dns.rtt_p50".into(),
+            at: std::time::Instant::now(),
+            samples: samples.into_iter().map(|(s, v)| (s * 1000, v)).collect(),
+            every: 5,
+            opened,
+            threshold: Some(5.0),
+            unit: "ms".into(),
+        }
     }
 
+    /// Printing "40 ms" and stopping leaves the reader to imagine the shape: a
+    /// spike that has already passed and one still climbing read identically.
     #[test]
-    fn only_the_samples_above_the_threshold_are_coloured() {
-        // The point is which samples crossed, not that any did — so the
-        // colour goes on individual glyphs, not the whole row.
+    fn the_detail_pane_shows_the_shape_behind_the_headline_number() {
+        let samples: Vec<(u64, f64)> = (0..20)
+            .rev()
+            .map(|i| (i * 5, if i > 9 { 1.2 } else { 40.0 }))
+            .collect();
+        let quiet = draw(150, 50, |_| {});
+        assert!(
+            !quiet.contains("▲ opened"),
+            "no readings, no graph: {quiet}"
+        );
+        let drawn = draw(150, 50, |v| v.history = Some(history(samples.clone(), 50)));
+        for text in ["5 ms", "40 ms", "╌╌╌", "▲ opened", "-95s", "now 40 ms"] {
+            assert!(drawn.contains(text), "{text}: {drawn}");
+        }
+        // The words keep their rows where there is no room for both.
+        let short = draw(150, 30, |v| v.history = Some(history(samples.clone(), 50)));
+        assert!(!short.contains("▲ opened"), "{short}");
+        assert!(short.contains("copy command"), "{short}");
+    }
+
+    /// Before the issue opened the readings were ordinary, and are drawn so.
+    /// The window opens on the first reading.
+    #[test]
+    fn the_graph_turns_when_the_issue_opened_and_starts_when_it_was_measured() {
         let (engine, baselines) = fixture::run();
         let theme = crate::theme::by_name("nord");
         let view = View {
@@ -2186,20 +2369,20 @@ mod tests {
             status_is_recovery: false,
             demo_banner: None,
             running_tests: vec![],
-            history: Some(MetricHistory {
-                metric: "dns.rtt_p50".into(),
-                samples: vec![1.0, 1.0, 1.0, 40.0],
-                threshold: Some(5.0),
-                unit: "ms".into(),
-            }),
+            history: None,
+            graph: Default::default(),
         };
-        let issue = view.current().expect("fixture opens issues").clone();
-        let rows = history_rows(view.history.as_ref().unwrap(), &issue, &theme, 60);
-        let spans: Vec<_> = rows[0].spans.iter().skip(1).collect();
-        assert_eq!(spans.len(), 4);
-        let severity = severity_color(issue.severity, &theme);
-        assert_eq!(spans[0].style.fg, Some(theme.text_muted), "below threshold");
-        assert_eq!(spans[3].style.fg, Some(severity), "above threshold");
+        let h = history(vec![(60, 1.0), (55, 1.0), (30, 40.0), (0, 40.0)], 30);
+        let mut terminal = Terminal::new(TestBackend::new(129, 7)).unwrap();
+        terminal
+            .draw(|f| render_history(f, &view, &h, theme.status_error, f.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // All 120 columns for the minute on record, after the gutter.
+        let cell = |ago: u16| &buf[(128 - ago * 2, 5)];
+        assert_ne!(cell(59).symbol(), "╌", "measured from the left edge");
+        assert_eq!(cell(58).fg, theme.neutral());
+        assert_eq!(cell(1).fg, theme.status_error);
     }
 
     /// With learned baselines and nothing open the engine says Incomplete,
@@ -2231,6 +2414,7 @@ mod tests {
                 demo_banner: None,
                 running_tests: vec![],
                 history: None,
+                graph: Default::default(),
             };
             let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
             terminal.draw(|f| render_body(f, &view, f.area())).unwrap();
@@ -2298,6 +2482,7 @@ mod tests {
                     demo_banner: None,
                     running_tests: vec![],
                     history: None,
+                    graph: Default::default(),
                 };
                 let mut terminal = Terminal::new(TestBackend::new(150, 44)).unwrap();
                 terminal.draw(|f| render_body(f, &view, f.area())).unwrap();
@@ -2365,6 +2550,7 @@ mod tests {
             demo_banner: None,
             running_tests: vec![],
             history: None,
+            graph: Default::default(),
         };
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|f| render_body(f, &view, f.area())).unwrap();
@@ -2859,6 +3045,7 @@ mod tests {
                 demo_banner: None,
                 running_tests: vec![],
                 history: None,
+                graph: Default::default(),
             };
             footer_hints(&v)
         };
@@ -2915,6 +3102,7 @@ mod tests {
             demo_banner: None,
             running_tests: vec![],
             history: None,
+            graph: Default::default(),
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal
@@ -2941,16 +3129,16 @@ mod tests {
             &baselines,
         );
         let s = draw_engine(&engine, &baselines, 150, 44, |_| {});
-        assert!(s.contains("since 06:48:10 · stale since 06:51:20"), "{s}");
+        assert!(s.contains("stale since 06:51:20"), "{s}");
     }
 
     #[test]
-    fn a_lone_stale_issue_sizes_the_list_to_its_stale_since() {
+    fn a_lone_stale_issue_has_room_for_its_stale_since() {
         use crate::diagnose::detectors::{GatewayObs, Observations};
         use crate::diagnose::engine::{Engine, FixedClock};
 
         // The gateway outage behind blocked ICMP, alone: its title and
-        // subject are short, so only the when row can size the column.
+        // subject are short, and the stale row still has to fit.
         let clock = std::sync::Arc::new(FixedClock::at("2026-09-03 06:48:10"));
         let engine = Engine::new(Box::new(clock.clone()));
         let mut settings = *engine.settings();
@@ -2976,10 +3164,7 @@ mod tests {
         assert_eq!(engine.primary().len(), 1);
         for width in [120, 150, 200] {
             let s = draw_engine(&engine, &baselines, width, 30, |_| {});
-            assert!(
-                s.contains("since 06:48:10 · stale since 06:48:15"),
-                "{width}: {s}"
-            );
+            assert!(s.contains("stale since 06:48:15"), "{width}: {s}");
         }
     }
 

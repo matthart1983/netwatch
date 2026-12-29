@@ -5,6 +5,9 @@
   Linux, macOS, Windows and FreeBSD.
 </p>
 
+<!-- The translations cover everything above "## Views". tests/readme_translations.rs fails when a command, link or heading here changes and they don't. -->
+<p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a></p>
+
 <p align="center">
   <a href="https://github.com/matthart1983/netwatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/matthart1983/netwatch/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status on main"></a>
   <a href="https://github.com/matthart1983/netwatch/releases/latest"><img src="https://img.shields.io/github/v/release/matthart1983/netwatch" alt="Latest release"></a>
@@ -15,7 +18,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo-dense-light.gif" alt="netwatch's dense view on a light terminal: a mirrored braille throughput graph with download above the axis and upload below, per-interface rates with sparklines, four-hop latency budgets, and a connection table with the selected socket's kernel TCP state" width="900">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/matthart1983/netwatch/main/docs/media/demo-tour.gif">
+    <img src="docs/media/demo-tour-light.gif" alt="A tour of netwatch: traffic and connections on the Dashboard, one program at a time in Processes, a decoded packet, where each program sends data, totals, then Diagnose running a load test on a slow uplink, naming bufferbloat and suggesting a fix, the same moment on the Timeline, and the Dense view" width="900">
+  </picture>
 </p>
 
 <p align="center">
@@ -79,7 +85,7 @@ Packet capture needs elevated access. On Linux, grant `cap_net_raw,cap_bpf,cap_p
 netwatch              # interfaces, connections, config. No privileges.
 sudo netwatch         # works; root containment is limited
 netwatch --lite       # one 80x24 screen
-netwatch --view dense # four boxes, 130x44 or larger
+netwatch --view dense # four boxes, 130x30 or larger
 netwatch --demo       # replay a recorded Diagnose incident, no capture needed
 ```
 
@@ -102,16 +108,16 @@ netwatch geoip update                    # download the offline GeoIP databases
 
 | # | Tab | Shows |
 |---|-----|-------|
-| 1 | Dashboard | Latency tiles, mirrored throughput, the link carrying it, connections rolled up per process |
+| 1 | Dashboard | Health against each baseline, mirrored throughput, the link carrying it, connections per process and remote |
 | 2 | Connections | Every socket with process, PID, state, GeoIP, RTT, retransmits |
-| 3 | Interfaces | Addresses, MTU, rates, errors, drops |
-| 4 | Packets | Live decode, TLS 1.3 and 1.2 decryption, JA4, stream tracking, display filters, PCAPNG and PCAP export |
+| 3 | Interfaces | Addresses, rates against link speed, errors, drops, Wi-Fi signal, and the programs on each |
+| 4 | Packets | Live decode with each finding in words and the conversation as a ladder, TLS 1.3 and 1.2 decryption, JA4, stream tracking, display filters, PCAPNG and PCAP export |
 | 5 | Stats | Protocol breakdown and handshake-timing histogram |
 | 6 | Topology | Machine, gateway, DNS, top hosts, traceroute, how long the connection has been up |
 | 7 | Timeline | Connections by TCP state, with alerts |
-| 8 | Processes | Bandwidth per process |
+| 8 | Processes | Bandwidth, round trip and retransmits per process, with its command, policy and destinations |
 | 9 | Diagnose | Issue, cause, fix, verified close. `report.md` from the same objects |
-| 0 | Egress | Learned destinations, promoted policy, drift |
+| 0 | Egress | Destinations to review, what is allowed and why, the policy lines a key would add |
 
 [Every keybinding](docs/REFERENCE.md#keyboard-controls), [display filters](docs/REFERENCE.md#display-filters), [decoders](docs/REFERENCE.md#deep-packet-inspection), [themes](docs/REFERENCE.md#themes), [configuration](docs/REFERENCE.md#configuration).
 
@@ -123,7 +129,7 @@ netwatch geoip update                    # download the offline GeoIP databases
 |---|---|---|
 | Full | any | The ten tabs above |
 | Lite (`--lite`) | 80x24 | An SSH session to a Pi, or a tmux split |
-| Dense (`--view dense`) | 130x44+ | The hero image: four boxes, braille throughput, kernel TCP detail |
+| Dense (`--view dense`) | 130x30+, best from 130x44 | The hero image: four boxes, braille throughput, kernel TCP detail |
 
 [Why they look like this](docs/DESIGN-0.30.md#8-dense-and-lite).
 

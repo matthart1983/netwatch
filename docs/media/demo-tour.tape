@@ -1,119 +1,97 @@
-# NetWatch — the tour.
+# netwatch, the tour: one real fault, from the Dashboard to the issue Diagnose
+# opens for it. The README's dark demo.
 #
-# Replaces the June recording, which predates the Egress tab and had no tape
-# at all, so it could not be reproduced or corrected.
+# Record with: vhs docs/media/demo-tour.tape
+# Needs Linux, vhs, pasta (from passt), tc, nft, curl, wget and python3, and the
+# release being shown as `netwatch` on PATH. No root. It runs a real upload test
+# to speed.cloudflare.com and downloads about 300 MB.
 #
-# Story, in five beats: NetWatch is useful in five seconds (Dashboard), it
-# names the program behind every socket (Connections), it decodes what is
-# actually on the wire (Packets), it draws the path (Topology), and — the
-# newest and least ordinary — it learns what each program talks to and warns
-# when that changes (Egress).
+# Left out on purpose:
+#   - Topology. Its path is the recording machine's real one, with the address
+#     of its internet provider's gateway.
+#   - Connections. In this user namespace it says eBPF is unavailable.
 #
-# Deliberately NOT shown: TLS 1.3 decryption. That is the hero GIF's job and
-# needs SSLKEYLOGFILE plumbing; duplicating it here would make the tour longer
-# without making it say more. Same for the promote → drift loop, which has its
-# own recording in demo-egress.gif.
+# `Set Theme` is the `ice` palette, as in demo-dense.tape. Width clears 130
+# columns and Height 44 rows, or Dense draws its compact layout.
 #
-# Prereqs learned the hard way:
-#
-#   - Capture starts automatically at launch when BPF is available; `c` on the
-#     Packets tab TOGGLES it, so pressing it here would stop capture mid-tour.
-#     Don't add it back "to show capture starting".
-#
-#   - Traffic must start AFTER netwatch is capturing or the HOST column shows
-#     raw IPs — SNI comes from the ClientHello, and a handshake that predates
-#     capture is unreadable. Hence the delayed generator.
-#
-#   - HOME is redirected to a scratch tree pinning `theme = "terminal"`, so the
-#     colours come from the terminal palette rather than whatever theme the
-#     operator has set. The v0.28.0 take came out in `ocean` for want of this.
-#
-#   - Width has to clear ~130 columns or the tab bar and footer clip, which
-#     reads as a broken render rather than an honest one.
-#
-# NOT CURRENTLY IN THE README. Dropped at v0.30: a ten-tab walkthrough breaks
-# on every chrome change, and the tab table in the README says the same thing
-# in text that cannot go stale. The tape is kept because the prereqs below were
-# expensive to learn — re-record from it if a tour is wanted again, but do it
-# after the chrome has settled, not before.
-#
-# Record with:  vhs docs/media/demo-tour.tape
-# Needs: ./target/release/netwatch, vhs, scripts/demo-lite-traffic.sh.
+# Then re-encode it, as demo-dense.tape explains: vhs writes 25 fps whatever the
+# tape says. Look at every screen for addresses before publishing a take.
 
 Output docs/media/demo-tour.gif
 
 Set Shell "bash"
-Set FontSize 16
-Set Width 1440
-Set Height 760
-Set Theme "Catppuccin Mocha"
-Set TypingSpeed 30ms
-# 14 rather than 18: the Packets tab is a fast-scrolling list, which is the
-# worst case for GIF's palette-per-frame encoding. The June take was 9.2 MB,
-# most of it those frames.
-Set Framerate 14
+Set FontSize 14
+Set Width 1250
+Set Height 930
 Set Padding 10
-
+Set Theme {"name": "cyberdeck ice", "black": "#020406", "red": "#ff5c72", "green": "#7fd6b5", "yellow": "#e0d48a", "blue": "#2f5f8f", "magenta": "#5ec8ff", "cyan": "#c9dcea", "white": "#f2f7fb", "brightBlack": "#6b8199", "brightRed": "#ff93a2", "brightGreen": "#aae5ce", "brightYellow": "#ebe3b1", "brightBlue": "#5f95cc", "brightMagenta": "#95dbff", "brightCyan": "#dbe8f1", "brightWhite": "#ffffff", "background": "#05080d", "foreground": "#c9dcea", "selection": "#22405e", "cursor": "#5ec8ff"}
+Set Framerate 10
 Hide
-Type "export PATH=$PWD/target/release:$PATH"
+Type "clear; ./scripts/demo-tour.sh terminal"
 Enter
-Type "export HOME=$(./scripts/demo-lite-env.sh)"
-Enter
-Type "(sleep 5; ./scripts/demo-lite-traffic.sh >/dev/null 2>&1) &"
-Enter
-Type "clear"
-Enter
+# Five minutes off camera, so the graphs have a history.
+Sleep 305s
 Show
+Sleep 5s
 
-# ── 1. Dashboard — useful in five seconds ──────────────────────────────
-# No flags, no config. Interfaces, aggregate bandwidth, top talkers,
-# gateway and DNS health, latency heatmap.
-Type "netwatch"
-Enter
-Sleep 16s
+# Processes, then the next one down.
+Type "8"
+Sleep 2500ms
+Down
+Sleep 2500ms
 
-# ── 2. Connections — which program opened this socket ──────────────────
-Type "2"
-Sleep 9s
-
-# ── 3. Packets — what is actually on the wire ──────────────────────────
-# Live capture with real L7 decode. Narrow to TLS with a display filter to
-# show the filter language without spending the tour on it.
+# Packets. Enter opens one; it leaves the ring about four seconds later.
 Type "4"
-Sleep 7s
-Type "/"
-Sleep 800ms
-Type "tls"
-Sleep 1500ms
-Enter
-Sleep 8s
-Escape
 Sleep 2s
+Enter
+Sleep 3s
 
-# ── 4. Topology — the path, drawn ──────────────────────────────────────
-# No traceroute here, deliberately. The remote list is rebuilt from live
-# connections every run, so the cursor lands somewhere different each take:
-# one attempt traced 127.0.0.1 (vhs's own loopback — a one-hop route to the
-# machine we are already on), the next landed on a host traceroute could not
-# resolve and the beat recorded an error. Neither is a fair picture of the
-# feature, and there is no way to select a specific remote from a tape.
-# The map is the thing worth showing; traceroute is documented in REFERENCE.
-Type "6"
-Sleep 10s
-
-# ── 5. Egress — what each program talks to ─────────────────────────────
-# The tab no other terminal tool has. Unfold one process to show the
-# destinations behind it: hostname from the ClientHello, port, and the
-# autonomous system.
+# Egress, with one program unfolded.
 Type "0"
-Sleep 8s
+Sleep 2s
 Type " "
-Sleep 9s
+Sleep 3s
 
+# Stats.
+Type "5"
+Sleep 5s
+
+# Diagnose: start the load test from its row in the coverage list, cut the wait,
+# and come back to the issue it opened. Run one only: a second can come in
+# under the limit and contradict the first.
+Hide
+Type "9"
+Sleep 1s
+Type "c"
+Sleep 1s
+Down@60ms 13
+Type "t"
+Sleep 1s
+Show
+Sleep 3s
+Hide
+Sleep 12s
+Type "c"
+Sleep 1s
+Show
+Sleep 8s
+
+# Timeline, with the issue marked.
+Type "7"
+Sleep 5s
+
+# Dense, past Lite, which is drawn for 80x24.
+Hide
+Type "V"
+Sleep 500ms
+Type "V"
+Sleep 2s
+Type "z"
+Sleep 1s
+Show
+Sleep 3s
+Down
+Sleep 4s
+Hide
 Type "q"
 Sleep 1s
-
-Hide
-Type "pkill -f demo-lite-traffic.sh; pkill -f 'curl -s --limit-rate'"
-Enter
-Sleep 500ms

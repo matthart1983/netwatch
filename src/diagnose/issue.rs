@@ -733,8 +733,11 @@ pub struct Step {
     /// Hotkey when netwatch can apply it. `None` for instruct/escalate steps.
     pub key: Option<char>,
     pub text: String,
-    /// Second line: exactly what netwatch would do, or the literal command.
+    /// Second line: what the step does or needs, or the command itself.
     pub detail: String,
+    /// What to paste into a shell, when the step comes down to one command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     pub kind: StepKind,
     pub action: Option<Action>,
     /// netwatch keeps a backup and can put it back.
@@ -744,18 +747,45 @@ pub struct Step {
     pub applied: Option<Applied>,
 }
 
+/// The step that says to do nothing. The Diagnose tab leaves it out: its
+/// "closes itself when" says the same, with the numbers.
+pub const KEEP_WATCHING: &str = "keep watching";
+
 impl Step {
     pub fn instruct(text: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             key: None,
             text: text.into(),
             detail: detail.into(),
+            command: None,
             kind: StepKind::Instruct,
             action: None,
             reversible: false,
             requires: Capability::None,
             applied: None,
         }
+    }
+
+    /// A step that is one command.
+    pub fn run(text: impl Into<String>, command: impl Into<String>) -> Self {
+        let command = command.into();
+        Self::instruct(text, command.clone()).with_command(command)
+    }
+
+    /// Attach the command to paste. An interface can be named anything but
+    /// `/` and a space, so a command holding a character a shell would act on
+    /// is shown in the prose and never offered for copying. `&&` and `|` are
+    /// the ones netwatch writes itself.
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        let command = command.into();
+        let words = command.replace(" && ", " ").replace(" | ", " ");
+        let plain = |c: char| c.is_ascii_alphanumeric() || " ./:@%+=_-".contains(c);
+        if words.chars().all(plain) {
+            self.command = Some(command);
+        } else if self.detail != command {
+            self.detail = format!("{}: {command}", self.detail);
+        }
+        self
     }
 
     pub fn escalate(text: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -776,6 +806,7 @@ impl Step {
             key: Some(key),
             text: text.into(),
             detail: detail.into(),
+            command: None,
             kind: StepKind::Apply,
             action: Some(action),
             reversible: true,

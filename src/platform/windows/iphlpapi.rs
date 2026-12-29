@@ -13,6 +13,7 @@ use super::super::ip_helper::{self, Adapter, IfCounters, IfRow, Route};
 use super::{InterfaceInfo, InterfaceStats};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS, NO_ERROR,
@@ -300,14 +301,15 @@ impl<T> Drop for MibTable<T> {
 
 /// Every row of `GetIfTable2`: counters, alias and flags.
 fn if_rows() -> Result<Vec<IfRow>, u32> {
-    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let mut table = MaybeUninit::<*mut MIB_IF_TABLE2>::zeroed();
     // SAFETY: `table` is a live out-pointer; on success the API stores a
     // table it allocated there, which `MibTable` frees.
-    let rc = unsafe { GetIfTable2(&mut table) };
+    let rc = unsafe { GetIfTable2(table.as_mut_ptr()) };
     if rc != NO_ERROR {
         return Err(rc);
     }
-    let table = MibTable(table);
+    // SAFETY: zeroed above, and the call that succeeded stored its table here.
+    let table = MibTable(unsafe { table.assume_init() });
     // SAFETY: a table GetIfTable2 returned holds `NumEntries` rows from
     // `Table` on; its declared length of 1 is C's flexible-array idiom. The
     // slice is dropped before `table` frees the memory.
@@ -348,13 +350,14 @@ fn counters(r: &MIB_IF_ROW2) -> IfCounters {
 
 /// The routing table from `GetIpForwardTable2`, both families.
 fn routes() -> Result<Vec<Route>, u32> {
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let mut table = MaybeUninit::<*mut MIB_IPFORWARD_TABLE2>::zeroed();
     // SAFETY: as in `if_rows`.
-    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
+    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, table.as_mut_ptr()) };
     if rc != NO_ERROR {
         return Err(rc);
     }
-    let table = MibTable(table);
+    // SAFETY: zeroed above, and the call that succeeded stored its table here.
+    let table = MibTable(unsafe { table.assume_init() });
     // SAFETY: as in `if_rows`, for the route table's rows.
     let rows: &[MIB_IPFORWARD_ROW2] = unsafe {
         std::slice::from_raw_parts(

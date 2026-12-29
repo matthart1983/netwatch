@@ -263,7 +263,7 @@ pub fn observations_with(secs_from_start: u64, resolver_fixed: bool) -> Observat
 struct ClockRef(std::sync::Arc<FixedClock>);
 
 impl Clock for ClockRef {
-    fn now(&self) -> chrono::DateTime<chrono::Local> {
+    fn now(&self) -> jiff::ZonedDateTime {
         self.0.now()
     }
 }
@@ -564,6 +564,38 @@ fn bufferbloat_remote_socket_closes(t: u64) -> Observations {
     obs
 }
 
+/// An upload fills our own uplink's queue from 120 s until it ends at
+/// 300 s. The load test reads 320 ms against 12 ms idle, and the upload's
+/// own socket is over the queueing line too, which is what the remote rule
+/// looks for.
+fn bufferbloat_local_upload(t: u64) -> Observations {
+    let mut obs = quiet_frame();
+    obs.sockets.push(neighbour_socket(t));
+    let upload = SocketObs {
+        local: "10.88.0.2:48210".into(),
+        remote: "203.0.113.20:22".into(),
+        process: Some("scp".into()),
+        ..bloated_socket(t)
+    };
+    match phase(t, &STORY) {
+        Phase::Healthy => obs.sockets.push(SocketObs {
+            rtt_ms: Some(31.0),
+            rttvar_ms: Some(4.0),
+            retrans: Some(0),
+            ..upload
+        }),
+        Phase::Fault => {
+            obs.loaded_rtt_ms = Some(320.0);
+            obs.sockets.push(SocketObs {
+                verdict_age_secs: t - 120,
+                ..upload
+            });
+        }
+        Phase::Clear => {}
+    }
+    obs
+}
+
 /// A backup to a NAS whose daemon stops reading at 120 s; rsync gives up
 /// at 300 s. It is the host's only socket, so once it closes the sampler
 /// lists none and says so, as it does live.
@@ -617,10 +649,12 @@ fn zero_window_socket_closes(t: u64) -> Observations {
 /// The local stamp `secs` after [`WINDOW_START`], for the times a collector
 /// writes into its own results.
 fn wall_clock(secs: u64) -> String {
-    let start = chrono::NaiveDateTime::parse_from_str(WINDOW_START, "%Y-%m-%d %H:%M:%S")
+    let start = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", WINDOW_START)
         .expect("WINDOW_START is a stamp");
-    (start + chrono::Duration::seconds(secs as i64))
-        .format("%Y-%m-%d %H:%M:%S")
+    start
+        .checked_add(jiff::SignedDuration::from_secs(secs as i64))
+        .expect("a fixture's seconds are small")
+        .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
 
@@ -1116,6 +1150,7 @@ pub fn scenarios() -> Vec<Scenario> {
             420,
             bufferbloat_remote_socket_closes,
         ),
+        Scenario::live("bufferbloat-local-upload", 420, bufferbloat_local_upload),
         Scenario::live("zero-window-socket-closes", 420, zero_window_socket_closes),
         // A minute past the close.
         Scenario::live("path-rtt-spike", 600, path_rtt_spike),
@@ -1233,7 +1268,7 @@ pub fn record(scenario: &Scenario) -> Episode {
         engine.observe_live_at(&obs, &base, &times, now);
         let ended = rec.record(Tick {
             at: SCENARIO_UNIX_START + t as f64,
-            ts: format_ts(clock.now()),
+            ts: format_ts(&clock.now()),
             now,
             obs: &obs,
             times: &times,
@@ -1253,7 +1288,7 @@ pub fn record(scenario: &Scenario) -> Episode {
         clock.advance_secs(1);
     }
     let mut ep = rec
-        .flush(&engine, &format_ts(clock.now()))
+        .flush(&engine, &format_ts(&clock.now()))
         .expect("a quiet sample starts on the first frame");
     ep.id = scenario.id.into();
     ep
@@ -1312,6 +1347,32 @@ mod tests {
         // And its evidence survives — suppression hides a finding from the
         // list, it does not throw the measurement away.
         assert!(spike.evidence.iter().any(|e| e.metric == "path.rtt"));
+    }
+
+    /// The upload's own socket trips the remote rule too. The local issue
+    /// has it as a consequence, and the decisions file lists primary issues
+    /// only, so this is where that suppression is pinned.
+    #[test]
+    fn a_full_uplink_files_the_uploads_socket_under_it() {
+        let mut suppressed = vec![];
+        super::super::episode::drive(&synthetic("bufferbloat-local-upload").unwrap(), |step| {
+            let find = |rule: &str| {
+                step.engine
+                    .issues()
+                    .iter()
+                    .find(|i| i.rule == rule && i.state.is_open())
+            };
+            if let Some(remote) = find("tcp.bufferbloat_remote") {
+                let local = find("tcp.bufferbloat_local").expect("the local issue outlasts it");
+                assert_eq!(remote.suppressed_by.as_deref(), Some(local.id.as_str()));
+                suppressed.push(step.index);
+            }
+        });
+        // Open 30 s after the local issue, and never on its own.
+        assert_eq!(
+            (suppressed.first(), suppressed.last()),
+            (Some(&152), Some(&359))
+        );
     }
 
     #[test]

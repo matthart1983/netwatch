@@ -257,7 +257,7 @@ impl App {
         self.diagnose.sampler = sampler;
 
         let now = std::time::Instant::now();
-        let wall = chrono::Local::now();
+        let wall = jiff::ZonedDateTime::now();
         self.collect_diagnose_tests(now);
         // User actions since the last tick belong to this frame: replay
         // applies them before evaluating it, which is when they took effect.
@@ -331,7 +331,7 @@ impl App {
         let _ = self.diagnose.baselines.save(&path);
         // An incident still in progress at quit is worth keeping; write it
         // synchronously, since the process is about to exit.
-        let ts = crate::diagnose::engine::format_ts(chrono::Local::now());
+        let ts = crate::diagnose::engine::format_ts(&jiff::ZonedDateTime::now());
         if let (Some(recorder), Some(dir)) = (
             self.diagnose.recorder.as_mut(),
             self.diagnose.episode_dir.as_ref(),
@@ -604,7 +604,7 @@ impl App {
             issue: episode::issue_key(issue),
             cause: cause.to_string(),
             source: episode::LabelSource::User,
-            ts: crate::diagnose::engine::format_ts(chrono::Local::now()),
+            ts: crate::diagnose::engine::format_ts(&jiff::ZonedDateTime::now()),
             note: None,
         };
         if self
@@ -635,7 +635,7 @@ impl App {
         readings: &[crate::diagnose::live::Reading],
         events: Vec<crate::diagnose::engine::EngineEvent>,
         now: std::time::Instant,
-        wall: chrono::DateTime<chrono::Local>,
+        wall: jiff::ZonedDateTime,
     ) {
         use crate::diagnose::episode;
         let Some(dir) = self.diagnose.episode_dir.clone() else {
@@ -645,7 +645,7 @@ impl App {
             self.diagnose.recorder = None;
             return;
         }
-        let at = wall.timestamp_micros() as f64 / 1e6;
+        let at = wall.timestamp().as_microsecond() as f64 / 1e6;
         let soak = self.diagnose.soak;
         let recorder = self.diagnose.recorder.get_or_insert_with(|| {
             let recorder = episode::Recorder::new(
@@ -663,7 +663,7 @@ impl App {
         });
         let finished = recorder.record(episode::Tick {
             at,
-            ts: crate::diagnose::engine::format_ts(wall),
+            ts: crate::diagnose::engine::format_ts(&wall),
             now,
             obs: observations,
             times: &self.diagnose.sampler.completed,
@@ -818,7 +818,9 @@ pub fn export_diagnose_report(app: &mut App) {
         return;
     }
     let report = build_diagnose_report(app);
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let stamp = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d_%H%M%S")
+        .to_string();
     let dir = export_dir().join(format!("netwatch_diagnose_{stamp}"));
 
     let write = || -> std::io::Result<()> {
@@ -858,7 +860,9 @@ pub fn build_diagnose_report(app: &App) -> crate::diagnose::report::Report {
         .collect();
     if let Some(reason) = app.diagnose.journal.recovery_notice() {
         timeline.push(crate::diagnose::report::TimelineEvent {
-            at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            at: jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             kind: "recovery_status".into(),
             text: reason.to_string(),
         });
@@ -872,9 +876,15 @@ pub fn build_diagnose_report(app: &App) -> crate::diagnose::report::Report {
 
     crate::diagnose::report::Report {
         coverage: app.diagnose.engine.coverage().clone(),
-        generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        window_start: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        window_end: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        generated_at: jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        window_start: jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        window_end: jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
         environment: crate::diagnose::report::Environment {
             host: cfg.hostname.clone(),
             iface: app.capture_interface.clone(),

@@ -90,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The stills render from a recorded engine, which carries no
             // live probe history to chart.
             history: None,
+            graph: Default::default(),
         };
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT))?;
         terminal.draw(|f| render_body(f, &view, f.area()))?;

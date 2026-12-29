@@ -122,7 +122,7 @@ fn main() -> Result<()> {
             &app.diagnose.baselines,
             &app.health_prober.status(),
             t,
-            netwatch::diagnose::engine::format_ts(chrono::Local::now()),
+            netwatch::diagnose::engine::format_ts(&jiff::ZonedDateTime::now()),
         );
         if opts.jsonl {
             println!("{}", serde_json::to_string(&snap)?);

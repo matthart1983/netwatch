@@ -14,7 +14,7 @@ use crate::collectors::geo::epoch_date;
 use crate::config::NetwatchConfig;
 use crate::sandbox::{worker, Mode, SandboxPaths};
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Datelike, Utc};
+use jiff::Timestamp;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -134,7 +134,7 @@ pub fn command(city: bool) -> Result<()> {
 
     let agent = crate::http::agent();
     let mut over_https = |url: &str, since: Option<SystemTime>| fetch(agent, true, url, since);
-    run(city, &dir, Utc::now(), &mut over_https, &config)
+    run(city, &dir, Timestamp::now(), &mut over_https, &config)
 }
 
 /// Update each database in turn and report on them. One that fails does not
@@ -142,7 +142,7 @@ pub fn command(city: bool) -> Result<()> {
 fn run(
     city: bool,
     dir: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
     fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
     config: &NetwatchConfig,
 ) -> Result<()> {
@@ -251,7 +251,7 @@ fn partial_of(path: &Path) -> PathBuf {
 
 fn describe(path: &Path, checked: &Checked) -> String {
     let built = epoch_date(checked.build_epoch)
-        .map_or_else(|| "?".into(), |at| at.format("%Y-%m-%d").to_string());
+        .map_or_else(|| "?".into(), |at| at.strftime("%Y-%m-%d").to_string());
     format!(
         "{} ({}, built {built})",
         path.display(),
@@ -264,7 +264,7 @@ fn describe(path: &Path, checked: &Checked) -> String {
 fn update_one(
     db: Database,
     dir: &Path,
-    now: DateTime<Utc>,
+    now: Timestamp,
     fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
 ) -> Result<Outcome> {
     let path = dir.join(db.file_name());
@@ -284,7 +284,7 @@ fn update_one(
     let held = present
         .as_ref()
         .and_then(|checked| epoch_date(checked.build_epoch))
-        .map(|built| built.format("%Y-%m").to_string());
+        .map(|built| built.strftime("%Y-%m").to_string());
 
     let months = [month(now), previous_month(now)];
     for month in &months {
@@ -322,14 +322,15 @@ fn update_one(
     )
 }
 
-fn month(now: DateTime<Utc>) -> String {
-    now.format("%Y-%m").to_string()
+fn month(now: Timestamp) -> String {
+    now.strftime("%Y-%m").to_string()
 }
 
-fn previous_month(now: DateTime<Utc>) -> String {
-    match now.month() {
-        1 => format!("{}-12", now.year() - 1),
-        month => format!("{}-{:02}", now.year(), month - 1),
+fn previous_month(now: Timestamp) -> String {
+    let today = jiff::tz::Offset::UTC.to_datetime(now).date();
+    match today.month() {
+        1 => format!("{}-12", today.year() - 1),
+        month => format!("{}-{:02}", today.year(), month - 1),
     }
 }
 
@@ -380,9 +381,9 @@ fn fetch(
     let last_modified = headers
         .get("Last-Modified")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| DateTime::parse_from_rfc2822(value).ok())
+        .and_then(|value| jiff::fmt::rfc2822::parse(value).ok())
         .and_then(|at| {
-            let secs = u64::try_from(at.timestamp()).ok()?;
+            let secs = u64::try_from(at.timestamp().as_second()).ok()?;
             UNIX_EPOCH.checked_add(Duration::from_secs(secs))
         });
     let gzip = response
@@ -396,12 +397,12 @@ fn fetch(
     })
 }
 
-/// A file's mtime as an HTTP date, or `None` where chrono cannot represent it:
-/// some filesystems hold a date its `From<SystemTime>` panics on.
+/// A file's mtime as an HTTP date, or `None` for one out of range: some
+/// filesystems hold a date no calendar reaches.
 fn http_date(at: SystemTime) -> Option<String> {
     let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let at = epoch_date(secs)?;
-    Some(at.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+    Some(at.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
 /// Run `work` on a `geoip-update` worker and return what it returned. Strict
@@ -430,7 +431,7 @@ fn install(
     path: &Path,
     gzip: &[u8],
     last_modified: Option<SystemTime>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Checked> {
     let bytes = gunzip(gzip)?;
     let checked = validate(db, &bytes, now)?;
@@ -457,13 +458,13 @@ fn gunzip(gzip: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_and_validate(db: Database, path: &Path, now: DateTime<Utc>) -> Result<Checked> {
+fn read_and_validate(db: Database, path: &Path, now: Timestamp) -> Result<Checked> {
     let bytes = crate::collectors::geo::read_database(path, MAX_DECOMPRESSED)?;
     validate(db, &bytes, now)
 }
 
 /// Is this the database that was asked for, recent, and able to answer?
-fn validate(db: Database, bytes: &[u8], now: DateTime<Utc>) -> Result<Checked> {
+fn validate(db: Database, bytes: &[u8], now: Timestamp) -> Result<Checked> {
     debug_assert_eq!(std::thread::current().name(), Some("geoip-update"));
     use crate::ui::sanitize::display_owned;
     let reader = maxminddb::Reader::from_source(bytes).context("not a MaxMind database")?;
@@ -475,7 +476,7 @@ fn validate(db: Database, bytes: &[u8], now: DateTime<Utc>) -> Result<Checked> {
             display_owned(metadata.database_type.clone())
         );
     }
-    match SystemTime::from(now).duration_since(metadata.build_time()?) {
+    match crate::timefmt::system_time(now).duration_since(metadata.build_time()?) {
         Ok(age) if age > MAX_BUILD_AGE => {
             bail!("built {} days ago", age.as_secs() / 86_400)
         }
@@ -549,12 +550,19 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::collectors::geo::test_db;
-    use chrono::TimeZone;
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
 
-    fn at(year: i32, month: u32, day: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(year, month, day, 12, 0, 0).unwrap()
+    fn at(year: i16, month: i8, day: i8) -> Timestamp {
+        utc(year, month, day, 12, 0, 0)
+    }
+
+    fn utc(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
+        jiff::civil::date(year, month, day)
+            .at(hour, minute, second, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
     }
 
     fn gz(bytes: &[u8]) -> Vec<u8> {
@@ -563,11 +571,11 @@ mod tests {
         encoder.finish().unwrap()
     }
 
-    fn built(now: DateTime<Utc>, days_ago: i64) -> u64 {
-        (now.timestamp() - days_ago * 86_400) as u64
+    fn built(now: Timestamp, days_ago: i64) -> u64 {
+        (now.as_second() - days_ago * 86_400) as u64
     }
 
-    fn country(now: DateTime<Utc>) -> Vec<u8> {
+    fn country(now: Timestamp) -> Vec<u8> {
         test_db::city("DBIP-Country-Lite", built(now, 10))
     }
 
@@ -722,7 +730,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), old);
     }
 
-    /// A date this far out fits `SystemTime` but not chrono. It is a file that
+    /// A date this far out fits `SystemTime` but no calendar date. It is a file that
     /// fails its checks, not a panic on the worker.
     #[test]
     fn an_out_of_range_build_epoch_is_rejected() {
@@ -739,10 +747,10 @@ mod tests {
         }
     }
 
-    /// Some filesystems keep an mtime chrono cannot represent, and chrono's
-    /// conversion panicked on the main thread for it.
+    /// Some filesystems keep an mtime no date library can represent, and an
+    /// unchecked conversion panicked on the main thread for it.
     #[test]
-    fn an_mtime_chrono_cannot_represent_is_not_sent() {
+    fn an_mtime_out_of_range_is_not_sent() {
         assert_eq!(
             http_date(UNIX_EPOCH + Duration::from_secs(1_790_818_572)).as_deref(),
             Some("Thu, 01 Oct 2026 01:36:12 GMT")
@@ -887,12 +895,15 @@ mod tests {
         update_one(Database::Country, &dir.0, now, &mut |_: &str, _| {
             Ok(Fetched::Body {
                 gzip: gz(&country(now)),
-                last_modified: Some(served.into()),
+                last_modified: Some(crate::timefmt::system_time(served)),
             })
         })
         .unwrap();
         let meta = std::fs::metadata(dir.file(Database::Country)).unwrap();
-        assert_eq!(meta.modified().unwrap(), SystemTime::from(served));
+        assert_eq!(
+            meta.modified().unwrap(),
+            crate::timefmt::system_time(served)
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -909,13 +920,13 @@ mod tests {
         update_one(Database::Country, &dir.0, now, &mut |_: &str, _| {
             Ok(Fetched::Body {
                 gzip: gz(&db),
-                last_modified: Some(served.into()),
+                last_modified: Some(crate::timefmt::system_time(served)),
             })
         })
         .unwrap();
         let before = std::fs::read(dir.file(Database::Country)).unwrap();
         let outcome = update_one(Database::Country, &dir.0, now, &mut |_: &str, since| {
-            assert_eq!(since, Some(served.into()));
+            assert_eq!(since, Some(crate::timefmt::system_time(served)));
             Ok(Fetched::NotModified)
         })
         .unwrap();
@@ -934,14 +945,14 @@ mod tests {
         let dir = TestDir::new();
         let now = at(2026, 11, 21);
         let path = dir.file(Database::Country);
-        let october = Utc.with_ymd_and_hms(2026, 10, 1, 1, 36, 12).unwrap();
+        let october = utc(2026, 10, 1, 1, 36, 12);
         std::fs::write(
             &path,
-            test_db::city("DBIP-Country-Lite", october.timestamp() as u64),
+            test_db::city("DBIP-Country-Lite", october.as_second() as u64),
         )
         .unwrap();
         // As `cp` leaves it: written yesterday, so later than November's file.
-        let rewritten = SystemTime::from(at(2026, 11, 20));
+        let rewritten = crate::timefmt::system_time(at(2026, 11, 20));
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -978,13 +989,13 @@ mod tests {
         let dir = TestDir::new();
         let now = at(2026, 11, 1);
         let path = dir.file(Database::Country);
-        let october = Utc.with_ymd_and_hms(2026, 10, 1, 1, 36, 12).unwrap();
+        let october = utc(2026, 10, 1, 1, 36, 12);
         std::fs::write(
             &path,
-            test_db::city("DBIP-Country-Lite", october.timestamp() as u64),
+            test_db::city("DBIP-Country-Lite", october.as_second() as u64),
         )
         .unwrap();
-        let served = SystemTime::from(at(2026, 10, 1));
+        let served = crate::timefmt::system_time(at(2026, 10, 1));
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -1017,10 +1028,10 @@ mod tests {
     fn a_file_older_than_both_months_is_never_asked_conditionally() {
         let dir = TestDir::new();
         let now = at(2026, 11, 1);
-        let september = Utc.with_ymd_and_hms(2026, 9, 1, 1, 32, 45).unwrap();
+        let september = utc(2026, 9, 1, 1, 32, 45);
         std::fs::write(
             dir.file(Database::Country),
-            test_db::city("DBIP-Country-Lite", september.timestamp() as u64),
+            test_db::city("DBIP-Country-Lite", september.as_second() as u64),
         )
         .unwrap();
         let mut asked = Vec::new();
@@ -1044,10 +1055,10 @@ mod tests {
         let dir = TestDir::new();
         let now = at(2026, 11, 21);
         // Built in October, so November goes out with no date.
-        let october = Utc.with_ymd_and_hms(2026, 10, 1, 1, 36, 12).unwrap();
+        let october = utc(2026, 10, 1, 1, 36, 12);
         std::fs::write(
             dir.file(Database::Country),
-            test_db::city("DBIP-Country-Lite", october.timestamp() as u64),
+            test_db::city("DBIP-Country-Lite", october.as_second() as u64),
         )
         .unwrap();
         let error = update_one(Database::Country, &dir.0, now, &mut |_: &str, _| {
@@ -1206,7 +1217,7 @@ mod tests {
             "HTTP/1.1 304 Not Modified\r\nLast-Modified: Thu, 01 Oct 2026 06:29:26 GMT",
             b"",
         ));
-        let since = SystemTime::from(Utc.with_ymd_and_hms(2026, 10, 1, 6, 29, 26).unwrap());
+        let since = crate::timefmt::system_time(utc(2026, 10, 1, 6, 29, 26));
         let fetched = fetch(crate::http::agent(), false, &url, Some(since)).unwrap();
         assert!(matches!(fetched, Fetched::NotModified), "{fetched:?}");
         let head = server.join().unwrap().to_lowercase();

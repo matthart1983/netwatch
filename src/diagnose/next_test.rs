@@ -246,8 +246,8 @@ pub fn latest_runs<'a>(issue: &'a Issue, now: &str) -> Vec<&'a TestRun> {
     let now = super::engine::parse_ts(now);
     let mut latest: BTreeMap<&str, &TestRun> = BTreeMap::new();
     for run in &issue.tests {
-        let fresh = match (now, super::engine::parse_ts(&run.at)) {
-            (Some(now), Some(at)) => (now - at).num_seconds() <= VALID_SECS,
+        let fresh = match (&now, super::engine::parse_ts(&run.at)) {
+            (Some(now), Some(at)) => now.duration_since(&at).as_secs() <= VALID_SECS,
             _ => true,
         };
         if !fresh {
@@ -792,7 +792,7 @@ fn end_to_end_loss(ctx: &Context) -> Result3 {
             ("total", Some(total as f64)),
             (
                 "loss_pct",
-                (total > 0).then(|| lost as f64 / total as f64 * 100.0),
+                (total > 0).then_some(lost as f64 / total as f64 * 100.0),
             ),
         ]),
     )
@@ -1202,7 +1202,7 @@ impl Runner {
         crate::sandbox::worker::spawn("diagnose-test", move || {
             PROBE_CANCEL.with(|slot| *slot.borrow_mut() = cancel);
             let mut run = run(&test, &ctx, || {
-                super::engine::format_ts(chrono::Local::now())
+                super::engine::format_ts(&jiff::ZonedDateTime::now())
             });
             run.after_action = after_action;
             let _ = tx.send((issue, run));

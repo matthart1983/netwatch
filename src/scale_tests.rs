@@ -237,7 +237,7 @@ impl Times {
 struct Host {
     app: App,
     rows: Vec<Connection>,
-    /// Whether each publish carries a kernel TCP dump, as in the Dense view.
+    /// Whether each publish carries a kernel TCP dump, as in a running app.
     kernel: bool,
     published: Instant,
 }
@@ -264,7 +264,7 @@ impl Host {
         host
     }
 
-    /// Add what the Dense view's kernel dump and the diagnose pass after it
+    /// Add what the kernel dump and the diagnose pass after it
     /// leave: TCP state for every established flow, and socket verdicts.
     fn with_kernel_flows(mut self) -> Self {
         self.kernel = true;
@@ -504,7 +504,7 @@ fn ten_thousand_rows_render_true_count() {
     let listed: Vec<RowKey> = rows
         .iter()
         .map(|r| match r {
-            ConnRow::Conn { conn } => row_key(conn),
+            ConnRow::Conn { conn, .. } => row_key(conn),
             ConnRow::Parent { .. } => panic!("a group header under group: none"),
         })
         .collect();
@@ -692,8 +692,44 @@ fn scale_connections_frames() {
         host.app.ui.show_geo = false;
         let samples = host.frames(iterations(n));
         report.record("frame/connections/capped", n, samples, CONNECTIONS_FRAME);
+
+        // With the kernel's TCP state, every row also has a verdict to look up.
+        let mut host = Host::new(n).with_kernel_flows();
+        for (case, tab) in [
+            ("frame/connections/verdicts", Tab::Connections),
+            ("frame/processes/verdicts", Tab::Processes),
+        ] {
+            host.app.ui.current_tab = tab;
+            let samples = host.frames(iterations(n));
+            report.record(case, n, samples, CONNECTIONS_FRAME);
+        }
     }
     report.finish();
+}
+
+/// Fill the packet ring with segments of 50 TCP flows.
+fn fill_packet_ring(app: &App) {
+    use crate::collectors::packets::RING_CAPACITY;
+    for i in 0..RING_CAPACITY as u32 {
+        let (flow, step) = (i % 50, i / 50);
+        let payload = [b'a'; 64];
+        let mut f = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+        f.extend_from_slice(&[0x45, 0, 0, 104, 0, 0, 0, 0, 64, 6, 0, 0]);
+        f.extend_from_slice(&[192, 0, 2, 20, 198, 51, 100, flow as u8]);
+        f.extend_from_slice(&(40_000 + flow as u16).to_be_bytes());
+        f.extend_from_slice(&5555u16.to_be_bytes());
+        // Every fifth segment repeats the one before it.
+        let seq = 1 + (step - u32::from(step % 5 == 4)) * 64;
+        f.extend_from_slice(&seq.to_be_bytes());
+        let flags = if step == 99 && flow.is_multiple_of(10) {
+            0x04
+        } else {
+            0x18
+        };
+        f.extend_from_slice(&[0, 0, 0, 1, 0x50, flags, 0xfa, 0xf0, 0, 0, 0, 0]);
+        f.extend_from_slice(&payload);
+        app.packet_collector.ingest_frame_for_test(&f).unwrap();
+    }
 }
 
 #[test]
@@ -706,17 +742,37 @@ fn scale_view_frames() {
             ("frame/dashboard", Tab::Dashboard, DASHBOARD_FRAME),
             ("frame/topology", Tab::Topology, TOPOLOGY_FRAME),
             ("frame/timeline", Tab::Timeline, TIMELINE_FRAME),
+            ("frame/processes", Tab::Processes, DASHBOARD_FRAME),
+            ("frame/interfaces", Tab::Interfaces, DASHBOARD_FRAME),
+            ("frame/egress", Tab::Egress, DASHBOARD_FRAME),
         ] {
             host.app.ui.current_tab = tab;
             let samples = host.frames(iterations(n));
             report.record(case, n, samples, budget);
         }
-        // Only the Dense view asks the kernel for TCP state, and the verdicts
-        // that come of it show on the Dashboard too.
+        // A full ring, whatever the connection count, with one segment in
+        // five resent and one flow in ten reset. `x` looks for resends once
+        // more for each reading of the list.
+        fill_packet_ring(&host.app);
+        host.app.ui.current_tab = Tab::Packets;
+        host.app.ui.scroll.packet_selected =
+            host.app.packet_collector.get_packets().last().map(|p| p.id);
+        for (case, findings_only) in [("frame/packets", false), ("frame/packets/findings", true)] {
+            host.app.ui.packet_expert_only = findings_only;
+            let samples = host.frames(iterations(n));
+            report.record(case, n, samples, DASHBOARD_FRAME);
+        }
+        host.app.ui.packet_expert_only = false;
+        // With the kernel's TCP state and the verdicts that come of it.
         let mut host = host.with_kernel_flows();
         host.app.ui.current_tab = Tab::Dashboard;
         let samples = host.frames(iterations(n));
         report.record("frame/dashboard/verdicts", n, samples, DASHBOARD_FRAME);
+        // Counted, so that the tab has a range to add up.
+        host.app.observe_range_stats(Instant::now());
+        host.app.ui.current_tab = Tab::Stats;
+        let samples = host.frames(iterations(n));
+        report.record("frame/stats", n, samples, DASHBOARD_FRAME);
         host.app.ui.view_mode = ViewMode::Dense;
         let samples = host.frames(iterations(n));
         report.record("frame/dense", n, samples, DENSE_FRAME);
@@ -768,6 +824,18 @@ fn scale_tick_consumers() {
             samples.push(started.elapsed());
         }
         report.record("tick/churn", n, samples, TICK_CONSUMERS);
+
+        // What the Stats tab's ranges add to a tick that has a new kernel dump.
+        let mut host = Host::new(n).with_kernel_flows();
+        let samples = (0..iterations(n))
+            .map(|_| {
+                host.publish();
+                let started = Instant::now();
+                host.app.observe_range_stats(started);
+                started.elapsed()
+            })
+            .collect();
+        report.show("tick/range_stats", n, samples);
 
         // With a capture running, each poll is also kept for PCAPNG annotations.
         let mut host = Host::new(n).with_capture();
@@ -874,6 +942,31 @@ fn scale_poll_real_sockets() {
             "the poll missed some of this test's sockets"
         );
         report.record("poll/update", n, samples, POLL);
+
+        // The kernel TCP dump of the same sockets, which has its own worker.
+        let tcp = crate::collectors::tcp_info::TcpInfoCollector::new();
+        let samples: Vec<Duration> = (0..iters)
+            .map(|_| {
+                let before = tcp.timed_snapshot().1;
+                let started = Instant::now();
+                tcp.update();
+                while tcp.timed_snapshot().1 == before {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(60),
+                        "the dump never finished: {:?}",
+                        tcp.outcome()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let elapsed = started.elapsed();
+                // The dump publishes before it clears its busy flag, and an
+                // update in that gap would be dropped.
+                std::thread::sleep(Duration::from_millis(5));
+                elapsed
+            })
+            .collect();
+        assert!(tcp.snapshot().len() >= 2 * pairs);
+        report.show("poll/tcp_info", n, samples);
 
         // Reset rather than close, so the next size does not start with this
         // one's sockets in TIME_WAIT.

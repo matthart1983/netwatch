@@ -60,6 +60,7 @@ pub mod schemas;
 pub mod sort;
 pub mod state;
 pub mod theme;
+pub mod timefmt;
 pub mod ui;
 pub mod uptime;
 

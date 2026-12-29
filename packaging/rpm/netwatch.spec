@@ -12,9 +12,9 @@
 # below 1.0.0 and allows, where it allows no hyphen). scripts/release.sh writes
 # both. `spec_version_matches_the_crate` in tests/packaging.rs fails the build
 # if they drift.
-%global upstream 1.0.0
+%global upstream 1.1.0
 Name:           netwatch
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Real-time network diagnostics in your terminal
 
@@ -100,6 +100,27 @@ MSG
 %{_unitdir}/%{name}.service
 
 %changelog
+* Fri Dec 25 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0-1
+- every tab redesigned, colour that means health, and tick or smooth graphs
+
+* Fri Dec 25 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.4-1
+- the fourth 1.1 release candidate: Stats history gives back the memory it no longer needs
+
+* Fri Dec 25 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.3-1
+- the third 1.1 release candidate: steady graphs on Stats, Timeline and Egress
+
+* Thu Dec 24 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.2-1
+- the second 1.1 release candidate: graphs and process names stay on screen while paused
+
+* Thu Dec 24 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.1.0~rc.1-1
+- a release candidate: every tab redesigned, colour that means health, and tick or smooth graphs
+
+* Sun Dec 06 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.0.2-1
+- 1.0.1 republished: yanked pin-project-lite replaced, chrono to jiff, dependency updates
+
+* Sun Dec 06 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.0.1-1
+- sudo on macOS keeps to root's home, doctor capture_access, dependency updates
+
 * Thu Nov 19 2026 Matt Hartley <matthew.t.hartley@gmail.com> - 1.0.0-1
 - Diagnose with rule maturity and earned verdicts, DNS and interface rule repairs, CIDR packet filters
 

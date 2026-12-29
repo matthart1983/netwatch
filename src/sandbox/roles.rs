@@ -108,6 +108,7 @@ mod tests {
         ("connections", Role::Parser, false),
         ("tcp-info", Role::Parser, false),
         ("traffic", Role::Parser, false),
+        ("pulse", Role::Parser, false),
         ("process-cpu", Role::Parser, false),
         ("terminal", Role::Parser, false),
         ("logging", Role::Parser, false),

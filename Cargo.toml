@@ -1,6 +1,6 @@
 [package]
 name = "netwatch-tui"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 # Minimum supported Rust version, checked by CI's msrv job. Raised only in a
 # minor release, and named in the changelog when it is. Today's floor is
@@ -48,7 +48,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 anyhow = "1"
-chrono = "0.4"
+jiff = "1.1"
 pcap = "2"
 # Deep packet inspection: TLS ClientHello / SNI extraction (rusticata / Suricata folks)
 # and HTTP request line parsing. Both small, well-maintained, permissive-licensed.
@@ -97,7 +97,7 @@ unicode-width = "=0.2.2"
 # ui::text cuts strings between the graphemes ratatui lays out, so a name is
 # never split inside an emoji sequence. Already in the tree through ratatui.
 unicode-segmentation = "1"
-maxminddb = "0.32"
+maxminddb = "0.33"
 # Used for QUIC Initial decryption (RFC 9001): HKDF-Expand-Label, AES-128-GCM
 # AEAD, and AES-128-ECB header protection via `ring::aead::quic`. Already in
 # the tree as a transitive dep of rustls; pinning explicitly so the QUIC
@@ -118,7 +118,7 @@ mimalloc = { version = "0.1", default-features = false }
 # `EbpfError::UnsupportedPlatform` and we fall back to lsof/ss
 # attribution. The Linux runtime path also gracefully falls back when
 # the BPF object is missing or CAP_BPF/CAP_PERFMON aren't granted.
-netwatch-sdk = { version = "0.4.0", features = ["ebpf"], optional = true }
+netwatch-sdk = { version = "0.5.0", features = ["ebpf"], optional = true }
 # File-only structured logging. The TUI owns stdout/stderr in alternate-screen
 # mode, so logs must never go to the terminal — they land in a daily-rotated
 # file under the user's cache dir. Default level is WARN; users can override
@@ -179,7 +179,7 @@ harness = false
 embed-manifest = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["net", "ioctl", "hostname", "uio", "poll", "user"] }
+nix = { version = "0.32", features = ["net", "ioctl", "hostname", "uio", "poll", "user", "fs"] }
 # The TUI's shutdown deadline waits for signals on a thread of its own.
 # crossterm already depends on it, so nothing new is compiled.
 signal-hook = "0.4"
@@ -190,12 +190,12 @@ signal-hook = "0.4"
 # later versions' borrow-or-share failed deny.toml's licence list; `cargo deny
 # check` passes with it now.
 [dev-dependencies]
-jsonschema = { version = "=0.61.1", default-features = false }
+jsonschema = { version = "=0.65.0", default-features = false }
 
 # The terminal-restore tests run netwatch on a pty (`term`) and signal it
 # (`signal`). Same crate as above, so nothing new is compiled.
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", features = ["term", "signal"] }
+nix = { version = "0.32", features = ["term", "signal"] }
 
 # Phase 1 sandbox (Linux): drop CAP_NET_RAW / CAP_BPF / CAP_PERFMON after
 # pcap + eBPF are up, then restrict via Landlock: filesystem, plus TCP deny on
@@ -208,10 +208,10 @@ landlock = "0.4.7"
 caps = "0.5"
 # prctl(PR_SET_THP_DISABLE) at startup (platform::disable_transparent_huge_pages).
 # The same nix as above, so nothing new is compiled.
-nix = { version = "0.31", features = ["process"] }
+nix = { version = "0.32", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

@@ -155,7 +155,7 @@ fn build_dense_help_lines(theme: &Theme) -> Vec<Line<'static>> {
     lines.push(section_header(theme, "NOTES"));
     lines.push(key_line(theme, "RTT", "From captured TCP handshakes only"));
     lines.push(key_line(theme, "cwnd", "Kernel TCP state; Linux + macOS"));
-    lines.push(key_line(theme, "size", "Needs 130×44, then grows to fit"));
+    lines.push(key_line(theme, "size", "Needs 130×30, best from 130×44"));
 
     lines
 }
@@ -235,7 +235,7 @@ const FULL_HELP: &[Section] = &[
             ),
             (
                 "V / v",
-                "Cycle view: full → lite → dense (dense needs 130×44)",
+                "Cycle view: full → lite → dense (dense needs 130×30)",
             ),
             ("L (shift)", "Switch to the Lite view"),
             ("R (shift)", "Arm/disarm flight recorder"),
@@ -248,6 +248,7 @@ const FULL_HELP: &[Section] = &[
                 "Promote observed egress baseline → egress-policy.toml (warn on drift)",
             ),
             (",", "Open settings menu (←→ / h/l to cycle theme)"),
+            ("C (shift)", "How to turn capture on, when it was refused"),
             (
                 "M (shift)",
                 "Memory overlay: sizes of the bounded collections",
@@ -310,6 +311,8 @@ const FULL_HELP: &[Section] = &[
         keys: &[
             ("↑↓ / j/k", "Select interface"),
             ("f", "Cycle the list: active / all / wifi / vpn / idle"),
+            ("t", "Throughput scale: linear or log"),
+            ("↵", "List the connections from its address"),
         ],
     },
     Section {
@@ -327,9 +330,9 @@ const FULL_HELP: &[Section] = &[
             ("y", "Copy the selected packet's details"),
             ("w", "Preview and export the shown packets (PCAPNG or PCAP)"),
             ("f", "Toggle auto-follow"),
-            ("x", "Show only expert findings (warnings and errors)"),
-            ("n", "Jump to next expert finding"),
-            ("N (shift)", "Jump to previous expert finding"),
+            ("x", "Show only findings (warnings, errors and resends)"),
+            ("n", "Jump to next finding"),
+            ("N (shift)", "Jump to previous finding"),
             ("m", "Toggle bookmark on selected packet"),
             ("] / [", "Jump to next/previous bookmark"),
             ("X (shift)", "Clear all captured packets and bookmarks"),
@@ -361,30 +364,32 @@ const FULL_HELP: &[Section] = &[
     Section {
         title: "STATS (Tab 5)",
         scope: Scope::Tab(Tab::Stats),
-        keys: &[
-            ("↑↓ / j/k", "Scroll protocol list"),
-            ("t", "Cycle range: 1m / 5m / 15m / 1h / 24h / session"),
-        ],
+        keys: &[("t", "Cycle range: 1m / 5m / 15m / 1h / 24h / session")],
     },
     Section {
         title: "TOPOLOGY (Tab 6)",
         scope: Scope::Tab(Tab::Topology),
         keys: &[
-            ("↑↓ / j/k", "Scroll topology view"),
-            ("Enter", "Jump to Connections tab"),
-            ("T (shift)", "Traceroute to selected remote host"),
-            ("Esc", "Close traceroute overlay"),
+            ("↑↓ / j/k", "Select a host: remotes, then LAN peers"),
+            ("Enter", "Open Connections on the selected host"),
+            ("T (shift)", "Trace the path to the selected host"),
+            ("Esc", "Clear the trace"),
         ],
     },
     Section {
         title: "TIMELINE (Tab 7)",
         scope: Scope::Tab(Tab::Timeline),
         keys: &[
-            ("↑↓ / j/k", "Scroll connection list"),
+            ("↑↓ / j/k", "Select an event; the cursor goes to its time"),
+            (
+                "← / →",
+                "Move the cursor: each metric before and after that moment",
+            ),
+            ("Esc", "Put the cursor back on now"),
             ("t", "Cycle time window (1m/5m/15m/30m/1h)"),
             (
                 "f",
-                "Cycle events: all / crit / warn / conn / dns / rtt / iface",
+                "Cycle events: notable / all / crit / warn / conn / dns / rtt / iface",
             ),
             ("Enter", "Jump to Connections tab"),
         ],
@@ -394,6 +399,12 @@ const FULL_HELP: &[Section] = &[
         scope: Scope::Tab(Tab::Processes),
         keys: &[
             ("↑↓ / j/k", "Scroll process list"),
+            (
+                "space",
+                "Fold/expand the pids of the program under the cursor (or click it)",
+            ),
+            ("z", "Fold/expand every program"),
+            ("↵", "List its connections"),
             ("e", "Export connections to JSON + CSV"),
         ],
     },
@@ -414,6 +425,7 @@ const FULL_HELP: &[Section] = &[
             ("o", "Toggle the report preview"),
             ("e", "Export report.md + report.json"),
             ("y", "Copy the one-line summary"),
+            ("Y", "Copy the fix's command"),
             ("i", "Regenerate the AI narrative (when enabled)"),
         ],
     },
@@ -443,11 +455,11 @@ const FULL_HELP: &[Section] = &[
                 "Sort picker (volume / active / process / last seen / risk) · S reverses",
             ),
             ("/", "Filter by process or destination"),
-            ("d", "Toggle destination detail pane"),
+            ("d", "Show or hide the detail and what allowing it changes"),
             ("H (shift)", "Include processes seen in earlier sessions"),
             (
                 "Enter",
-                "Add selected process to policy (from its observed baseline)",
+                "Allow what is selected: one destination, or all a process has done",
             ),
             ("P (shift)", "Add every observed process"),
             (
@@ -457,17 +469,11 @@ const FULL_HELP: &[Section] = &[
             ("z", "Fold/expand every process"),
             ("e", "Export baseline to NDJSON"),
             ("", ""),
-            ("✓ sni / ✓ ip", "Matched a declared name or address"),
+            ("to review", "Not covered by the policy, with the reason"),
+            ("name / address", "Allowed by a name or address in the rule"),
             (
-                "~ asn",
-                "Admitted by autonomous system — broad, not one endpoint",
-            ),
-            ("? ech", "Name encrypted (ECH) — cannot judge"),
-            ("✗ drift", "Outside the allowlist"),
-            ("— no rule", "Process undeclared — nothing was checked"),
-            (
-                "✗ undeclared",
-                "No rule, under strict = true — the absence is the finding",
+                "network only",
+                "Allowed by who runs the network, so broad, not one endpoint",
             ),
             ("", ""),
             (

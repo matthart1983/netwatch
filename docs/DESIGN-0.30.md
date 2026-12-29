@@ -136,14 +136,15 @@ is one too many to learn.
 
 - Rounded corners, one-cell border, dim border colour throughout.
 - **Badge**: a panel that summarises another tab carries **that tab's key** in
-  an inverse chip at the start of the title — so the dashboard's connections
+  the key colour at the start of the title — so the dashboard's connections
   box wears `2`, its health box `9`, its timeline box `7`. The number is a
   promise about what pressing it does, and it is read from the tab bar's own
   labels so a renumbered tab renumbers every badge pointing at it.
   A panel with nowhere to go carries no badge. Per-screen ordinals are not
   allowed: `1`, `2`, `3` in reading order looks like a shortcut and is not one
   — pressing `3` on the third box jumped to Topology.
-- Title in accent, bold, lowercase.
+- Title in primary text, bold, lowercase. The accent is kept for keys, badges
+  and the cursor, so it always means "press this" or "you are here".
 - Right-aligned metadata in the same border row, muted: counts, windows,
   units, provenance. Context, never a heading.
 - The focused panel takes the accent on its border. That is the only
@@ -187,14 +188,16 @@ Three vocabularies. Nothing borrows across them.
 | Role | Use | Never |
 |---|---|---|
 | **status** green / amber / red | health only — a value against its threshold | a row dot, a series, an accent |
-| **series** rx cyan / tx violet | direction of data | status |
-| **ui** accent cyan, key-hint blue, muted slate | chrome, keys, labels | status |
+| **series** rx blue / tx violet | direction of data | status |
+| **ui** accent and key-hint cyan, muted slate | chrome, keys, labels | status |
 
 Rules that follow from it:
 
 - Nothing is green unless it is healthy. `0%` loss is green; `0 B` transferred
   is muted.
-- The active tab is a raised ground with accent text, not amber.
+- The active tab is a chip in the accent, not amber.
+- A protocol, a process or a share bar has no health, so it takes the neutral
+  text colour. So does an rtt track until a Diagnose rule for it opens.
 - Hotkeys are the key-hint colour, which is not the warning colour.
 - Red means *abnormal against a baseline*. `out of order 438` in red with no
   baseline, as v0.29 drew it, means nothing.
@@ -267,6 +270,22 @@ Flattening it deletes the vocabulary and paints every nominal hop amber.
 - Scale toggle: linear / log, key `t` or `l`, current state named in the panel
   metadata (`t scale log`).
 - Peak and mean in the panel metadata, not overlaid on the plot.
+- A plot is a function of time, not a list of samples: a `Trace` slides a
+  window (`Stretch`) over `Signal`s, and `graph::motion` paints it as it stands
+  at each frame. A column shows the largest reading in its stretch, averaged
+  over the last second or two, so none moves faster than its full height in
+  that time. A reading may arrive late but must not change what is already
+  drawn: say how late with `read_every`. Time comes from `App::graph_now`.
+- Two modes, `graph updates` in the settings. `tick`, the default, takes one
+  step per sample and nothing moves in between, key presses included. `smooth`
+  is the above. A plot must work in both.
+- In `tick` a window has its full length from the start and a sample comes in at
+  the right edge, a column or half of one. In `smooth` a window starts short and
+  grows (`App::graph_span`), so a plot is full-width
+  from the first seconds. Label it with what it covers now, not with its limit.
+- What marks a moment on a plot moves with it: draw it with `motion::over`,
+  and change colour from a moment on with `GraphOpts::turning`.
+- Give a plot all the rows its panel has. No fixed caps.
 - A steady flow must not render as a solid wall. If autoscaling to peak
   produces one, the scale is wrong, not the data.
 
@@ -281,7 +300,9 @@ ramp: the series colour itself, at full strength.
 (`0.1  1  10  100  300ms`) and the percentiles written beneath as text.
 
 **Timeline tracks** stack one metric per row against a single time axis, with
-event markers under it (`▲ 06:44 path change`) and a cursor.
+event markers under it (`▲ path change`) and a cursor. A track is neutral until
+a Diagnose issue on it opens and takes that issue's colour from there on. The
+zero line runs the whole width, before the first sample too.
 
 ---
 
@@ -320,11 +341,14 @@ event markers under it (`▲ 06:44 path change`) and a cursor.
 
 Each entry lists the panels in badge order.
 
-**1 dashboard** — hero row of five stat cards (gateway rtt, dns rtt, internet
-rtt, loss, retrans), each titled in its own border, with value, unit, inline
-sparkline and a baseline line. Then `1 throughput` (mirrored graph) beside `2 health` (per-target rows
-with sparklines, then the findings as prose). Then `3 connections` (top rows,
-sorted by concern, verdict column). Then `4 timeline` (stacked tracks).
+**1 dashboard** — `health`, one strip of five cells (gateway, dns, internet,
+loss, retrans): the reading and a word for it on one row, a graph and the
+baseline under them. Below 27 columns a cell stacks. Then `3 throughput`, the
+mirrored graph, marked where the worst open
+issue began. Then `2 connections`, grouped by process with a row per remote:
+trouble first with a line that explains it, groups opened while there are rows
+to fill, and closing, unowned and loopback sockets folded last. Beside it
+`3 interfaces` over `7 timeline`, whose tracks and events take the rest.
 
 **2 connections** — `1 connections` table: process, remote, app, state, rx/s,
 tx/s, rtt, retr, age, verdict, rtt 60s. Detail row beneath: `2` the socket's
@@ -402,16 +426,20 @@ No render exists. Derived from §1–§6 and `netwatch-diagnose-v2.html`.
   "in what order", which is the argument the cause ranking rests on. The close
   of a remediated issue lands here, so the log does not stop one beat before
   the payoff.
-- `2 <issue title>` — the detail pane, badge and severity-tinted border, four
-  headings in the order the report uses: **issue** (evidence, samples, window,
-  scope), **probable cause** (ranked, each with its passed checks written out),
-  **recommended remediation** (numbered apply steps with their keys, then
-  instruct steps, then escalate), **verify** (the condition that closes it).
-  Consequences of this issue are listed last under `explained by this issue`.
+- `2 <issue title>` — the detail pane, badge and severity-tinted border. It
+  reads top to bottom as the questions a reader has: **what it means** (one
+  sentence, then the scope), the readings against the line the issue closes on
+  with the moment it opened, **likely cause** and what counts against the
+  others, **fix** (numbered, a command on a row of its own with `Y copy
+  command`), and **closes itself when**, with how long that has held. Metric
+  names, the rule and its version come last, under **measured**.
+  Consequences of this issue follow under `explained by this issue`.
+- Time before the first reading is the zero line, one dot high, like a zero.
 - The rule catalogue is reference, not a finding. It belongs behind `?`, or in
   the space the issue list genuinely does not need — never larger than the
   issue list, and never with every line ellipsised.
-- Footer: `↑↓ issue  ↵ apply  a ack  m mute  o report  e export  y copy`.
+- Footer: `↑↓ issue  ↵ apply  a ack  m mute  o report  e export  y copy`. `Y`
+  copies the command and is named beside it, not here.
 
 ---
 
@@ -461,8 +489,26 @@ key and runs it through the ordinary key handler. `src/layout_tests.rs` draws
 every tab at 80×24 through 200×55 and asserts the tab digits, `? help`, whole
 table headers and a non-empty dashboard.
 
+**Built after 1.0 (2026-12).** 7 timeline as §7 has it. 6 topology with one path
+rather than a row per target: the chain and the hop table in one panel, the time
+each stretch adds, and the conclusion in prose, over the remotes, the LAN peers
+and the selected host. 5 stats with the counters in one panel, each against the
+range before it, and the round-trip distribution beside throughput; protocols
+are not nested under their transport. netwatch keeps one trace at a time, so there is no
+superseded hop, and percentiles would be of three probes.
+
+1 dashboard as §7 has it. 9 diagnose as §9 has it. A refused capture is one line
+beside the verdict, and `C` has the commands. 0 egress is two lists, what the policy does
+not cover and what it does, over the selected destination and the policy lines that
+allowing it adds; there is no deny action, since netwatch never blocks. 8 processes is the
+table over the selected program and its graphs, with no cgroup, thread or descriptor count. 3 interfaces is the
+table over the selected interface, its mirrored throughput and, on Wi-Fi, its signal; Linux
+does not say how fast a radio's link is, so that column is blank there. 4 packets is the list,
+with the gap and a finding in words, over the selected packet in one panel (what it did, its
+layers, its bytes) and its stream as a ladder between two lifelines, under what came of it.
+
 **Not built.** Per-column selection chips (§3.2). The mirrored/labelled graph contract on
-tabs other than Dashboard (§4). The per-tab layouts in §7 for tabs 2, 3, 5, 6,
-7, 8 and 0. Expert analysis for retransmission ordinals, SACK ranges, DNS
+tabs other than Dashboard (§4). The per-tab layouts in §7 for tab 2. Expert analysis for SACK ranges, DNS
 truncation and RTO (§7, `4 packets`) — the column and its navigation exist, the
-classifier does not yet produce those four findings.
+classifier does not yet produce those findings. A resend names the packet it repeats, with no
+count of how many times it has been sent.

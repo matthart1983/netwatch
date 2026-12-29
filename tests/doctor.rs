@@ -321,7 +321,7 @@ impl Fixture {
         snapshot.get("geoip_db").clone()
     }
 }
-/// A date that fits `SystemTime` but not chrono made doctor exit 101.
+/// A date that fits `SystemTime` but no calendar date made doctor exit 101.
 #[test]
 fn an_out_of_range_build_epoch_is_unreadable_and_not_a_panic() {
     use netwatch::runtime::capabilities::State;

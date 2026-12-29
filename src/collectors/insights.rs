@@ -399,7 +399,7 @@ fn analysis_loop(
         let prompt = snapshot.to_prompt();
         match call_ollama(model, endpoint, &prompt) {
             Ok(response) => {
-                let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+                let timestamp = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
                 // Build the new insight list off the latest snapshot, then
                 // publish — keeps readers off our write path.
                 let mut next: Vec<Insight> =

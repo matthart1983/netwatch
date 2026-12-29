@@ -61,9 +61,8 @@ and an expiry never counts as a recovery.
 An issue whose evidence has only stopped arriving stays open and shows
 "stale since" and the time it stopped. A gateway that cannot be probed because
 ICMP is blocked is the usual case. From this host it looks the same as a
-gateway that is down. The socket collector refreshes only in the Dense view
-and under `netwatch diagnose run`, so in the Full and Lite views a socket issue
-goes stale instead of expiring.
+gateway that is down. A socket issue goes stale the same way when the kernel's
+TCP state cannot be read.
 
 Muting an issue (`m`) quiets it for an hour and does not close it. It leaves
 the issue list and the verdict, which says how many it left out ("1 muted"),

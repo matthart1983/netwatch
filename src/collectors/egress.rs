@@ -125,8 +125,9 @@ pub struct EgressDest {
     /// than a misleading 0 B.
     pub bytes_out: u64,
     pub bytes_in: u64,
-    /// Recent per-tick outbound bytes, newest last, for the inline
-    /// sparkline. Bounded to `ACTIVITY_SAMPLES`. Deliberately not persisted
+    /// Recent outbound bytes, one sample a refresh since it was first seen
+    /// this session, zeros included, newest last, for the inline sparkline.
+    /// Bounded to `ACTIVITY_SAMPLES`. Deliberately not persisted
     /// — it is a live-session signal, and restoring one would be a lie
     /// about what is happening now.
     pub activity: VecDeque<u64>,
@@ -379,6 +380,21 @@ impl EgressProfiler {
             .map(|t| now.duration_since(t).as_secs_f64().clamp(0.0, 5.0))
             .unwrap_or(0.0);
         self.last_observe = Some(now);
+        // One sample a refresh for every destination, whether or not it has a
+        // connection now: the graph takes them to be evenly spaced.
+        for dest in self
+            .profiles
+            .values_mut()
+            .flat_map(|p| p.dests.values_mut())
+        {
+            if dest.activity.is_empty() {
+                continue;
+            }
+            dest.activity.push_back(0);
+            while dest.activity.len() > ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES {
+                dest.activity.pop_front();
+            }
+        }
         for conn in connections {
             let Some(process) = conn.process_name.as_deref() else {
                 continue;
@@ -742,6 +758,40 @@ impl EgressProfiler {
         self.profiles.get(process).map(rule_from_profile)
     }
 
+    /// The rule that allows one destination and leaves the rest of the
+    /// process's traffic to be reviewed on its own.
+    ///
+    /// An empty list means "any", so a list the declared rule leaves empty
+    /// stays empty: adding this destination's port to a rule that allows every
+    /// port would have allowed that one port only.
+    pub fn promote_dest(&self, process: &str, dest: &EgressDest) -> ProcessRule {
+        let one = EgressProfile {
+            process: process.to_string(),
+            dests: HashMap::from([((String::new(), dest.port), dest.clone())]),
+            last_seen: dest.last_seen,
+        };
+        let mut rule = rule_from_profile(&one);
+        if let Some(declared) = self.declared_rule(process) {
+            if declared.allow_ports.is_empty() {
+                rule.allow_ports.clear();
+            }
+            if declared.allow_sni.is_empty()
+                && declared.allow_asn.is_empty()
+                && declared.allow_ip.is_empty()
+            {
+                rule.allow_sni.clear();
+                rule.allow_asn.clear();
+                rule.allow_ip.clear();
+            }
+        }
+        rule
+    }
+
+    /// How many programs the policy has a rule for.
+    pub fn rule_count(&self) -> usize {
+        self.policy.as_ref().map_or(0, |p| p.process.len())
+    }
+
     /// The currently-declared rule for a process, if any (for promote diffs).
     pub fn declared_rule(&self, process: &str) -> Option<&ProcessRule> {
         self.policy.as_ref()?.process.get(process)
@@ -751,6 +801,18 @@ impl EgressProfiler {
     /// `observe` so the join/key/eviction logic is testable without the geo
     /// resolver. The destination identity prefers the most specific name we
     /// have: SNI, then ASN org, then the raw IP.
+    #[cfg(test)]
+    pub(crate) fn record_for_test(
+        &mut self,
+        process: &str,
+        ip: &str,
+        port: u16,
+        sni: Option<String>,
+        now: SystemTime,
+    ) {
+        self.record(process, ip, port, sni, None, now);
+    }
+
     /// Test-facing shorthand for `record_flow` with `ech: false`.
     #[cfg(test)]
     fn record(
@@ -975,9 +1037,10 @@ impl EgressProfiler {
             }
             dest.bytes_out = dest.bytes_out.saturating_add(bytes_out);
             dest.bytes_in = dest.bytes_in.saturating_add(bytes_in);
-            dest.activity.push_back(bytes_out);
-            while dest.activity.len() > ACTIVITY_SAMPLES {
-                dest.activity.pop_front();
+            // Into this refresh's sample, which other connections share.
+            match dest.activity.back_mut() {
+                Some(sample) => *sample = sample.saturating_add(bytes_out),
+                None => dest.activity.push_back(bytes_out),
             }
             // Backfill a name/ASN that wasn't resolved on first sight (SNI
             // appears once the ClientHello is parsed; ASN once geo resolves).
@@ -3203,6 +3266,63 @@ block = {
     }
 
     #[test]
+    fn allowing_one_destination_never_narrows_the_rule() {
+        let mut p = EgressProfiler::new();
+        let now = SystemTime::now();
+        p.record(
+            "curl",
+            "192.0.2.1",
+            443,
+            Some("a.example".into()),
+            None,
+            now,
+        );
+        p.record(
+            "curl",
+            "192.0.2.2",
+            8443,
+            Some("b.example".into()),
+            None,
+            now,
+        );
+        let dest = |p: &EgressProfiler, port| {
+            p.profiles["curl"]
+                .dests
+                .values()
+                .find(|d| d.port == port)
+                .unwrap()
+                .clone()
+        };
+        let b = dest(&p, 8443);
+
+        // No rule: this name and port, not the other destination.
+        let rule = p.promote_dest("curl", &b);
+        assert_eq!(rule.allow_sni, ["b.example"]);
+        assert_eq!(rule.allow_ports, [8443]);
+
+        let mut declare = |rule: ProcessRule| {
+            let mut policy = EgressPolicy::default();
+            policy.process.insert("curl".into(), rule);
+            p.set_policy(Some(policy));
+            p.promote_dest("curl", &b)
+        };
+        // Any port is allowed already, and naming one would forbid the rest.
+        let rule = declare(ProcessRule {
+            allow_sni: vec!["a.example".into()],
+            ..Default::default()
+        });
+        assert_eq!(rule.allow_sni, ["b.example"]);
+        assert!(rule.allow_ports.is_empty());
+        // Any name is allowed already: only the port was in the way.
+        let rule = declare(ProcessRule {
+            allow_ports: vec![443],
+            ..Default::default()
+        });
+        assert!(rule.allow_sni.is_empty() && rule.allow_ip.is_empty());
+        assert_eq!(rule.allow_ports, [8443]);
+    }
+
+    #[test]
     fn rule_diff_reports_additions() {
         let new = ProcessRule {
             allow_sni: vec!["a.com".into(), "b.com".into()],
@@ -4003,7 +4123,50 @@ ip = ["203.0.113.0/24"]
         let d = snap[0].dests.values().next().unwrap();
         assert_eq!(d.bytes_out, 150);
         assert_eq!(d.bytes_in, 15);
-        assert_eq!(d.activity.len(), 2, "one activity sample per observation");
+        assert_eq!(d.activity, [150], "two flows of one refresh share a sample");
+    }
+
+    /// Only refreshes with an open connection left a sample, so bursts with
+    /// quiet between them were drawn as one block.
+    #[test]
+    fn activity_has_a_sample_for_every_refresh() {
+        use crate::collectors::connections::Connection;
+        let open = |port: u16| Connection {
+            protocol: "TCP".into(),
+            local_addr: format!("192.168.1.10:{port}"),
+            remote_addr: "203.0.113.50:443".into(),
+            state: "ESTABLISHED".into(),
+            pid: Some(1),
+            process_name: Some("curl".into()),
+            handshake_rtt_us: None,
+            rx_rate: None,
+            tx_rate: Some(1e12),
+            attribution: Default::default(),
+            evidence: Default::default(),
+            app_protocol: None,
+            retransmits: 0,
+            out_of_order: 0,
+        };
+        let geo = crate::collectors::geo::GeoCache::new();
+        let mut p = EgressProfiler::new();
+        let busy = [open(5000), open(5001)];
+        for conns in [&busy[..], &busy[..], &[], &[], &busy[..1], &[]] {
+            p.observe(conns, &geo);
+        }
+        let activity = |p: &EgressProfiler| {
+            let snap = p.snapshot();
+            snap[0].dests.values().next().unwrap().activity.clone()
+        };
+        let sent: Vec<bool> = activity(&p).iter().map(|b| *b > 0).collect();
+        // The first look has no time behind it to turn a rate into bytes.
+        assert_eq!(sent, [false, true, false, false, true, false]);
+        for _ in 0..100 {
+            p.observe(&[], &geo);
+        }
+        assert_eq!(
+            activity(&p).len(),
+            ACTIVITY_SAMPLES + crate::app::SPARE_SAMPLES
+        );
     }
 
     fn sni(h: &str) -> Option<String> {

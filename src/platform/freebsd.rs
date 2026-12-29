@@ -120,15 +120,22 @@ struct GetifaddrsFlags {
 
 fn up_interfaces_from_getifaddrs() -> GetifaddrsFlags {
     use std::ffi::CStr;
+    use std::mem::MaybeUninit;
 
     let mut out = GetifaddrsFlags {
         names: Vec::new(),
         up: HashSet::new(),
     };
-    let mut ifap: *mut nix::libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` fills `ifap` with an owned list we free below;
-    // every pointer is null-checked before it is read.
-    if unsafe { nix::libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+    let mut ifap = MaybeUninit::<*mut nix::libc::ifaddrs>::zeroed();
+    // SAFETY: `ifap` is a live out-pointer; `getifaddrs` fills it with an
+    // owned list we free below.
+    if unsafe { nix::libc::getifaddrs(ifap.as_mut_ptr()) } != 0 {
+        return out;
+    }
+    // SAFETY: zeroed above, so this is a valid pointer value, null unless
+    // `getifaddrs` stored one. Null is checked before any read.
+    let ifap = unsafe { ifap.assume_init() };
+    if ifap.is_null() {
         return out;
     }
     let mut cur = ifap;
@@ -146,7 +153,7 @@ fn up_interfaces_from_getifaddrs() -> GetifaddrsFlags {
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        if (entry.ifa_flags as u32) & (nix::libc::IFF_UP as u32) != 0 {
+        if entry.ifa_flags & (nix::libc::IFF_UP as u32) != 0 {
             out.up.insert(name.clone());
         }
         if !out.names.contains(&name) {

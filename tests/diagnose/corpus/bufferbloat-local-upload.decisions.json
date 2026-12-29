@@ -1,0 +1,13 @@
+{
+  "episode": "bufferbloat-local-upload",
+  "frames": 421,
+  "issues": [
+    {
+      "key": "tcp.bufferbloat_local|host",
+      "opened": "2026-09-03 06:46:02",
+      "closed": "2026-09-03 06:50:00",
+      "top_cause": "tcp.bufferbloat_local/no_aqm_upstream",
+      "close_reason": "auto-closed"
+    }
+  ]
+}

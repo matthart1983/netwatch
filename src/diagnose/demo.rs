@@ -107,6 +107,25 @@ impl DemoDriver {
         }
     }
 
+    /// The replay's readings of `metric` so far, as seconds before now and the
+    /// value, and how long ago `since` was. `None` for a metric the scenario
+    /// does not vary.
+    pub fn history(&self, metric: &str, since: &str) -> Option<(Vec<(u64, f64)>, u64)> {
+        if metric != "dns.rtt_p50" {
+            return None;
+        }
+        let samples = (0..=self.t)
+            .filter_map(|t| {
+                let fixed = self.fixed_at.is_some_and(|at| t >= at);
+                let dns = fixture::observations_with(t, fixed).dns?;
+                Some((self.t - t, dns.rtt_p50_ms?))
+            })
+            .collect();
+        let since = super::engine::parse_ts(since)?;
+        let opened = self.clock.now().duration_since(&since).as_secs();
+        Some((samples, u64::try_from(opened).ok()?))
+    }
+
     pub fn finished(&self) -> bool {
         self.t >= DEMO_END
     }
@@ -124,7 +143,7 @@ impl DemoDriver {
                 self.resolver_fixed = true;
                 self.fixed_at = Some(self.t);
                 Applied::Yes {
-                    at: super::engine::format_ts(self.clock.now()),
+                    at: super::engine::format_ts(&self.clock.now()),
                     before: fixture::RESOLVER.to_string(),
                     after: addr.clone(),
                 }
@@ -163,7 +182,7 @@ impl DemoDriver {
 struct ClockRef(Arc<FixedClock>);
 
 impl Clock for ClockRef {
-    fn now(&self) -> chrono::DateTime<chrono::Local> {
+    fn now(&self) -> jiff::ZonedDateTime {
         self.0.now()
     }
 }

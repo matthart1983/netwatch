@@ -92,7 +92,7 @@ fn five_rules_recover_recur_and_replay_with_distinct_samples() {
         }
         if let Some(ep) = rec.record(Tick {
             at: 1_790_000_000.0 + t as f64,
-            ts: netwatch::diagnose::engine::format_ts(clock.now()),
+            ts: netwatch::diagnose::engine::format_ts(&clock.now()),
             now,
             obs: &obs,
             times: &times,
@@ -105,7 +105,10 @@ fn five_rules_recover_recur_and_replay_with_distinct_samples() {
         }
         clock.advance_secs(1);
     }
-    if let Some(ep) = rec.flush(&engine, &netwatch::diagnose::engine::format_ts(clock.now())) {
+    if let Some(ep) = rec.flush(
+        &engine,
+        &netwatch::diagnose::engine::format_ts(&clock.now()),
+    ) {
         episodes.push(ep);
     }
     assert!(!episodes.is_empty());

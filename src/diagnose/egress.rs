@@ -609,7 +609,7 @@ mod tests {
             }
             let now = origin + Duration::from_secs(t);
             let obs = Observations {
-                now: super::super::engine::format_ts(clock.now()),
+                now: super::super::engine::format_ts(&clock.now()),
                 egress: Some(egress),
                 ..Default::default()
             };
@@ -665,14 +665,14 @@ mod tests {
             "vanished flows close after the hold, including no-subject coverage"
         );
         let ep = recorder
-            .flush(&engine, &super::super::engine::format_ts(clock.now()))
+            .flush(&engine, &super::super::engine::format_ts(&clock.now()))
             .unwrap();
         let replay = episode::replay(&ep);
         assert!(replay.matches(), "{:?}", replay.divergences);
         let safe = export::Redactor::new(b"test").episode(&ep);
         let text = serde_json::to_string(&safe).unwrap();
-        for secret in ["private-tool", "secret-service.internal"] {
-            assert!(!text.contains(secret), "{secret} leaked");
+        for name in ["private-tool", "secret-service.internal"] {
+            assert!(!text.contains(name), "{name} leaked");
         }
         let replay = episode::replay(&safe);
         assert!(replay.matches(), "{:?}", replay.divergences);
