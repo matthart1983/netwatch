@@ -381,6 +381,30 @@ describes both kinds of line.
 allow_sni   = ["*.google.com", "*.gstatic.com"]   # exact or *.wildcard (incl. apex)
 allow_ports = [443]
 
+### OpenSnitch rule export (`--unstable`)
+
+`netwatch egress export-opensnitch --unstable` translates a reviewed
+`egress-policy.toml` into OpenSnitch JSON rule files (`--out <DIR>` is
+optional when `--dry-run` is passed).
+
+- **Default-deny requirement**: Exported `allow` rules assume OpenSnitch is
+  configured with a default-deny fallback for unmatched traffic. When a process
+  rule defines no allow filters (`allow_sni`, `allow_ip`, and `allow_ports` all
+  empty—for example, `[process.firefox.block]` on its own), the exporter emits
+  a process-scoped `allow` rule so the process is not cut off under
+  default-deny.
+- **SNI vs. DNS/IP visibility**: Hostname rules match TLS SNI on observed TLS
+  handshakes and do not intercept plain-text or non-SNI traffic, raw IP
+  connections, or DNS lookups on their own. Wildcard entries like
+  `*.example.com` expand to a case-insensitive regex matching both subdomains
+  and the apex domain.
+- **List semantics, ASN rejection, and stale files**: Because OpenSnitch
+  evaluates `list` operators as logical `AND`, multi-entry lists emit separate
+  rules (or a `^(80|443)$` `dest.port` regex for multiple allowed ports). ASN
+  entries fail export rather than widening rules, policy load warnings block
+  output, and writing to `--out` removes stale `netwatch-*.json` files not
+  emitted in the current run.
+
 [process.node]
 allow_asn = ["Cloudflare, Inc."]                  # fallback when a flow has no SNI
 allow_ip  = ["203.0.113.9"]                        # for a raw-IP dest with no name at all

@@ -41,7 +41,7 @@ pub struct Run {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressExportOpenSnitch {
-    pub out: std::path::PathBuf,
+    pub out: Option<std::path::PathBuf>,
     pub policy: Option<std::path::PathBuf>,
     pub process_paths: Vec<(String, String)>,
     pub allow_name_regex: bool,
@@ -81,7 +81,7 @@ const OPTIONS: &[(&str, bool, &str)] = &[
 /// because units and scripts use it, and goes in 2.0.
 pub const API_KEY_DEPRECATION: &str = "--api-key is deprecated and will go in 2.0, because any user on this host can read the key with ps. Set NETWATCH_API_KEY instead.";
 pub fn help() -> String {
-    let mut text = format!("netwatch {}\n\nUsage: netwatch [OPTIONS] | daemon [OPTIONS]\n       netwatch doctor [--json] [--check-capture] [--interface NAME]\n       netwatch diagnose run [--target NAME] [--budget 30s] [--format json]\n       netwatch diagnose coverage [--json] [--seconds 1..120] [--test CHECK] [--doc [PATH]]\n       netwatch diagnose episodes [DIR]\n       netwatch diagnose corpus --unstable [--only ID] [DIR]\n       netwatch diagnose replay --unstable [--json] <FILE|DIR>...\n       netwatch diagnose features --unstable [--out FILE] [--schema FILE] <FILE|DIR>...\n       netwatch diagnose export [--since DAYS] [--out FILE] [--dry-run] [DIR]\n       netwatch egress export-opensnitch --unstable --out <DIR> [--policy <PATH>] [--process-path <NAME=PATH>] [--allow-name-regex] [--dry-run]\n       netwatch uptime [--since 7d] [--json | --csv | --md] [DIR]\n       netwatch geoip update [--city]\n       netwatch resolver status\n       netwatch resolver set <IP> --unmanaged [--seconds 1..3600]  (experimental)\n       netwatch resolver recover --unmanaged  (experimental)\n\nOptions:\n", env!("CARGO_PKG_VERSION"));
+    let mut text = format!("netwatch {}\n\nUsage: netwatch [OPTIONS] | daemon [OPTIONS]\n       netwatch doctor [--json] [--check-capture] [--interface NAME]\n       netwatch diagnose run [--target NAME] [--budget 30s] [--format json]\n       netwatch diagnose coverage [--json] [--seconds 1..120] [--test CHECK] [--doc [PATH]]\n       netwatch diagnose episodes [DIR]\n       netwatch diagnose corpus --unstable [--only ID] [DIR]\n       netwatch diagnose replay --unstable [--json] <FILE|DIR>...\n       netwatch diagnose features --unstable [--out FILE] [--schema FILE] <FILE|DIR>...\n       netwatch diagnose export [--since DAYS] [--out FILE] [--dry-run] [DIR]\n       netwatch egress export-opensnitch --unstable [--out <DIR>] [--policy <PATH>] [--process-path <NAME=PATH>] [--allow-name-regex] [--dry-run]\n       netwatch uptime [--since 7d] [--json | --csv | --md] [DIR]\n       netwatch geoip update [--city]\n       netwatch resolver status\n       netwatch resolver set <IP> --unmanaged [--seconds 1..3600]  (experimental)\n       netwatch resolver recover --unmanaged  (experimental)\n\nOptions:\n", env!("CARGO_PKG_VERSION"));
     for (name, value, description) in OPTIONS {
         text.push_str(&format!(
             "  {name:<19} {}{description}\n",
@@ -226,7 +226,7 @@ pub fn parse_egress_export_opensnitch(args: &[String]) -> anyhow::Result<EgressE
         Some("export-opensnitch") => {}
         Some(other) => anyhow::bail!("unknown egress subcommand: {other}"),
         None => {
-            anyhow::bail!("usage: netwatch egress export-opensnitch --unstable --out <DIR>")
+            anyhow::bail!("usage: netwatch egress export-opensnitch --unstable [--out <DIR>]")
         }
     }
 
@@ -262,7 +262,9 @@ pub fn parse_egress_export_opensnitch(args: &[String]) -> anyhow::Result<EgressE
     if !unstable {
         anyhow::bail!("export-opensnitch requires --unstable");
     }
-    let out = out.ok_or_else(|| anyhow::anyhow!("export-opensnitch requires --out <DIR>"))?;
+    if !dry_run && out.is_none() {
+        anyhow::bail!("export-opensnitch requires --out <DIR> unless --dry-run is set");
+    }
 
     Ok(EgressExportOpenSnitch {
         out,

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,41 +7,22 @@ use serde::Serialize;
 
 use super::{BlockList, EgressPolicy, ProcessRule};
 
-// Top-level JSON structure for one OpenSnitch rule file.
-// #[derive(...)] asks Rust to automatically generate helper code for these traits:
-// - Debug: allows printing the struct with {:?}
-// - Clone: lets us make a copy of a value explicitly with .clone()
-// - PartialEq, Eq: lets us compare two structs with == (very useful in tests)
-// - Serialize: lets `serde_json` convert this Rust struct into JSON text
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenSnitchRule {
-    // Unique-ish rule identifier used as part of the filename too.
     pub name: String,
-    // Human-readable note explaining where this rule came from.
-    // `skip_serializing_if` means: if `description` is empty `""`, omit `"description"` from JSON.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    // Whether OpenSnitch should actively enforce this rule.
     pub enabled: bool,
-    // OpenSnitch action: `"allow"` or `"deny"`.
     pub action: String,
-    // How long the rule lasts: `"always"` for persistent policy rules.
     pub duration: String,
-    // Root condition tree that decides whether a network connection matches this rule.
     pub operator: RuleOperator,
 }
 
-// OpenSnitch uses a tree of "operators":
-// - Leaf operators check one value (e.g. `type: "simple"`, `operand: "dest.port"`, `data: "443"`).
-// - List operators combine multiple child operators (e.g. `type: "list"`, `operand: "list"` or logical grouping).
-// Because `RuleOperator` can contain `Vec<RuleOperator>` (a list of itself), it is recursive.
+// OpenSnitch evaluates `list` operators as logical AND across all child entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleOperator {
-    // Rename Rust's `type` field in JSON to `"type"` because `type` is a reserved keyword in Rust!
     #[serde(rename = "type")]
     pub op_type: String,
-    // `Option<T>` means "either `Some(value)` or `None`".
-    // `skip_serializing_if = "Option::is_none"` keeps JSON clean by omitting `None` fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operand: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,49 +31,35 @@ pub struct RuleOperator {
     pub list: Option<Vec<RuleOperator>>,
 }
 
-// Holds exported rules plus non-fatal warnings to report to the user (e.g., on stderr).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportReport {
-    // Each entry is `(file_stem_or_name, OpenSnitchRule)`.
     pub rules: Vec<(String, OpenSnitchRule)>,
     pub warnings: Vec<String>,
 }
 
-// Configures how process names map to OpenSnitch `process.path` conditions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    // Maps a NetWatch process name (like `"curl"`) to an exact executable path (like `"/usr/bin/curl"`).
-    // `BTreeMap` keeps keys sorted alphabetically, which makes output deterministic.
     pub process_paths: BTreeMap<String, String>,
-    // If true and a process is not in `process_paths`, fall back to a regex matching `.*/<escaped_name>$`.
-    // If false and a process is missing from `process_paths`, return an error so the user supplies the path.
     pub allow_name_regex: bool,
 }
 
-// Fails before generating or writing any rules if the policy contains ASN entries.
-// Why? OpenSnitch has no ASN operand; silently skipping an ASN entry could turn an allowlist
-// into a much broader rule or drop a block.
+// Fail before writing output if ASN entries are present; dropping them could widen
+// allowlists or remove blocks because OpenSnitch has no ASN operand.
 pub fn reject_unsupported_asns(policy: &EgressPolicy) -> Result<()> {
     if !policy.block.asn.is_empty() {
         bail!("OpenSnitch export does not support global block.asn entries in V1");
     }
     for (proc_name, rule) in &policy.process {
         if !rule.allow_asn.is_empty() {
-            bail!(
-                "OpenSnitch export does not support allow_asn for process '{proc_name}' in V1"
-            );
+            bail!("OpenSnitch export does not support allow_asn for process '{proc_name}' in V1");
         }
         if !rule.block.asn.is_empty() {
-            bail!(
-                "OpenSnitch export does not support block.asn for process '{proc_name}' in V1"
-            );
+            bail!("OpenSnitch export does not support block.asn for process '{proc_name}' in V1");
         }
     }
     Ok(())
 }
 
-// Escapes characters that have special meaning in regular expressions (like `.` or `+`).
-// For example, `api.example.com` becomes `api\.example\.com` so `.` means a literal dot.
 pub fn escape_regex_literal(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -107,10 +74,7 @@ pub fn escape_regex_literal(input: &str) -> String {
     escaped
 }
 
-// Converts a NetWatch SNI pattern into an OpenSnitch `dest.host` operator.
-// - Leading `*.example.com` becomes a case-insensitive regex `(?i)^(.+\.)?example\.com$`
-//   so it matches both subdomains (`a.example.com`) and the apex (`example.com`).
-// - Exact hostnames use `type: "simple"` with lowercase normalization.
+// Wildcard prefixes like `*.example.com` match subdomains and the apex case-insensitively.
 pub fn sni_to_operator(pattern: &str) -> RuleOperator {
     if let Some(domain) = pattern.strip_prefix("*.") {
         let escaped = escape_regex_literal(domain);
@@ -130,9 +94,6 @@ pub fn sni_to_operator(pattern: &str) -> RuleOperator {
     }
 }
 
-// Converts an IP address or CIDR range into an OpenSnitch operator.
-// - Entries containing `/` (like `10.0.0.0/8`) map to `operand: "dest.network"`, `type: "network"`.
-// - Single IPs (like `93.184.216.34`) map to `operand: "dest.ip"`, `type: "simple"`.
 pub fn ip_or_cidr_to_operator(entry: &str) -> RuleOperator {
     if entry.contains('/') {
         RuleOperator {
@@ -151,7 +112,6 @@ pub fn ip_or_cidr_to_operator(entry: &str) -> RuleOperator {
     }
 }
 
-// Converts a single port number into an OpenSnitch `dest.port` simple operator.
 pub fn port_to_operator(port: u16) -> RuleOperator {
     RuleOperator {
         op_type: "simple".to_string(),
@@ -161,8 +121,28 @@ pub fn port_to_operator(port: u16) -> RuleOperator {
     }
 }
 
-// Builds a `process.path` operator for a process rule.
-// Returns `Ok((operator, optional_warning))`.
+// Multiple allowed ports collapse into a single `dest.port` regex (`^(80|443)$`)
+// so they compose cleanly inside an AND `list` operator.
+fn ports_to_operator(ports: &[u16]) -> Option<RuleOperator> {
+    match ports.len() {
+        0 => None,
+        1 => Some(port_to_operator(ports[0])),
+        _ => {
+            let joined = ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("|");
+            Some(RuleOperator {
+                op_type: "regexp".to_string(),
+                operand: Some("dest.port".to_string()),
+                data: Some(format!("^({joined})$")),
+                list: None,
+            })
+        }
+    }
+}
+
 fn build_process_operator(
     proc_name: &str,
     options: &ExportOptions,
@@ -195,82 +175,79 @@ fn build_process_operator(
     }
 }
 
-// Helper to wrap multiple conditions into a list operator when there are 2+ items,
-// or return the single item directly if there is only 1.
-fn combine_list(op_type: &str, mut items: Vec<RuleOperator>) -> Option<RuleOperator> {
+fn and_operator(mut items: Vec<RuleOperator>) -> Option<RuleOperator> {
     match items.len() {
         0 => None,
         1 => items.pop(),
         _ => Some(RuleOperator {
-            op_type: op_type.to_string(),
-            operand: Some(op_type.to_string()),
+            op_type: "list".to_string(),
+            operand: Some("list".to_string()),
             data: None,
             list: Some(items),
         }),
     }
 }
 
-// Builds a `BlockList` operator matching *any* configured block criterion (SNI, IP/CIDR, or port),
-// optionally scoped to a process operator.
-fn build_block_operator(
-    process_op: Option<RuleOperator>,
+// Emit one operator per block alternative because OpenSnitch `list` is logical AND.
+fn block_entry_operators(
+    process_op: Option<&RuleOperator>,
     block: &BlockList,
-) -> Option<RuleOperator> {
-    let mut match_any: Vec<RuleOperator> = Vec::new();
+) -> Vec<RuleOperator> {
+    let mut entries: Vec<RuleOperator> = Vec::new();
+
     for sni in &block.sni {
-        match_any.push(sni_to_operator(sni));
+        entries.push(sni_to_operator(sni));
     }
     for ip in &block.ip {
-        match_any.push(ip_or_cidr_to_operator(ip));
+        entries.push(ip_or_cidr_to_operator(ip));
     }
     for port in &block.ports {
-        match_any.push(port_to_operator(*port));
+        entries.push(port_to_operator(*port));
     }
-
-    let dest_or_port = combine_list("list", match_any)?;
 
     match process_op {
-        Some(proc_op) => combine_list("list", vec![proc_op, dest_or_port]),
-        None => Some(dest_or_port),
+        Some(proc_op) => entries
+            .into_iter()
+            .filter_map(|entry_op| and_operator(vec![proc_op.clone(), entry_op]))
+            .collect(),
+        None => entries,
     }
 }
 
-// Builds an allow operator for one `ProcessRule`, preserving:
-// `process` AND (`allow_ports` if non-empty) AND (`allow_sni` / `allow_ip` if non-empty).
-fn build_allow_operator(proc_op: RuleOperator, rule: &ProcessRule) -> Option<RuleOperator> {
-    let mut dest_candidates: Vec<RuleOperator> = Vec::new();
+// Emit one allow operator per destination combined with process and optional port filter.
+// If no allow filters are set, emit a process-only allow rule so empty allow lists stay
+// unrestricted under OpenSnitch default-deny.
+fn build_allow_operators(proc_op: &RuleOperator, rule: &ProcessRule) -> Vec<RuleOperator> {
+    let mut dest_ops: Vec<RuleOperator> = Vec::new();
     for sni in &rule.allow_sni {
-        dest_candidates.push(sni_to_operator(sni));
+        dest_ops.push(sni_to_operator(sni));
     }
     for ip in &rule.allow_ip {
-        dest_candidates.push(ip_or_cidr_to_operator(ip));
+        dest_ops.push(ip_or_cidr_to_operator(ip));
     }
 
-    let has_dest_filter = !dest_candidates.is_empty();
-    let has_port_filter = !rule.allow_ports.is_empty();
+    let port_op = ports_to_operator(&rule.allow_ports);
 
-    // If neither destination nor port is restricted, skip emitting an overly broad allow-all rule.
-    if !has_dest_filter && !has_port_filter {
-        return None;
-    }
-
-    let mut all_conditions = vec![proc_op];
-
-    if let Some(dest_op) = combine_list("list", dest_candidates) {
-        all_conditions.push(dest_op);
-    }
-
-    if has_port_filter {
-        let port_ops: Vec<RuleOperator> = rule.allow_ports.iter().copied().map(port_to_operator).collect();
-        if let Some(port_op) = combine_list("list", port_ops) {
-            all_conditions.push(port_op);
+    if dest_ops.is_empty() {
+        let mut conds = vec![proc_op.clone()];
+        if let Some(p) = port_op {
+            conds.push(p);
         }
+        return and_operator(conds).into_iter().collect();
     }
 
-    combine_list("list", all_conditions)
+    dest_ops
+        .into_iter()
+        .filter_map(|dest_op| {
+            let mut conds = vec![proc_op.clone(), dest_op];
+            if let Some(ref p) = port_op {
+                conds.push(p.clone());
+            }
+            and_operator(conds)
+        })
+        .collect()
 }
 
-// Makes a safe filesystem filename stem from a rule name (letters, digits, `-`, `_`).
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -283,17 +260,26 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
-// Translates an `EgressPolicy` into OpenSnitch rules.
-// Block rules are emitted first so they take precedence over overlapping allow rules.
+// OpenSnitch sorts rules by name and evaluates matching deny rules ahead of allow rules.
 pub fn export_policy(policy: &EgressPolicy, options: &ExportOptions) -> Result<ExportReport> {
     reject_unsupported_asns(policy)?;
 
     let mut rules: Vec<(String, OpenSnitchRule)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. Global block rules first (applies across all processes).
-    if let Some(global_block_op) = build_block_operator(None, &policy.block) {
-        let name = "netwatch-global-block".to_string();
+    for (proc_name, path) in &options.process_paths {
+        if !policy.process.contains_key(proc_name) {
+            warnings.push(format!(
+                "--process-path '{proc_name}={path}' does not match any process in policy"
+            ));
+        }
+    }
+
+    for (idx, global_block_op) in block_entry_operators(None, &policy.block)
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("netwatch-global-block-{idx}");
         rules.push((
             sanitize_filename(&name),
             OpenSnitchRule {
@@ -307,7 +293,6 @@ pub fn export_policy(policy: &EgressPolicy, options: &ExportOptions) -> Result<E
         ));
     }
 
-    // 2. Per-process rules (sorted via BTreeMap for deterministic order).
     let sorted_procs: BTreeMap<&String, &ProcessRule> = policy.process.iter().collect();
     for (proc_name, proc_rule) in sorted_procs {
         let (proc_op, maybe_warn) = build_process_operator(proc_name, options)?;
@@ -315,9 +300,11 @@ pub fn export_policy(policy: &EgressPolicy, options: &ExportOptions) -> Result<E
             warnings.push(w);
         }
 
-        // Per-process block rule (emitted before allow rule for precedence).
-        if let Some(proc_block_op) = build_block_operator(Some(proc_op.clone()), &proc_rule.block) {
-            let name = format!("netwatch-block-{proc_name}");
+        for (idx, proc_block_op) in block_entry_operators(Some(&proc_op), &proc_rule.block)
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("netwatch-block-{proc_name}-{idx}");
             rules.push((
                 sanitize_filename(&name),
                 OpenSnitchRule {
@@ -331,9 +318,11 @@ pub fn export_policy(policy: &EgressPolicy, options: &ExportOptions) -> Result<E
             ));
         }
 
-        // Per-process allow rule.
-        if let Some(proc_allow_op) = build_allow_operator(proc_op, proc_rule) {
-            let name = format!("netwatch-allow-{proc_name}");
+        for (idx, proc_allow_op) in build_allow_operators(&proc_op, proc_rule)
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("netwatch-allow-{proc_name}-{idx}");
             rules.push((
                 sanitize_filename(&name),
                 OpenSnitchRule {
@@ -351,106 +340,295 @@ pub fn export_policy(policy: &EgressPolicy, options: &ExportOptions) -> Result<E
     Ok(ExportReport { rules, warnings })
 }
 
-// Writes each exported rule as `<out_dir>/<stem>.json` (creating `out_dir` if needed).
-// Returns the list of written file paths.
+// Writes current rules and removes stale `netwatch-*.json` files left over in `out_dir`.
 pub fn write_rules_to_dir(out_dir: &Path, report: &ExportReport) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create output directory '{}'", out_dir.display()))?;
 
     let mut written = Vec::with_capacity(report.rules.len());
+    let mut expected_files: HashSet<String> = HashSet::with_capacity(report.rules.len());
+
     for (stem, rule) in &report.rules {
-        let path = out_dir.join(format!("{stem}.json"));
+        let filename = format!("{stem}.json");
+        expected_files.insert(filename.clone());
+        let path = out_dir.join(&filename);
         let json = serde_json::to_string_pretty(rule)
             .with_context(|| format!("failed to serialize OpenSnitch rule '{}'", rule.name))?;
-        fs::write(&path, format!("{json}\n"))
-            .with_context(|| format!("failed to write OpenSnitch rule file '{}'", path.display()))?;
+        fs::write(&path, format!("{json}\n")).with_context(|| {
+            format!("failed to write OpenSnitch rule file '{}'", path.display())
+        })?;
         written.push(path);
+    }
+
+    for entry in fs::read_dir(out_dir)
+        .with_context(|| format!("failed to read output directory '{}'", out_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if filename.starts_with("netwatch-")
+            && filename.ends_with(".json")
+            && !expected_files.contains(filename)
+        {
+            fs::remove_file(&path).with_context(|| {
+                format!("failed to remove stale rule file '{}'", path.display())
+            })?;
+        }
     }
 
     Ok(written)
 }
+// Executes `netwatch egress export-opensnitch` before logging starts, so policy
+// load errors, unknown-key warnings, and caveats are printed directly to stderr.
+pub fn command(args: &[String]) -> Result<()> {
+    let opts = crate::cli::parse_egress_export_opensnitch(args)?;
+
+    let policy_path = match opts.policy {
+        Some(path) => path,
+        None => super::default_policy_path()
+            .ok_or_else(|| anyhow::anyhow!("could not determine default egress policy path"))?,
+    };
+
+    let Some(policy) = super::load_policy_file(&policy_path) else {
+        if policy_path.exists() {
+            bail!(
+                "egress policy found at {} but could not be loaded (check permissions/mode such as 0644 or TOML syntax)",
+                policy_path.display()
+            );
+        }
+        bail!("no egress policy found at {}", policy_path.display());
+    };
+
+    if !policy.load_warnings.is_empty() {
+        for warning in &policy.load_warnings {
+            eprintln!("policy warning: {warning}");
+        }
+        bail!(
+            "refusing to export OpenSnitch rules while {} policy load warning(s) exist",
+            policy.load_warnings.len()
+        );
+    }
+
+    let export_opts = ExportOptions {
+        process_paths: opts.process_paths.into_iter().collect(),
+        allow_name_regex: opts.allow_name_regex,
+    };
+    let report = export_policy(&policy, &export_opts)?;
+
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    eprintln!(
+        "note: OpenSnitch rules assume a default-deny baseline; TLS SNI matching only inspects observed TLS handshakes (not raw IP/DNS traffic)"
+    );
+
+    if opts.dry_run {
+        for (stem, rule) in &report.rules {
+            let json = serde_json::to_string_pretty(rule)?;
+            println!("--- {stem}.json ---\n{json}");
+        }
+        eprintln!(
+            "dry-run: {} OpenSnitch rule(s) prepared (not written)",
+            report.rules.len()
+        );
+    } else {
+        let out_dir = opts
+            .out
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("export-opensnitch requires --out <DIR>"))?;
+        let written = write_rules_to_dir(out_dir, &report)?;
+        eprintln!(
+            "wrote {} OpenSnitch rule(s) to {} (stale netwatch-*.json files removed)",
+            written.len(),
+            out_dir.display()
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Verifies that *.example.com escapes dots and matches both subdomains and apex.
     #[test]
     fn wildcard_sni_matches_subdomains_and_apex() {
         let op = sni_to_operator("*.example.com");
         assert_eq!(op.op_type, "regexp");
         assert_eq!(op.operand.as_deref(), Some("dest.host"));
         assert_eq!(op.data.as_deref(), Some(r"(?i)^(.+\.)?example\.com$"));
+        assert!(op.list.is_none());
     }
 
-    // Verifies that regex metacharacters in a domain or process name are escaped.
     #[test]
     fn regex_escape_protects_special_chars() {
-        assert_eq!(escape_regex_literal("foo.bar+baz[1]"), r"foo\.bar\+baz\[1\]");
+        assert_eq!(
+            escape_regex_literal("foo.bar+baz[1]"),
+            r"foo\.bar\+baz\[1\]"
+        );
     }
 
-    // Verifies single IP vs CIDR classification.
     #[test]
     fn ip_and_cidr_operators_match_expected_types() {
         let ip_op = ip_or_cidr_to_operator("203.0.113.10");
         assert_eq!(ip_op.op_type, "simple");
         assert_eq!(ip_op.operand.as_deref(), Some("dest.ip"));
+        assert_eq!(ip_op.data.as_deref(), Some("203.0.113.10"));
 
         let cidr_op = ip_or_cidr_to_operator("203.0.113.0/24");
         assert_eq!(cidr_op.op_type, "network");
         assert_eq!(cidr_op.operand.as_deref(), Some("dest.network"));
+        assert_eq!(cidr_op.data.as_deref(), Some("203.0.113.0/24"));
     }
 
-    // Verifies ASN entries fail explicitly instead of being silently dropped.
     #[test]
-    fn asn_entries_are_rejected() {
+    fn multi_entry_blocks_emit_separate_deny_rules() {
         let mut policy = EgressPolicy::default();
-        policy.block.asn.push("AS13335".to_string());
+        policy.block.sni = vec!["evil.example".to_string(), "tracker.example".to_string()];
+        policy.block.ports = vec![23];
 
-        let err = reject_unsupported_asns(&policy).unwrap_err();
-        let msg = err.to_string().to_ascii_lowercase();
-        assert!(msg.contains("asn"), "unexpected error message: {msg}");
+        let report = export_policy(&policy, &ExportOptions::default()).unwrap();
+        assert_eq!(report.rules.len(), 3);
+
+        for (_, rule) in &report.rules {
+            assert_eq!(rule.action, "deny");
+        }
+
+        assert_eq!(
+            report.rules[0].1.operator,
+            RuleOperator {
+                op_type: "simple".to_string(),
+                operand: Some("dest.host".to_string()),
+                data: Some("evil.example".to_string()),
+                list: None,
+            }
+        );
+        assert_eq!(
+            report.rules[1].1.operator,
+            RuleOperator {
+                op_type: "simple".to_string(),
+                operand: Some("dest.host".to_string()),
+                data: Some("tracker.example".to_string()),
+                list: None,
+            }
+        );
+        assert_eq!(
+            report.rules[2].1.operator,
+            RuleOperator {
+                op_type: "simple".to_string(),
+                operand: Some("dest.port".to_string()),
+                data: Some("23".to_string()),
+                list: None,
+            }
+        );
     }
 
-    // Verifies missing process path fails unless --allow-name-regex is enabled,
-    // and emits a warning when name-regex fallback is used.
     #[test]
-    fn missing_process_path_errors_without_fallback_and_warns_with_fallback() {
+    fn multi_destination_and_port_allows_emit_one_rule_per_destination() {
         let mut policy = EgressPolicy::default();
         policy.process.insert(
-            "curl".to_string(),
+            "cargo".to_string(),
             ProcessRule {
-                allow_ports: vec![443],
+                allow_sni: vec!["api.github.com".to_string(), "*.crates.io".to_string()],
+                allow_ip: vec!["93.184.216.34".to_string()],
+                allow_ports: vec![80, 443],
                 ..Default::default()
             },
         );
 
-        let strict_opts = ExportOptions::default();
-        assert!(export_policy(&policy, &strict_opts).is_err());
+        let mut opts = ExportOptions::default();
+        opts.process_paths
+            .insert("cargo".to_string(), "/usr/bin/cargo".to_string());
 
-        let fallback_opts = ExportOptions {
-            process_paths: BTreeMap::new(),
-            allow_name_regex: true,
+        let report = export_policy(&policy, &opts).unwrap();
+        assert_eq!(report.rules.len(), 3);
+
+        let expected_proc = RuleOperator {
+            op_type: "simple".to_string(),
+            operand: Some("process.path".to_string()),
+            data: Some("/usr/bin/cargo".to_string()),
+            list: None,
         };
-        let report = export_policy(&policy, &fallback_opts).unwrap();
-        assert_eq!(report.rules.len(), 1);
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("curl"));
+        let expected_ports = RuleOperator {
+            op_type: "regexp".to_string(),
+            operand: Some("dest.port".to_string()),
+            data: Some("^(80|443)$".to_string()),
+            list: None,
+        };
+
+        assert_eq!(report.rules[0].1.action, "allow");
+        assert_eq!(
+            report.rules[0].1.operator,
+            RuleOperator {
+                op_type: "list".to_string(),
+                operand: Some("list".to_string()),
+                data: None,
+                list: Some(vec![
+                    expected_proc.clone(),
+                    RuleOperator {
+                        op_type: "simple".to_string(),
+                        operand: Some("dest.host".to_string()),
+                        data: Some("api.github.com".to_string()),
+                        list: None,
+                    },
+                    expected_ports.clone(),
+                ]),
+            }
+        );
+
+        assert_eq!(
+            report.rules[1].1.operator,
+            RuleOperator {
+                op_type: "list".to_string(),
+                operand: Some("list".to_string()),
+                data: None,
+                list: Some(vec![
+                    expected_proc.clone(),
+                    RuleOperator {
+                        op_type: "regexp".to_string(),
+                        operand: Some("dest.host".to_string()),
+                        data: Some(r"(?i)^(.+\.)?crates\.io$".to_string()),
+                        list: None,
+                    },
+                    expected_ports.clone(),
+                ]),
+            }
+        );
+
+        assert_eq!(
+            report.rules[2].1.operator,
+            RuleOperator {
+                op_type: "list".to_string(),
+                operand: Some("list".to_string()),
+                data: None,
+                list: Some(vec![
+                    expected_proc,
+                    RuleOperator {
+                        op_type: "simple".to_string(),
+                        operand: Some("dest.ip".to_string()),
+                        data: Some("93.184.216.34".to_string()),
+                        list: None,
+                    },
+                    expected_ports,
+                ]),
+            }
+        );
     }
-}
 
-// Verifies combined destination + port rules and block-before-allow ordering.
     #[test]
-    fn combined_port_and_dest_with_overlapping_block_ordering() {
+    fn process_with_only_block_emits_process_only_allow_rule() {
         let mut policy = EgressPolicy::default();
-        policy.block.sni.push("blocked.example.com".to_string());
-
         policy.process.insert(
-            "curl".to_string(),
+            "firefox".to_string(),
             ProcessRule {
-                allow_sni: vec!["blocked.example.com".to_string(), "ok.example.com".to_string()],
-                allow_ports: vec![443],
                 block: BlockList {
-                    ports: vec![8443],
+                    sni: vec!["tracker.example".to_string()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -459,21 +637,81 @@ mod tests {
 
         let mut opts = ExportOptions::default();
         opts.process_paths
-            .insert("curl".to_string(), "/usr/bin/curl".to_string());
+            .insert("firefox".to_string(), "/usr/bin/firefox".to_string());
 
         let report = export_policy(&policy, &opts).unwrap();
-        assert_eq!(report.rules.len(), 3);
-        assert_eq!(report.rules[0].1.name, "netwatch-global-block");
+        assert_eq!(report.rules.len(), 2);
+
+        let proc_op = RuleOperator {
+            op_type: "simple".to_string(),
+            operand: Some("process.path".to_string()),
+            data: Some("/usr/bin/firefox".to_string()),
+            list: None,
+        };
+
         assert_eq!(report.rules[0].1.action, "deny");
-        assert_eq!(report.rules[1].1.name, "netwatch-block-curl");
-        assert_eq!(report.rules[1].1.action, "deny");
-        assert_eq!(report.rules[2].1.name, "netwatch-allow-curl");
-        assert_eq!(report.rules[2].1.action, "allow");
+        assert_eq!(
+            report.rules[0].1.operator,
+            RuleOperator {
+                op_type: "list".to_string(),
+                operand: Some("list".to_string()),
+                data: None,
+                list: Some(vec![
+                    proc_op.clone(),
+                    RuleOperator {
+                        op_type: "simple".to_string(),
+                        operand: Some("dest.host".to_string()),
+                        data: Some("tracker.example".to_string()),
+                        list: None,
+                    },
+                ]),
+            }
+        );
+
+        assert_eq!(report.rules[1].1.action, "allow");
+        assert_eq!(report.rules[1].1.operator, proc_op);
     }
 
-    // Verifies process names with regex metacharacters are escaped under --allow-name-regex.
     #[test]
-    fn process_name_regex_escapes_metacharacters() {
+    fn empty_policy_emits_no_rules() {
+        let policy = EgressPolicy::default();
+        let report = export_policy(&policy, &ExportOptions::default()).unwrap();
+        assert!(report.rules.is_empty());
+        assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn asn_entries_are_rejected() {
+        let mut policy = EgressPolicy::default();
+        policy.block.asn.push("AS13335".to_string());
+        assert!(reject_unsupported_asns(&policy).is_err());
+
+        let mut proc_allow_asn = EgressPolicy::default();
+        proc_allow_asn.process.insert(
+            "curl".to_string(),
+            ProcessRule {
+                allow_asn: vec!["AS13335".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(reject_unsupported_asns(&proc_allow_asn).is_err());
+
+        let mut proc_block_asn = EgressPolicy::default();
+        proc_block_asn.process.insert(
+            "curl".to_string(),
+            ProcessRule {
+                block: BlockList {
+                    asn: vec!["AS13335".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(reject_unsupported_asns(&proc_block_asn).is_err());
+    }
+
+    #[test]
+    fn missing_process_path_errors_without_fallback_and_warns_with_fallback() {
         let mut policy = EgressPolicy::default();
         policy.process.insert(
             "my+app.bin".to_string(),
@@ -483,15 +721,73 @@ mod tests {
             },
         );
 
-        let opts = ExportOptions {
+        assert!(export_policy(&policy, &ExportOptions::default()).is_err());
+
+        let fallback_opts = ExportOptions {
             process_paths: BTreeMap::new(),
             allow_name_regex: true,
         };
-        let report = export_policy(&policy, &opts).unwrap();
-        let op = &report.rules[0].1.operator;
-        let serialized = serde_json::to_string(op).unwrap();
-        assert!(
-            serialized.contains(r".*/my\\+app\\.bin$"),
-            "unexpected serialized operator: {serialized}"
+        let report = export_policy(&policy, &fallback_opts).unwrap();
+        assert_eq!(report.rules.len(), 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(
+            report.rules[0].1.operator,
+            RuleOperator {
+                op_type: "list".to_string(),
+                operand: Some("list".to_string()),
+                data: None,
+                list: Some(vec![
+                    RuleOperator {
+                        op_type: "regexp".to_string(),
+                        operand: Some("process.path".to_string()),
+                        data: Some(r".*/my\+app\.bin$".to_string()),
+                        list: None,
+                    },
+                    RuleOperator {
+                        op_type: "simple".to_string(),
+                        operand: Some("dest.port".to_string()),
+                        data: Some("443".to_string()),
+                        list: None,
+                    },
+                ]),
+            }
         );
     }
+
+    #[test]
+    fn unused_process_path_emits_warning() {
+        let policy = EgressPolicy::default();
+        let mut opts = ExportOptions::default();
+        opts.process_paths
+            .insert("typo-proc".to_string(), "/usr/bin/curl".to_string());
+
+        let report = export_policy(&policy, &opts).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("typo-proc"));
+    }
+
+    #[test]
+    fn stale_netwatch_rules_are_removed_on_rewrite() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netwatch-opensnitch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let stale_path = temp_dir.join("netwatch-allow-removed-0.json");
+        let unrelated_path = temp_dir.join("custom-user-rule.json");
+        fs::write(&stale_path, "{}\n").unwrap();
+        fs::write(&unrelated_path, "{}\n").unwrap();
+
+        let mut policy = EgressPolicy::default();
+        policy.block.ports = vec![23];
+        let report = export_policy(&policy, &ExportOptions::default()).unwrap();
+
+        write_rules_to_dir(&temp_dir, &report).unwrap();
+
+        assert!(!stale_path.exists());
+        assert!(unrelated_path.exists());
+        assert!(temp_dir.join("netwatch-global-block-0.json").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

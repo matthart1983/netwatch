@@ -24,9 +24,8 @@ use super::connections::Connection;
 use super::geo::{is_private_ip, GeoCache};
 use crate::dpi::AppProtocol;
 
-mod policy;
 pub mod opensnitch;
-
+mod policy;
 
 // Re-exported so `collectors::egress::EgressPolicy` (and friends) keep
 // resolving for every existing caller — the split is an internal
