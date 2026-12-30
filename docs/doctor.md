@@ -212,7 +212,8 @@ its size limit (2 GiB for a path in the config, 256 MiB for a file `netwatch geo
 update` saved), is not a MaxMind database, or has a build date out of range. With no Country or City database it is `disabled`
 (`not_configured`), and `next_check` suggests `netwatch geoip update`. When
 lookups answer with DB-IP's data, judged by each file's own `database_type`, the
-`detail` starts with `IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0`. A
+`detail` starts with `IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0`. The
+files `--source ip2location` saved are known by name, and get IP2Location's line. A
 live session reports what it opened at startup. `resolver_store` appears on Linux
 only when the kernel refuses this user the root-owned
 [resolver store](resolver-adapter.md#authority-lease-and-recovery). It is `not_checked`

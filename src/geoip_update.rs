@@ -1,10 +1,10 @@
-//! `netwatch geoip update`: download DB-IP's free databases for offline
-//! lookups. Nothing else in netwatch fetches them, and nothing here runs
+//! `netwatch geoip update`: download DB-IP's free databases, or IP2Location
+//! LITE's with `--source ip2location`, for offline lookups. Nothing else in netwatch fetches them, and nothing here runs
 //! unless asked.
 //!
-//! The main thread only moves bytes. Undoing the gzip, reading the database
+//! The main thread only moves bytes. Undoing the gzip or ZIP, reading the database
 //! and writing the file happen on a `geoip-update` worker, a parser by role
-//! ([`crate::sandbox::roles`]), so hostile gzip or database bytes meet those
+//! ([`crate::sandbox::roles`]), so hostile archive or database bytes meet those
 //! parsers with TCP denied and the filesystem policy applied.
 //!
 //! The command name, `--city` and the exit codes are stable. The provider,
@@ -33,7 +33,7 @@ const MAX_BUILD_AGE: Duration = Duration::from_secs(70 * 86_400);
 /// is for small JSON replies; the per-read timeout still catches a stall.
 const BODY_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// One of DB-IP's three free databases.
+/// Who the databases come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     DbIp,
@@ -47,9 +47,24 @@ impl Source {
             Source::Ip2Location => "ip2location",
         }
     }
+
+    fn attribution(self) -> &'static str {
+        match self {
+            Source::DbIp => crate::collectors::geo::DBIP_ATTRIBUTION,
+            Source::Ip2Location => crate::collectors::geo::IP2LOCATION_ATTRIBUTION,
+        }
+    }
+
+    /// Whether `dir` holds a Country or ASN database from here.
+    fn has_files(self, dir: &Path) -> bool {
+        [Database::Country, Database::City, Database::Asn]
+            .iter()
+            .any(|db| dir.join(db.file_name_for(self)).is_file())
+    }
 }
 
-/// The download source a later session should open, written after a successful update.
+/// The source a session opens, and the one an update without `--source`
+/// refreshes. [`run`] writes it.
 pub fn selected_source(dir: &Path) -> Source {
     match std::fs::read_to_string(dir.join("geoip-source")) {
         Ok(value) if value.trim() == "ip2location" => Source::Ip2Location,
@@ -71,6 +86,7 @@ fn write_source(dir: &Path, source: Source) -> Result<()> {
     }
 }
 
+/// One of a source's three free databases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Database {
     Country,
@@ -170,8 +186,8 @@ enum Outcome {
 
 /// Run `netwatch geoip update`. Any database that could not be brought up to
 /// date is an error, so the process exits 1, and the file it would have
-/// replaced stays as it was.
-pub fn command(city: bool, source: Source) -> Result<()> {
+/// replaced stays as it was. With no `source`, it refreshes the one in use.
+pub fn command(city: bool, source: Option<Source>) -> Result<()> {
     // A config that does not load could be hiding `sandbox = "strict"`, so
     // this stops the same way a live session does.
     let config = NetwatchConfig::load()?;
@@ -214,19 +230,24 @@ pub fn command(city: bool, source: Source) -> Result<()> {
 }
 
 /// Update each database in turn and report on them. One that fails does not
-/// stop the next.
+/// stop the next, but it does stop a change of source: sessions stay with the
+/// databases that work.
 fn run(
     city: bool,
-    source: Source,
+    source: Option<Source>,
     dir: &Path,
     now: Timestamp,
     fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
     config: &NetwatchConfig,
 ) -> Result<()> {
+    let current = selected_source(dir);
+    let source = source.unwrap_or(current);
     let mut wanted = vec![Database::Country, Database::Asn];
     // City wins over Country once it is there, so a file left to go stale
-    // would hide the Country file this run refreshes.
-    if city || dir.join(Database::City.file_name_for(source)).is_file() {
+    // would hide the Country file this run refreshes. A change of source keeps
+    // City for whoever has it.
+    let has_city = |source| dir.join(Database::City.file_name_for(source)).is_file();
+    if city || has_city(source) || has_city(current) {
         wanted.push(Database::City);
     }
     let (mut updated, mut failed) = (0, 0);
@@ -242,14 +263,19 @@ fn run(
             }
             Err(error) => {
                 failed += 1;
-                complain(&format!("{}: {error:#}", db.file_name()));
+                complain(&format!("{}: {error:#}", db.file_name_for(source)));
             }
         }
     }
-    if failed < wanted.len() {
-        if let Err(error) = write_source(dir, source) {
-            complain(&format!("{error:#}"));
-        }
+    let keep_current = source != current && failed > 0 && current.has_files(dir);
+    if keep_current {
+        complain(&format!(
+            "still using the {} databases, because not every {} one was downloaded",
+            current.marker_value(),
+            source.marker_value()
+        ));
+    } else if failed < wanted.len() {
+        write_source(dir, source)?;
     }
     if let Some(partly) = worker::snapshot()
         .get("geoip-update")
@@ -258,14 +284,9 @@ fn run(
         complain(&format!("note: {partly}"));
     }
     if failed < wanted.len() {
-        match source {
-            Source::DbIp => say(crate::collectors::geo::DBIP_ATTRIBUTION),
-            Source::Ip2Location => {
-                say("NetWatch uses the IP2Location LITE database for IP geolocation (https://www.ip2location.com)")
-            }
-        }
+        say(source.attribution());
     }
-    if updated > 0 {
+    if updated > 0 && !keep_current {
         say("restart netwatch to load it");
         for (key, value) in [
             ("geoip_db", &config.geoip_db),
@@ -326,7 +347,9 @@ fn lock_outcome(result: Result<(), std::fs::TryLockError>, path: &Path) -> Resul
 /// that path fails.
 fn remove_stale_partials(dir: &Path) {
     for db in [Database::Country, Database::Asn, Database::City] {
-        let _ = std::fs::remove_file(partial_of(&dir.join(db.file_name())));
+        for source in [Source::DbIp, Source::Ip2Location] {
+            let _ = std::fs::remove_file(partial_of(&dir.join(db.file_name_for(source))));
+        }
     }
 }
 
@@ -526,7 +549,7 @@ fn confined<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Res
     })
 }
 
-/// Undo the gzip, check the database and replace the file. Runs on the worker.
+/// Bring one IP2Location LITE file up to date.
 fn update_ip2location(
     db: Database,
     dir: &Path,
@@ -563,13 +586,15 @@ fn update_ip2location(
     }
 }
 
-/// Extract the .mmdb entry from a ZIP archive. Stored and deflated entries are accepted.
+/// The `.mmdb` file in a ZIP archive, stored or deflated, with its size and
+/// checksum checked.
 fn unzip_mmdb(archive: &[u8]) -> Result<Vec<u8>> {
     debug_assert_eq!(std::thread::current().name(), Some("geoip-update"));
     let mut offset = 0usize;
     while offset + 30 <= archive.len() && archive[offset..offset + 4] == [0x50, 0x4b, 0x03, 0x04] {
         let flag = u16::from_le_bytes(archive[offset + 6..offset + 8].try_into().unwrap());
         let method = u16::from_le_bytes(archive[offset + 8..offset + 10].try_into().unwrap());
+        let crc = u32::from_le_bytes(archive[offset + 14..offset + 18].try_into().unwrap());
         let compressed =
             u32::from_le_bytes(archive[offset + 18..offset + 22].try_into().unwrap()) as usize;
         let uncompressed =
@@ -611,6 +636,11 @@ fn unzip_mmdb(archive: &[u8]) -> Result<Vec<u8>> {
             if bytes.len() as u64 > MAX_DECOMPRESSED {
                 bail!("decompresses past the {MAX_DECOMPRESSED} byte limit");
             }
+            let mut found = flate2::Crc::new();
+            found.update(&bytes);
+            if bytes.len() != uncompressed || found.sum() != crc {
+                bail!("the ZIP entry does not match its size or checksum");
+            }
             return Ok(bytes);
         }
         offset = data_end;
@@ -618,6 +648,8 @@ fn unzip_mmdb(archive: &[u8]) -> Result<Vec<u8>> {
     bail!("the ZIP archive has no .mmdb file")
 }
 
+/// Unzip, check the database and replace the file, unless the one there is as
+/// new. Runs on the worker.
 fn install_ip2location(
     db: Database,
     path: &Path,
@@ -639,6 +671,7 @@ fn install_ip2location(
     Ok(checked)
 }
 
+/// Undo the gzip, check the database and replace the file. Runs on the worker.
 fn install(
     db: Database,
     path: &Path,
@@ -1625,6 +1658,8 @@ mod tests {
         std::fs::write(&keep, b"database").unwrap();
         for db in [Database::Country, Database::Asn, Database::City] {
             std::fs::write(partial_of(&dir.file(db)), b"partial").unwrap();
+            let other = dir.0.join(db.file_name_for(Source::Ip2Location));
+            std::fs::write(partial_of(&other), b"partial").unwrap();
         }
         remove_stale_partials(&dir.0);
         assert_eq!(dir.names(), [Database::Country.file_name()]);
@@ -1658,7 +1693,7 @@ mod tests {
         let asn = test_db::asn("DBIP-ASN-Lite", built(now, 1));
         run(
             false,
-            Source::DbIp,
+            None,
             &dir.0,
             now,
             &mut |url: &str, since| {
@@ -1693,7 +1728,7 @@ mod tests {
         let asn = test_db::asn("DBIP-ASN-Lite", built(now, 1));
         let error = run(
             false,
-            Source::DbIp,
+            None,
             &dir.0,
             now,
             &mut |url: &str, _| {
@@ -1707,6 +1742,192 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "1 of 2 databases not updated");
         assert_eq!(dir.names(), [Database::Asn.file_name()]);
+    }
+
+    /// A ZIP of one entry, as IP2Location's are after their two text files.
+    fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, bytes) in entries {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            let packed = encoder.finish().unwrap();
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            out.extend_from_slice(b"PK\x03\x04\x14\0\0\0\x08\0\0\0\0\0");
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&packed);
+        }
+        out
+    }
+
+    fn unzipped(archive: Vec<u8>) -> Result<Vec<u8>> {
+        confined(move || unzip_mmdb(&archive)).unwrap()
+    }
+
+    #[test]
+    fn a_zip_gives_its_database_and_a_damaged_one_an_error() {
+        let good = zip(&[("LICENSE.TXT", b"text"), ("X.MMDB", b"the database")]);
+        assert_eq!(unzipped(good.clone()).unwrap(), b"the database");
+
+        // No length of a cut archive panics or passes.
+        for len in 0..good.len() {
+            assert!(unzipped(good[..len].to_vec()).is_err(), "cut to {len}");
+        }
+        assert!(unzipped(zip(&[("README.TXT", b"text")])).is_err());
+        assert!(unzipped(b"<html>not a ZIP</html>".to_vec()).is_err());
+
+        let entry = zip(&[("X.MMDB", b"the database")]);
+        // Flags, method, checksum, packed size, size.
+        for (at, value) in [(6, 8), (8, 99), (14, !entry[14]), (21, 0xff), (22, 3)] {
+            let mut bad = entry.clone();
+            bad[at] = value;
+            assert!(unzipped(bad).is_err(), "byte {at}");
+        }
+        let mut huge = entry;
+        huge[22..26].fill(0xff);
+        let error = unzipped(huge).unwrap_err().to_string();
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    /// Both providers, with a build a day old. `broken` is part of a URL that
+    /// fails.
+    fn providers(
+        now: Timestamp,
+        broken: &'static str,
+    ) -> impl FnMut(&str, Option<SystemTime>) -> Result<Fetched> {
+        move |url, _| {
+            if !broken.is_empty() && url.contains(broken) {
+                bail!("no route to host");
+            }
+            let at = built(now, 1);
+            if !url.contains("ip2location") {
+                return Ok(body(&if url.contains("-asn-") {
+                    test_db::asn("DBIP-ASN-Lite", at)
+                } else if url.contains("-city-") {
+                    test_db::city("DBIP-City-Lite", at)
+                } else {
+                    test_db::city("DBIP-Country-Lite", at)
+                }));
+            }
+            let database = if url.contains("ASN") {
+                test_db::asn("GeoLite2-ASN", at)
+            } else if url.contains("DB11") {
+                test_db::city("GeoLite2-City", at)
+            } else {
+                test_db::city("GeoLite2-Country", at)
+            };
+            Ok(Fetched::Body {
+                gzip: zip(&[("LICENSE.TXT", b"text"), ("X.MMDB", &database)]),
+                last_modified: None,
+            })
+        }
+    }
+
+    /// The names of the two files a session would open.
+    fn opened(dir: &TestDir) -> (String, String) {
+        let name = |path: String| path.rsplit(['/', '\\']).next().unwrap().to_string();
+        let (city, asn) = NetwatchConfig::default().geoip_paths_in(Some(&dir.0));
+        (name(city), name(asn))
+    }
+
+    fn update(dir: &TestDir, source: Option<Source>, broken: &'static str) -> Result<()> {
+        let now = at(2026, 11, 2);
+        let config = NetwatchConfig::default();
+        run(
+            false,
+            source,
+            &dir.0,
+            now,
+            &mut providers(now, broken),
+            &config,
+        )
+    }
+
+    const DBIP: (&str, &str) = ("dbip-country-lite.mmdb", "dbip-asn-lite.mmdb");
+    const IP2L: (&str, &str) = ("ip2location-lite-country.mmdb", "ip2location-lite-asn.mmdb");
+
+    fn is(found: (String, String), want: (&str, &str)) {
+        assert_eq!((found.0.as_str(), found.1.as_str()), want);
+    }
+
+    /// Doctor and the docs say to run a plain `geoip update`, so that has to
+    /// refresh the source in use rather than change it.
+    #[test]
+    fn an_update_without_a_source_keeps_the_one_in_use() {
+        let dir = TestDir::new();
+        update(&dir, None, "").unwrap();
+        is(opened(&dir), DBIP);
+        update(&dir, Some(Source::Ip2Location), "").unwrap();
+        is(opened(&dir), IP2L);
+        // DB-IP is not even asked.
+        update(&dir, None, "db-ip.com").unwrap();
+        is(opened(&dir), IP2L);
+        update(&dir, Some(Source::DbIp), "").unwrap();
+        is(opened(&dir), DBIP);
+    }
+
+    /// Changing source on half a download would lose the other half: the ASN
+    /// file in use would no longer be looked for.
+    #[test]
+    fn a_partly_failed_change_of_source_is_not_made() {
+        let dir = TestDir::new();
+        update(&dir, None, "").unwrap();
+        for broken in ["ASN", "DB1.", "ip2location"] {
+            let error = update(&dir, Some(Source::Ip2Location), broken).unwrap_err();
+            assert!(error.to_string().contains("not updated"), "{error}");
+            is(opened(&dir), DBIP);
+        }
+        // With nothing to fall back on, half is better than none.
+        let dir = TestDir::new();
+        update(&dir, Some(Source::Ip2Location), "ASN").unwrap_err();
+        is(opened(&dir), (IP2L.0, ""));
+        // And a refresh that fails leaves the source alone.
+        update(&dir, None, "ip2location").unwrap_err();
+        is(opened(&dir), (IP2L.0, ""));
+    }
+
+    #[test]
+    fn a_change_of_source_keeps_city() {
+        let dir = TestDir::new();
+        std::fs::write(dir.file(Database::City), b"any").unwrap();
+        update(&dir, Some(Source::Ip2Location), "").unwrap();
+        is(opened(&dir), ("ip2location-lite-city.mmdb", IP2L.1));
+    }
+
+    /// The ZIP is fetched each time, but an older or equal build is not written.
+    #[test]
+    fn an_ip2location_file_is_replaced_only_by_a_newer_build() {
+        let dir = TestDir::new();
+        let now = at(2026, 11, 2);
+        let path = dir.0.join(IP2L.0);
+        let fetch = |days: i64| {
+            let archive = zip(&[(
+                "X.MMDB",
+                &test_db::city("GeoLite2-Country", built(now, days)),
+            )]);
+            let mut once = Some(archive);
+            update_ip2location(Database::Country, &dir.0, now, &mut |_: &str, since| {
+                assert_eq!(since, None);
+                Ok(Fetched::Body {
+                    gzip: once.take().unwrap(),
+                    last_modified: None,
+                })
+            })
+            .unwrap()
+        };
+        assert!(matches!(fetch(9), Outcome::Updated(_)));
+        let first = std::fs::read(&path).unwrap();
+        assert!(matches!(fetch(9), Outcome::AlreadyCurrent(_)));
+        assert!(matches!(fetch(20), Outcome::AlreadyCurrent(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(matches!(fetch(2), Outcome::Updated(_)));
+        assert_ne!(std::fs::read(&path).unwrap(), first);
     }
 
     /// A panic on a hostile file is a failed update, not a hung command.

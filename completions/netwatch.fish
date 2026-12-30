@@ -23,6 +23,7 @@ complete -c netwatch -n '__fish_seen_subcommand_from diagnose' -a 'run coverage 
 complete -c netwatch -n '__fish_seen_subcommand_from resolver' -a 'status set recover'
 complete -c netwatch -n '__fish_seen_subcommand_from geoip' -a update
 complete -c netwatch -n '__fish_seen_subcommand_from geoip' -l city -d 'Also download the City database'
+complete -c netwatch -n '__fish_seen_subcommand_from geoip' -l source -x -a 'dbip ip2location' -d 'Where to download from'
 complete -c netwatch -n '__fish_seen_subcommand_from uptime' -l since -x -d 'Period, e.g. 7d, 24h, 90m'
 complete -c netwatch -n '__fish_seen_subcommand_from uptime' -l json -d 'JSON output'
 complete -c netwatch -n '__fish_seen_subcommand_from uptime' -l csv -d 'CSV output'

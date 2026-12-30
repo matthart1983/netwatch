@@ -5,7 +5,9 @@ All notable changes to NetWatch will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- `netwatch geoip update --source ip2location` downloads the IP2Location LITE DB1, DB11 and ASN MMDB files. NetWatch uses the IP2Location LITE database for IP geolocation.
+- `netwatch geoip update --source ip2location` downloads IP2Location LITE's databases in place of
+  DB-IP's, which stay the default. Later updates keep the source you chose. By @kim-ip2location
+  (#261).
 - `netwatch egress export-opensnitch --unstable` writes a reviewed `egress-policy.toml` as OpenSnitch
   rule files, which OpenSnitch can enforce. Policies with ASN entries are refused. By @itzsagar32
   (#238).

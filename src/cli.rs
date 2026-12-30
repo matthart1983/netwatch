@@ -16,7 +16,8 @@ pub enum Command {
     Egress(Vec<String>),
     GeoipUpdate {
         city: bool,
-        source: crate::geoip_update::Source,
+        /// None refreshes the source in use.
+        source: Option<crate::geoip_update::Source>,
     },
     CaptureChild {
         interface: String,
@@ -99,18 +100,18 @@ fn parse_geoip_update(rest: &[&str]) -> anyhow::Result<Command> {
         anyhow::bail!("{usage}");
     }
     let mut city = false;
-    let mut source = crate::geoip_update::Source::DbIp;
+    let mut source = None;
     let mut i = 1;
     while i < rest.len() {
         match rest[i] {
             "--city" if !city => city = true,
-            "--source" if i + 1 < rest.len() => {
+            "--source" if source.is_none() && i + 1 < rest.len() => {
                 i += 1;
-                source = match rest[i] {
+                source = Some(match rest[i] {
                     "dbip" => crate::geoip_update::Source::DbIp,
                     "ip2location" => crate::geoip_update::Source::Ip2Location,
                     _ => anyhow::bail!("{usage}"),
-                };
+                });
             }
             _ => anyhow::bail!("{usage}"),
         }
@@ -469,14 +470,28 @@ mod tests {
             command("geoip update").unwrap(),
             Command::GeoipUpdate {
                 city: false,
-                source: crate::geoip_update::Source::DbIp
+                source: None
             }
         ));
         assert!(matches!(
             command("geoip update --city").unwrap(),
             Command::GeoipUpdate {
                 city: true,
-                source: crate::geoip_update::Source::DbIp
+                source: None
+            }
+        ));
+        assert!(matches!(
+            command("geoip update --source ip2location --city").unwrap(),
+            Command::GeoipUpdate {
+                city: true,
+                source: Some(crate::geoip_update::Source::Ip2Location)
+            }
+        ));
+        assert!(matches!(
+            command("geoip update --source dbip").unwrap(),
+            Command::GeoipUpdate {
+                city: false,
+                source: Some(crate::geoip_update::Source::DbIp)
             }
         ));
         for s in [
@@ -484,6 +499,9 @@ mod tests {
             "geoip download",
             "geoip update --typo",
             "geoip update --city --city",
+            "geoip update --source",
+            "geoip update --source maxmind",
+            "geoip update --source dbip --source dbip",
             "geoip --city update",
         ] {
             assert!(command(s).is_err(), "{s}");
@@ -534,9 +552,9 @@ mod tests {
             }
         }
 
-        // Its one subcommand and flag, which are not in OPTIONS either.
+        // Its one subcommand and its flags, which are not in OPTIONS either.
         for (what, text) in [("bash", BASH), ("zsh", ZSH), ("fish", FISH)] {
-            for word in ["update", "city"] {
+            for word in ["update", "city", "source", "ip2location"] {
                 assert!(
                     text.split(|c: char| !c.is_ascii_alphanumeric())
                         .any(|w| w == word),
