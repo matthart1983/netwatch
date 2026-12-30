@@ -6833,6 +6833,12 @@ mod conn_view_tests {
         app.ui.current_tab = Tab::Connections;
         app.ui.connection_collapsed = crate::ui::tree::FoldState::new(false);
         app.ui.show_geo = false;
+        // Rows lose their owner and rates 5 s after they were observed, and on
+        // a busy machine these tests take longer. Hold the table's age at the
+        // moment the rows were made.
+        let observed = rows.iter().filter_map(|c| c.evidence.observed_at).min();
+        app.connection_collector
+            .set_paused_at(true, observed.unwrap_or_else(std::time::Instant::now));
         app.connection_collector.publish_for_test(rows);
         app
     }

@@ -378,7 +378,7 @@ impl ConnectionCollector {
         self.set_paused_at(paused, Instant::now());
     }
 
-    fn set_paused_at(&self, paused: bool, now: Instant) {
+    pub(crate) fn set_paused_at(&self, paused: bool, now: Instant) {
         let published = safe_read(&self.snapshot, "connections::snapshot").generation;
         // Paused again before a poll: the age goes on from where it was.
         let at = self.reading_time(published, now);
