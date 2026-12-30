@@ -84,7 +84,16 @@ impl DbFile {
     fn is_dbip(&self) -> bool {
         matches!(self, DbFile::Loaded { database_type, .. } if database_type.starts_with("DBIP-"))
     }
+
+    /// Files saved by the IP2Location LITE download keep this name.
+    /// The database type is GeoLite2-compatible, so the name is what identifies them.
+    fn is_ip2location(&self) -> bool {
+        matches!(self, DbFile::Loaded { path, .. } if Path::new(path).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ip2location-lite-")))
+    }
 }
+
+pub const IP2LOCATION_ATTRIBUTION: &str =
+    "NetWatch uses the IP2Location LITE database for IP geolocation (https://www.ip2location.com)";
 
 impl DbStatus {
     /// Open both files to see what a session would make of them. Reads each
@@ -99,6 +108,9 @@ impl DbStatus {
     /// organisation names.
     pub fn attribution(&self) -> Option<&'static str> {
         let answers = matches!(self.city, DbFile::Loaded { .. });
+        if answers && (self.city.is_ip2location() || self.asn.is_ip2location()) {
+            return Some(IP2LOCATION_ATTRIBUTION);
+        }
         (answers && (self.city.is_dbip() || self.asn.is_dbip())).then_some(DBIP_ATTRIBUTION)
     }
 }

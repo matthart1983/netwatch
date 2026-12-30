@@ -16,6 +16,7 @@ pub enum Command {
     Egress(Vec<String>),
     GeoipUpdate {
         city: bool,
+        source: crate::geoip_update::Source,
     },
     CaptureChild {
         interface: String,
@@ -81,7 +82,7 @@ const OPTIONS: &[(&str, bool, &str)] = &[
 /// because units and scripts use it, and goes in 2.0.
 pub const API_KEY_DEPRECATION: &str = "--api-key is deprecated and will go in 2.0, because any user on this host can read the key with ps. Set NETWATCH_API_KEY instead.";
 pub fn help() -> String {
-    let mut text = format!("netwatch {}\n\nUsage: netwatch [OPTIONS] | daemon [OPTIONS]\n       netwatch doctor [--json] [--check-capture] [--interface NAME]\n       netwatch diagnose run [--target NAME] [--budget 30s] [--format json]\n       netwatch diagnose coverage [--json] [--seconds 1..120] [--test CHECK] [--doc [PATH]]\n       netwatch diagnose episodes [DIR]\n       netwatch diagnose corpus --unstable [--only ID] [DIR]\n       netwatch diagnose replay --unstable [--json] <FILE|DIR>...\n       netwatch diagnose features --unstable [--out FILE] [--schema FILE] <FILE|DIR>...\n       netwatch diagnose export [--since DAYS] [--out FILE] [--dry-run] [DIR]\n       netwatch egress export-opensnitch --unstable [--out <DIR>] [--policy <PATH>] [--process-path <NAME=PATH>] [--allow-name-regex] [--dry-run]\n       netwatch uptime [--since 7d] [--json | --csv | --md] [DIR]\n       netwatch geoip update [--city]\n       netwatch resolver status\n       netwatch resolver set <IP> --unmanaged [--seconds 1..3600]  (experimental)\n       netwatch resolver recover --unmanaged  (experimental)\n\nOptions:\n", env!("CARGO_PKG_VERSION"));
+    let mut text = format!("netwatch {}\n\nUsage: netwatch [OPTIONS] | daemon [OPTIONS]\n       netwatch doctor [--json] [--check-capture] [--interface NAME]\n       netwatch diagnose run [--target NAME] [--budget 30s] [--format json]\n       netwatch diagnose coverage [--json] [--seconds 1..120] [--test CHECK] [--doc [PATH]]\n       netwatch diagnose episodes [DIR]\n       netwatch diagnose corpus --unstable [--only ID] [DIR]\n       netwatch diagnose replay --unstable [--json] <FILE|DIR>...\n       netwatch diagnose features --unstable [--out FILE] [--schema FILE] <FILE|DIR>...\n       netwatch diagnose export [--since DAYS] [--out FILE] [--dry-run] [DIR]\n       netwatch egress export-opensnitch --unstable [--out <DIR>] [--policy <PATH>] [--process-path <NAME=PATH>] [--allow-name-regex] [--dry-run]\n       netwatch uptime [--since 7d] [--json | --csv | --md] [DIR]\n       netwatch geoip update [--city] [--source dbip|ip2location]\n       netwatch resolver status\n       netwatch resolver set <IP> --unmanaged [--seconds 1..3600]  (experimental)\n       netwatch resolver recover --unmanaged  (experimental)\n\nOptions:\n", env!("CARGO_PKG_VERSION"));
     for (name, value, description) in OPTIONS {
         text.push_str(&format!(
             "  {name:<19} {}{description}\n",
@@ -91,6 +92,33 @@ pub fn help() -> String {
     text.push_str("  --unstable           Required by diagnose corpus, replay and features, whose\n                       formats can change in any release\n  --generate-config    Write default config and exit\n  --help, -h           Show help\n  --version, -V        Show version\n\nKeys: 1–9,0 tabs; V view; L Lite; q quit; Shift+R/F/E recorder\n\nExperimental, and can change in any release: what --remote, --insecure-remote and\n--api-key do, resolver set and recover, AI Insights, and the JSON in PCAPNG packet\ncomments. Those three flags stay accepted through 1.x; --api-key goes in 2.0.\n");
     text
 }
+
+fn parse_geoip_update(rest: &[&str]) -> anyhow::Result<Command> {
+    let usage = "usage: netwatch geoip update [--city] [--source dbip|ip2location]";
+    if rest.first().copied() != Some("update") {
+        anyhow::bail!("{usage}");
+    }
+    let mut city = false;
+    let mut source = crate::geoip_update::Source::DbIp;
+    let mut i = 1;
+    while i < rest.len() {
+        match rest[i] {
+            "--city" if !city => city = true,
+            "--source" if i + 1 < rest.len() => {
+                i += 1;
+                source = match rest[i] {
+                    "dbip" => crate::geoip_update::Source::DbIp,
+                    "ip2location" => crate::geoip_update::Source::Ip2Location,
+                    _ => anyhow::bail!("{usage}"),
+                };
+            }
+            _ => anyhow::bail!("{usage}"),
+        }
+        i += 1;
+    }
+    Ok(Command::GeoipUpdate { city, source })
+}
+
 pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(Command::Help);
@@ -115,11 +143,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     }
     if args.first().map(String::as_str) == Some("geoip") {
         let rest: Vec<_> = args[1..].iter().map(String::as_str).collect();
-        return match rest[..] {
-            ["update"] => Ok(Command::GeoipUpdate { city: false }),
-            ["update", "--city"] => Ok(Command::GeoipUpdate { city: true }),
-            _ => anyhow::bail!("usage: netwatch geoip update [--city]"),
-        };
+        return parse_geoip_update(&rest);
     }
     if args.first().map(String::as_str) == Some("__capture-check") {
         if args.len() != 3 || !["off", "strict", "best-effort"].contains(&args[2].as_str()) {
@@ -443,11 +467,17 @@ mod tests {
     fn geoip_routes() {
         assert!(matches!(
             command("geoip update").unwrap(),
-            Command::GeoipUpdate { city: false }
+            Command::GeoipUpdate {
+                city: false,
+                source: crate::geoip_update::Source::DbIp
+            }
         ));
         assert!(matches!(
             command("geoip update --city").unwrap(),
-            Command::GeoipUpdate { city: true }
+            Command::GeoipUpdate {
+                city: true,
+                source: crate::geoip_update::Source::DbIp
+            }
         ));
         for s in [
             "geoip",
@@ -458,7 +488,7 @@ mod tests {
         ] {
             assert!(command(s).is_err(), "{s}");
         }
-        assert!(help().contains("netwatch geoip update [--city]"));
+        assert!(help().contains("netwatch geoip update [--city] [--source dbip|ip2location]"));
     }
 
     /// Shipped completions and the man page must cover every option the

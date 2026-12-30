@@ -1632,13 +1632,16 @@ impl NetwatchConfig {
     }
 
     pub(crate) fn geoip_paths_in(&self, downloaded: Option<&Path>) -> (String, String) {
-        use crate::geoip_update::Database;
+        use crate::geoip_update::{Database, Source};
         // A session takes paths as text. One that is not UTF-8 cannot be passed
         // on, and a lossy copy names a different file, so it is not found.
         // `netwatch geoip update` refuses to write there and says why.
+        let source = downloaded
+            .map(crate::geoip_update::selected_source)
+            .unwrap_or(Source::DbIp);
         let found = |db: Database| {
             downloaded
-                .map(|dir| dir.join(db.file_name()))
+                .map(|dir| dir.join(db.file_name_for(source)))
                 .filter(|path| path.is_file())
                 .and_then(|path| path.to_str().map(str::to_owned))
         };

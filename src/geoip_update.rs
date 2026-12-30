@@ -35,6 +35,43 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One of DB-IP's three free databases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    DbIp,
+    Ip2Location,
+}
+
+impl Source {
+    fn marker_value(self) -> &'static str {
+        match self {
+            Source::DbIp => "dbip",
+            Source::Ip2Location => "ip2location",
+        }
+    }
+}
+
+/// The download source a later session should open, written after a successful update.
+pub fn selected_source(dir: &Path) -> Source {
+    match std::fs::read_to_string(dir.join("geoip-source")) {
+        Ok(value) if value.trim() == "ip2location" => Source::Ip2Location,
+        _ => Source::DbIp,
+    }
+}
+
+fn write_source(dir: &Path, source: Source) -> Result<()> {
+    let path = dir.join("geoip-source");
+    match source {
+        // No marker means DB-IP, which keeps the default download directory as it was.
+        Source::DbIp => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("cannot remove {}", path.display())),
+        },
+        Source::Ip2Location => std::fs::write(&path, source.marker_value())
+            .with_context(|| format!("cannot write {}", path.display())),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Database {
     Country,
     Asn,
@@ -60,11 +97,43 @@ impl Database {
     }
 
     pub fn file_name(self) -> String {
-        format!("dbip-{}-lite.mmdb", self.slug())
+        self.file_name_for(Source::DbIp)
+    }
+
+    pub fn file_name_for(self, source: Source) -> String {
+        match source {
+            Source::DbIp => format!("dbip-{}-lite.mmdb", self.slug()),
+            Source::Ip2Location => format!("ip2location-lite-{}.mmdb", self.slug()),
+        }
     }
 
     fn url(self, month: &str) -> String {
         format!("{DOWNLOAD_BASE}dbip-{}-lite-{month}.mmdb.gz", self.slug())
+    }
+
+    fn ip2location_url(self) -> &'static str {
+        match self {
+            Database::Country => {
+                "https://download.ip2location.com/lite/ip2location/db1/IP2LOCATION-LITE-DB1.MMDB.ZIP"
+            }
+            Database::City => {
+                "https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP"
+            }
+            Database::Asn => {
+                "https://download.ip2location.com/lite/ip2location/asn/IP2LOCATION-LITE-ASN.MMDB.ZIP"
+            }
+        }
+    }
+
+    fn database_type_for(self, source: Source) -> &'static str {
+        match source {
+            Source::DbIp => self.database_type(),
+            Source::Ip2Location => match self {
+                Database::Country => "GeoLite2-Country",
+                Database::Asn => "GeoLite2-ASN",
+                Database::City => "GeoLite2-City",
+            },
+        }
     }
 }
 
@@ -102,7 +171,7 @@ enum Outcome {
 /// Run `netwatch geoip update`. Any database that could not be brought up to
 /// date is an error, so the process exits 1, and the file it would have
 /// replaced stays as it was.
-pub fn command(city: bool) -> Result<()> {
+pub fn command(city: bool, source: Source) -> Result<()> {
     // A config that does not load could be hiding `sandbox = "strict"`, so
     // this stops the same way a live session does.
     let config = NetwatchConfig::load()?;
@@ -134,13 +203,21 @@ pub fn command(city: bool) -> Result<()> {
 
     let agent = crate::http::agent();
     let mut over_https = |url: &str, since: Option<SystemTime>| fetch(agent, true, url, since);
-    run(city, &dir, Timestamp::now(), &mut over_https, &config)
+    run(
+        city,
+        source,
+        &dir,
+        Timestamp::now(),
+        &mut over_https,
+        &config,
+    )
 }
 
 /// Update each database in turn and report on them. One that fails does not
 /// stop the next.
 fn run(
     city: bool,
+    source: Source,
     dir: &Path,
     now: Timestamp,
     fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
@@ -149,13 +226,13 @@ fn run(
     let mut wanted = vec![Database::Country, Database::Asn];
     // City wins over Country once it is there, so a file left to go stale
     // would hide the Country file this run refreshes.
-    if city || dir.join(Database::City.file_name()).is_file() {
+    if city || dir.join(Database::City.file_name_for(source)).is_file() {
         wanted.push(Database::City);
     }
     let (mut updated, mut failed) = (0, 0);
     for db in &wanted {
-        let path = dir.join(db.file_name());
-        match update_one(*db, dir, now, fetch) {
+        let path = dir.join(db.file_name_for(source));
+        match update_one_from(source, *db, dir, now, fetch) {
             Ok(Outcome::Updated(checked)) => {
                 updated += 1;
                 say(&format!("updated {}", describe(&path, &checked)));
@@ -169,6 +246,11 @@ fn run(
             }
         }
     }
+    if failed < wanted.len() {
+        if let Err(error) = write_source(dir, source) {
+            complain(&format!("{error:#}"));
+        }
+    }
     if let Some(partly) = worker::snapshot()
         .get("geoip-update")
         .and_then(|worker| worker.error.clone())
@@ -176,7 +258,12 @@ fn run(
         complain(&format!("note: {partly}"));
     }
     if failed < wanted.len() {
-        say(crate::collectors::geo::DBIP_ATTRIBUTION);
+        match source {
+            Source::DbIp => say(crate::collectors::geo::DBIP_ATTRIBUTION),
+            Source::Ip2Location => {
+                say("NetWatch uses the IP2Location LITE database for IP geolocation (https://www.ip2location.com)")
+            }
+        }
     }
     if updated > 0 {
         say("restart netwatch to load it");
@@ -261,12 +348,26 @@ fn describe(path: &Path, checked: &Checked) -> String {
 
 /// Bring one file up to date: this month's database, or last month's when
 /// this month's is not out yet.
+#[cfg(test)]
 fn update_one(
     db: Database,
     dir: &Path,
     now: Timestamp,
     fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
 ) -> Result<Outcome> {
+    update_one_from(Source::DbIp, db, dir, now, fetch)
+}
+
+fn update_one_from(
+    source: Source,
+    db: Database,
+    dir: &Path,
+    now: Timestamp,
+    fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
+) -> Result<Outcome> {
+    if source == Source::Ip2Location {
+        return update_ip2location(db, dir, now, fetch);
+    }
     let path = dir.join(db.file_name());
     // Read in the worker too: this file is about to decide whether a download
     // happens at all. One that does not validate is fetched again, or the server
@@ -426,6 +527,118 @@ fn confined<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Res
 }
 
 /// Undo the gzip, check the database and replace the file. Runs on the worker.
+fn update_ip2location(
+    db: Database,
+    dir: &Path,
+    now: Timestamp,
+    fetch: &mut impl FnMut(&str, Option<SystemTime>) -> Result<Fetched>,
+) -> Result<Outcome> {
+    let path = dir.join(db.file_name_for(Source::Ip2Location));
+    let present = {
+        let path = path.clone();
+        confined(move || read_and_validate_from(Source::Ip2Location, db, &path, now))?.ok()
+    };
+    let url = db.ip2location_url();
+    // The download address has no release date, so the request is not conditional.
+    match fetch(url, None).with_context(|| url.to_string())? {
+        Fetched::Missing => bail!("{url}: database not found"),
+        Fetched::NotModified => bail!("{url}: 304 to a request that was not conditional"),
+        Fetched::Body {
+            gzip: archive,
+            last_modified,
+        } => {
+            let path_for_install = path.clone();
+            let checked = confined(move || {
+                install_ip2location(db, &path_for_install, &archive, last_modified, now)
+            })?
+            .with_context(|| url.to_string())?;
+            if present
+                .as_ref()
+                .is_some_and(|held| held.build_epoch >= checked.build_epoch)
+            {
+                return Ok(Outcome::AlreadyCurrent(present.unwrap()));
+            }
+            Ok(Outcome::Updated(checked))
+        }
+    }
+}
+
+/// Extract the .mmdb entry from a ZIP archive. Stored and deflated entries are accepted.
+fn unzip_mmdb(archive: &[u8]) -> Result<Vec<u8>> {
+    debug_assert_eq!(std::thread::current().name(), Some("geoip-update"));
+    let mut offset = 0usize;
+    while offset + 30 <= archive.len() && archive[offset..offset + 4] == [0x50, 0x4b, 0x03, 0x04] {
+        let flag = u16::from_le_bytes(archive[offset + 6..offset + 8].try_into().unwrap());
+        let method = u16::from_le_bytes(archive[offset + 8..offset + 10].try_into().unwrap());
+        let compressed =
+            u32::from_le_bytes(archive[offset + 18..offset + 22].try_into().unwrap()) as usize;
+        let uncompressed =
+            u32::from_le_bytes(archive[offset + 22..offset + 26].try_into().unwrap()) as usize;
+        let name_len =
+            u16::from_le_bytes(archive[offset + 26..offset + 28].try_into().unwrap()) as usize;
+        let extra_len =
+            u16::from_le_bytes(archive[offset + 28..offset + 30].try_into().unwrap()) as usize;
+        let name_start = offset + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start
+            .checked_add(compressed)
+            .context("ZIP entry is truncated")?;
+        if data_end > archive.len() || name_start + name_len > archive.len() {
+            bail!("ZIP entry is truncated");
+        }
+        let name = &archive[name_start..name_start + name_len];
+        let is_mmdb = name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(b".mmdb");
+        if is_mmdb {
+            if flag & 0x8 != 0 {
+                bail!("ZIP entry uses a data descriptor");
+            }
+            if uncompressed as u64 > MAX_DECOMPRESSED {
+                bail!("decompresses past the {MAX_DECOMPRESSED} byte limit");
+            }
+            let payload = &archive[data_start..data_end];
+            let bytes = match method {
+                0 => payload.to_vec(),
+                8 => {
+                    let mut bytes = Vec::new();
+                    flate2::read::DeflateDecoder::new(payload)
+                        .take(MAX_DECOMPRESSED + 1)
+                        .read_to_end(&mut bytes)
+                        .context("not a complete ZIP entry")?;
+                    bytes
+                }
+                other => bail!("unsupported ZIP compression method {other}"),
+            };
+            if bytes.len() as u64 > MAX_DECOMPRESSED {
+                bail!("decompresses past the {MAX_DECOMPRESSED} byte limit");
+            }
+            return Ok(bytes);
+        }
+        offset = data_end;
+    }
+    bail!("the ZIP archive has no .mmdb file")
+}
+
+fn install_ip2location(
+    db: Database,
+    path: &Path,
+    archive: &[u8],
+    last_modified: Option<SystemTime>,
+    now: Timestamp,
+) -> Result<Checked> {
+    let bytes = unzip_mmdb(archive)?;
+    let checked = validate_from(Source::Ip2Location, db, &bytes, now)?;
+    if path.is_file() {
+        if let Ok(held) = read_and_validate_from(Source::Ip2Location, db, path, now) {
+            if held.build_epoch >= checked.build_epoch {
+                return Ok(held);
+            }
+        }
+    }
+    let modified = last_modified.unwrap_or(UNIX_EPOCH + Duration::from_secs(checked.build_epoch));
+    replace_file(path, &bytes, modified)?;
+    Ok(checked)
+}
+
 fn install(
     db: Database,
     path: &Path,
@@ -459,20 +672,36 @@ fn gunzip(gzip: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn read_and_validate(db: Database, path: &Path, now: Timestamp) -> Result<Checked> {
+    read_and_validate_from(Source::DbIp, db, path, now)
+}
+
+fn read_and_validate_from(
+    source: Source,
+    db: Database,
+    path: &Path,
+    now: Timestamp,
+) -> Result<Checked> {
     let bytes = crate::collectors::geo::read_database(path, MAX_DECOMPRESSED)?;
-    validate(db, &bytes, now)
+    validate_from(source, db, &bytes, now)
 }
 
 /// Is this the database that was asked for, recent, and able to answer?
 fn validate(db: Database, bytes: &[u8], now: Timestamp) -> Result<Checked> {
+    validate_from(Source::DbIp, db, bytes, now)
+}
+
+fn validate_from(source: Source, db: Database, bytes: &[u8], now: Timestamp) -> Result<Checked> {
     debug_assert_eq!(std::thread::current().name(), Some("geoip-update"));
     use crate::ui::sanitize::display_owned;
     let reader = maxminddb::Reader::from_source(bytes).context("not a MaxMind database")?;
     let metadata = reader.metadata();
-    if !metadata.database_type.starts_with(db.database_type()) {
+    if !metadata
+        .database_type
+        .starts_with(db.database_type_for(source))
+    {
         bail!(
             "expected {}, found {}",
-            db.database_type(),
+            db.database_type_for(source),
             display_owned(metadata.database_type.clone())
         );
     }
@@ -1429,6 +1658,7 @@ mod tests {
         let asn = test_db::asn("DBIP-ASN-Lite", built(now, 1));
         run(
             false,
+            Source::DbIp,
             &dir.0,
             now,
             &mut |url: &str, since| {
@@ -1463,6 +1693,7 @@ mod tests {
         let asn = test_db::asn("DBIP-ASN-Lite", built(now, 1));
         let error = run(
             false,
+            Source::DbIp,
             &dir.0,
             now,
             &mut |url: &str, _| {
