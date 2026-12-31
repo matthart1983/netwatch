@@ -504,7 +504,7 @@ The [man page](netwatch.1) carries the same list.
 | `netwatch diagnose export [--since DAYS] [--out FILE] [--dry-run] [DIR]` | A pseudonymised bundle of recent incidents. Nothing is uploaded. |
 | `netwatch diagnose corpus --unstable [--only ID] [DIR]` | Experimental, for netwatch's developers. Regenerate the pinned test corpus. |
 | `netwatch uptime [--since 7d] [--json\|--csv\|--md] [DIR]` | Outage history: start, end, duration and the hop that failed, with totals. See [Uptime report](#uptime-report). |
-| `netwatch geoip update [--city]` | Download DB-IP Lite databases for offline GeoIP. Exit 0 when every file is up to date, 1 otherwise. See [GeoIP databases](#geoip-databases). |
+| `netwatch geoip update [--city] [--source dbip\|ip2location]` | Download DB-IP Lite databases for offline GeoIP, or IP2Location LITE's. Exit 0 when every file is up to date, 1 otherwise. See [GeoIP databases](#geoip-databases). |
 | `netwatch resolver status\|set\|recover` | Inspect, temporarily change (Linux, root, `--unmanaged` files only) or restore the DNS resolver. `set` and `recover` are experimental. `recover` undoes an interrupted `set`, and exits 0 when none is left unresolved, 1 otherwise. A change from 0.30 is [restored by hand](recovery-store.md#legacy-journal): `status` and `recover` print a notice naming it, and it does not affect the exit status. |
 | `netwatch --generate-config` | Write `config.toml` with every key at its default, then exit. To a file that exists it adds only the keys the file lacks, and keeps what is there; delete the file first for a clean one. Refuses to touch a `config.toml` that does not load. |
 | `netwatch --version`, `--help` | |
@@ -706,13 +706,23 @@ config wins. Run the command as the user who runs netwatch: the files live in th
 directory and only that user can read them. It refuses a cache directory whose path is not valid
 UTF-8, because netwatch could not load a database saved there.
 
-The command name, `--city` and the exit codes are stable. The data source and the file location may
+**IP2Location LITE.** `--source ip2location` downloads IP2Location's free databases instead: DB1 for
+Country, DB11 for City and their ASN file. You need no account. Sessions then use those files, and
+later runs refresh them until you run `--source dbip`. If you had the City database, the new source's
+is downloaded too. If any download fails while you are changing source, sessions stay with the files
+they had. IP2Location's server gives no date to compare, so every run downloads the archives again
+(45 MB for City) and keeps the file you have unless the new one is a later build.
+
+The command name, `--city` and the exit codes are stable. `--source`, the data source and the file location may
 change between releases, so a script should ask `netwatch doctor --json` what loaded rather than
 look for a file name. On Linux the download is read on a worker thread that cannot open TCP
 connections from Linux 6.7 on; see the [threat model](THREAT-MODEL.md).
 
 IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0. Settings and `netwatch doctor` show that
 line whenever a loaded database says it is DB-IP's, wherever the file came from.
+
+With the files `--source ip2location` saved, the line is: NetWatch uses the IP2Location LITE database
+for IP geolocation (https://www.ip2location.com). IP2Location licenses that data under CC BY-SA 4.0.
 
 ---
 
@@ -1210,7 +1220,7 @@ its default endpoints to the code.
 | Diagnose targets | With `[[diagnose_targets]]` set: automatically on their schedule (`interval_secs`, default 60 s), and on demand | The hosts you list, and your resolvers for their names | DNS lookups, TCP and TLS handshakes and an HTTP request to the path you set |
 | WHOIS | Only when you press `W` | `rdap.org` and the registry it redirects to | On Connections the selected remote address, on Packets the selected packet's two addresses; private ranges are not sent |
 | Diagnose experiments | When you start one from Diagnose or with `netwatch diagnose coverage --test`; a test you started can repeat itself | The defaults in the [threat model](THREAT-MODEL.md#outbound-inventory), your resolver and gateway, or what `diagnose_probes` sets | Probes; the upload test sends up to 25 MB of filler |
-| GeoIP download | Only when you run `netwatch geoip update` | `download.db-ip.com`, HTTPS only | The file names and dates it asks for, no addresses |
+| GeoIP download | Only when you run `netwatch geoip update` | `download.db-ip.com`, or `download.ip2location.com` once you choose `--source ip2location`; HTTPS only | The file names and dates it asks for, no addresses |
 | Insights, opt-in | While `insights_enabled` is on, up to every 15 s | The endpoint you configure, by default Ollama on this machine | Network and packet summaries, with top talkers and DNS names |
 | Remote, opt-in | With `--remote` or `NETWATCH_REMOTE_URL` | The URL you give | Interface, health, system and disk metrics, the connection count, and the hostname, OS, kernel, uptime, CPU model and memory size; HTTPS unless you allow otherwise |
 

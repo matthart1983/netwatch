@@ -82,7 +82,8 @@ _netwatch() {
                 geoip)
                     _arguments \
                         '1: :(update)' \
-                        '--city[Also download the City database]'
+                        '--city[Also download the City database]' \
+                        '--source[Where to download from]:source:(dbip ip2location)'
                     ;;
                 uptime)
                     _arguments \

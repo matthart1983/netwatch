@@ -18,7 +18,7 @@ This takes effect at 1.0.0. Until then 0.40 and its release candidates hold to i
 | `netwatch uptime --json` (schema 1) | Stable | |
 | `netwatch uptime --csv` | Stable | By header name: columns aren't renamed or removed, and new ones go at the end. |
 | `diagnose run` exit codes 0, 1, 2, 3 | Stable | Exit 3 prints no JSON. |
-| `netwatch geoip update [--city]` | Stable | The name, the flag and exit codes 0 and 1. The data provider and file paths are not covered. |
+| `netwatch geoip update [--city]` | Stable | The name, the flag and exit codes 0 and 1. The data provider, `--source` and file paths are not covered. |
 | Prometheus metric names and labels | Stable | New metrics and new labels' values can appear. Existing names don't change. |
 
 ## What is not covered

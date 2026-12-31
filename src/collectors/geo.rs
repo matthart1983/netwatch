@@ -84,7 +84,19 @@ impl DbFile {
     fn is_dbip(&self) -> bool {
         matches!(self, DbFile::Loaded { database_type, .. } if database_type.starts_with("DBIP-"))
     }
+
+    /// Files saved by the IP2Location LITE download keep this name.
+    /// The database type is GeoLite2-compatible, so the name is what identifies them.
+    fn is_ip2location(&self) -> bool {
+        matches!(self, DbFile::Loaded { path, .. } if Path::new(path).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ip2location-lite-")))
+    }
 }
+
+pub const IP2LOCATION_ATTRIBUTION: &str =
+    "NetWatch uses the IP2Location LITE database for IP geolocation (https://www.ip2location.com)";
+
+/// For a config that sets one path to each.
+const BOTH_ATTRIBUTIONS: &str = "IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0. NetWatch uses the IP2Location LITE database for IP geolocation (https://www.ip2location.com)";
 
 impl DbStatus {
     /// Open both files to see what a session would make of them. Reads each
@@ -94,12 +106,19 @@ impl DbStatus {
     }
 
     /// The line to show beside these databases, if lookups answer with DB-IP's
-    /// data. A lookup starts from the Country or City file, so an ASN file with
+    /// or IP2Location's data. A lookup starts from the Country or City file, so an ASN file with
     /// none beside it shows nothing, and beside a MaxMind one it fills the
     /// organisation names.
     pub fn attribution(&self) -> Option<&'static str> {
         let answers = matches!(self.city, DbFile::Loaded { .. });
-        (answers && (self.city.is_dbip() || self.asn.is_dbip())).then_some(DBIP_ATTRIBUTION)
+        let dbip = self.city.is_dbip() || self.asn.is_dbip();
+        let ip2location = self.city.is_ip2location() || self.asn.is_ip2location();
+        match (answers, dbip, ip2location) {
+            (true, true, true) => Some(BOTH_ATTRIBUTIONS),
+            (true, true, false) => Some(DBIP_ATTRIBUTION),
+            (true, false, true) => Some(IP2LOCATION_ATTRIBUTION),
+            _ => None,
+        }
     }
 }
 
@@ -942,6 +961,19 @@ mod tests {
         ] {
             assert_eq!(not.attribution(), None, "{not:?}");
         }
+
+        // IP2Location's files call themselves GeoLite2, so their name decides.
+        let ip2location = DbFile::Loaded {
+            path: "/geo/ip2location-lite-city.mmdb".into(),
+            database_type: "GeoLite2-City".into(),
+            build_epoch: 1_790_000_000,
+        };
+        assert_eq!(
+            status(ip2location.clone(), DbFile::NotConfigured).attribution(),
+            Some(IP2LOCATION_ATTRIBUTION)
+        );
+        let both = status(dbip, ip2location).attribution().unwrap();
+        assert!(both.contains(DBIP_ATTRIBUTION) && both.contains(IP2LOCATION_ATTRIBUTION));
     }
 
     #[test]

@@ -53,8 +53,8 @@ fn main() -> Result<()> {
         netwatch::cli::Command::Egress(args) => {
             return netwatch::collectors::egress::opensnitch::command(&args)
         }
-        netwatch::cli::Command::GeoipUpdate { city } => {
-            return netwatch::geoip_update::command(city)
+        netwatch::cli::Command::GeoipUpdate { city, source } => {
+            return netwatch::geoip_update::command(city, source)
         }
         netwatch::cli::Command::Doctor {
             json,

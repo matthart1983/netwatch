@@ -63,8 +63,10 @@ _netwatch() {
         geoip)
             if [[ ${COMP_CWORD} -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "update" -- "${cur}") )
+            elif [[ "${COMP_WORDS[COMP_CWORD-1]}" == --source ]]; then
+                COMPREPLY=( $(compgen -W "dbip ip2location" -- "${cur}") )
             else
-                COMPREPLY=( $(compgen -W "--city" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--city --source" -- "${cur}") )
             fi
             return 0
             ;;

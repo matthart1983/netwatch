@@ -305,7 +305,7 @@ write: /dev/null
     characters replaced, the same read a session makes.
 11. `netwatch geoip update` installs the policy, downloads on main, which stays
     unconfined and keeps any capability the process started with, and undoes the
-    gzip, reads and writes each database on a `geoip-update` parser thread. TLS
+    gzip or ZIP, reads and writes each database on a `geoip-update` parser thread. TLS
     and HTTP framing are handled on main by rustls and ureq. A body marked with a
     content coding, which ureq would decompress on main, is refused unread. A
     session reads each database on main before main enters its policy, then looks
@@ -403,7 +403,7 @@ default `trace_target` is 1.1.1.1. See
 | Captive portal | http://connectivitycheck.gstatic.com/generate_204 and http://cp.cloudflare.com/generate_204 |
 | Explicit upload test | https://speed.cloudflare.com/__up; up to 25 MB, timing connections to 1.1.1.1:443; off with third_party_probes = false |
 | WHOIS on W | https://rdap.org/ip/ and the registry it redirects to; on Connections the selected remote address; on Packets the selected packet's source and destination, your own public address included; private ranges are not sent |
-| GeoIP update | https://download.db-ip.com/free/ ; only when `netwatch geoip update` runs; HTTPS only, no redirects; the file name and date, no addresses |
+| GeoIP update | https://download.db-ip.com/free/ ; only when `netwatch geoip update` runs; HTTPS only, no redirects; the file name and date, no addresses. With `--source ip2location`, and in later runs until `--source dbip`, https://download.ip2location.com/lite/ip2location/ instead; the file name only |
 | Insights, opt-in | Configured Ollama-compatible /api/chat endpoint; network and packet summaries; an http:// endpoint off this host is sent to, and flagged cleartext_off_host in Diagnose, Settings and doctor |
 | Remote, opt-in | Configured ingestion endpoint; metrics; HTTPS unless explicitly allowed insecure |
 | Other probes | Configured resolver, gateway, trace/PMTU targets and `[[diagnose_targets]]`, which run on their own schedule; targets and traffic depend on configuration |
